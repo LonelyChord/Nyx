@@ -355,6 +355,7 @@ function applySettings() {
 
   applyAccentColor();
   syncSettingsControls();
+  if (typeof refreshAllSegmentedPills === "function") refreshAllSegmentedPills(true);
   if (typeof syncMiniSubtitle === "function") syncMiniSubtitle();
   if (typeof renderUpdateStatus === "function") renderUpdateStatus();
   if (typeof scheduleAmbientRebake === "function") scheduleAmbientRebake();
@@ -798,8 +799,214 @@ function showToast(message, isError = false, action = null) {
   }, hasAction ? 6500 : 2600);
 }
 
-function closeActionMenu() {
-  if (actionMenuEl) actionMenuEl.classList.add("hidden");
+// Continuity Motion Engine (Apple critically-damped spring + 1:1 FLIP Artwork Morph + Fluid Pills)
+const NYX_SPRING = "cubic-bezier(0.32, 0.72, 0, 1)";
+const NYX_PILL_SPRING = "cubic-bezier(0.28, 1.12, 0.36, 1)";
+
+function nyxDur(ms) {
+  const preset = getAnimPreset();
+  const scale = preset === "fast" ? 0.62 : preset === "full" ? 1.28 : 1.0;
+  return Math.max(80, Math.round(ms * scale));
+}
+
+function rectToClipInset(frameRect, boxRect, radiusPx) {
+  const top = Math.max(0, boxRect.top - frameRect.top);
+  const left = Math.max(0, boxRect.left - frameRect.left);
+  const right = Math.max(0, frameRect.right - boxRect.right);
+  const bottom = Math.max(0, frameRect.bottom - boxRect.bottom);
+  return `inset(${top.toFixed(1)}px ${right.toFixed(1)}px ${bottom.toFixed(1)}px ${left.toFixed(1)}px round ${radiusPx}px)`;
+}
+
+function parseRadiusPx(radiusStr, boxSize) {
+  const s = String(radiusStr || "12px").trim();
+  if (s.endsWith("%")) return (parseFloat(s) / 100) * boxSize;
+  const px = parseFloat(s);
+  return Number.isFinite(px) ? px : 12;
+}
+
+const activeFlyers = new Set();
+let activeDetailFlyer = null;
+
+function cancelAllArtworkFlyers() {
+  for (const h of Array.from(activeFlyers)) {
+    h.cancel();
+  }
+  activeDetailFlyer = null;
+}
+
+function nyxFlyArtwork(fromRect, fromRadius, toEl, artSrc, durationMs = 420) {
+  if (!fromRect || !toEl || !fromRect.width || !fromRect.height) return null;
+  const toRect = toEl.getBoundingClientRect();
+  if (!toRect.width || !toRect.height) return null;
+  const src = artSrc || (toEl.tagName === "IMG" ? toEl.src : (toEl.querySelector("img") && toEl.querySelector("img").src) || "");
+  if (!src) return null;
+
+  const toRadiusStr = getComputedStyle(toEl).borderRadius || "12px";
+  const fromR = parseRadiusPx(fromRadius, fromRect.width);
+  const toR = parseRadiusPx(toRadiusStr, toRect.width);
+  const isCircle =
+    String(fromRadius || "").includes("50%") ||
+    String(toRadiusStr).includes("50%") ||
+    fromR >= fromRect.width * 0.45 ||
+    toR >= toRect.width * 0.45;
+
+  // Always rasterize the flyer at the larger box size so artwork stays razor-sharp and corners stay proportional
+  const expanding = toRect.width >= fromRect.width;
+  const baseRect = expanding ? toRect : fromRect;
+  const smallScale = Math.min(fromRect.width, toRect.width) / Math.max(1, baseRect.width);
+
+  const flyer = document.createElement("img");
+  flyer.src = src;
+  flyer.alt = "";
+  flyer.className = "nyx-fly-art";
+  flyer.style.left = `${baseRect.left}px`;
+  flyer.style.top = `${baseRect.top}px`;
+  flyer.style.width = `${baseRect.width}px`;
+  flyer.style.height = `${baseRect.height}px`;
+  document.body.appendChild(flyer);
+
+  let currentTarget = toEl;
+  currentTarget.style.visibility = "hidden";
+
+  const startRadius = isCircle ? "50%" : `${(expanding ? fromR / smallScale : fromR).toFixed(1)}px`;
+  const endRadius = isCircle ? "50%" : `${(expanding ? toR : toR / smallScale).toFixed(1)}px`;
+  const startTransform = expanding
+    ? `translate3d(${fromRect.left - toRect.left}px, ${fromRect.top - toRect.top}px, 0) scale(${smallScale})`
+    : "translate3d(0, 0, 0) scale(1)";
+  const endTransform = expanding
+    ? "translate3d(0, 0, 0) scale(1)"
+    : `translate3d(${toRect.left - fromRect.left}px, ${toRect.top - fromRect.top}px, 0) scale(${smallScale})`;
+
+  const anim = flyer.animate(
+    [
+      { transform: startTransform, borderRadius: startRadius },
+      { transform: endTransform, borderRadius: endRadius },
+    ],
+    { duration: nyxDur(durationMs), easing: NYX_SPRING, fill: "forwards" }
+  );
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (currentTarget) currentTarget.style.visibility = "";
+    flyer.remove();
+    activeFlyers.delete(handle);
+    if (activeDetailFlyer === handle) activeDetailFlyer = null;
+  };
+
+  const handle = {
+    anim,
+    isActive: () => !cleaned,
+    retarget: (nextEl) => {
+      if (cleaned || !nextEl) return;
+      if (currentTarget) currentTarget.style.visibility = "";
+      currentTarget = nextEl;
+      currentTarget.style.visibility = "hidden";
+    },
+    cancel: () => {
+      try {
+        anim.cancel();
+      } catch (_) {}
+      cleanup();
+    },
+  };
+  activeFlyers.add(handle);
+  anim.onfinish = cleanup;
+  anim.oncancel = cleanup;
+  return handle;
+}
+
+const segmentedPillControllers = [];
+
+function attachSegmentedPill(container, btnSelector) {
+  if (!container || container.classList.contains("has-seg-pill")) return null;
+  container.classList.add("has-seg-pill");
+  const pill = document.createElement("div");
+  pill.className = "nyx-seg-pill";
+  pill.setAttribute("aria-hidden", "true");
+  container.prepend(pill);
+
+  const sync = (animate = true) => {
+    const active = container.querySelector(`${btnSelector}.active`);
+    if (!active) {
+      pill.style.opacity = "0";
+      return;
+    }
+    const cRect = container.getBoundingClientRect();
+    const bRect = active.getBoundingClientRect();
+    if (!cRect.width || !bRect.width) return;
+    pill.style.opacity = "1";
+    const x = bRect.left - cRect.left - (container.clientLeft || 0);
+    const w = bRect.width;
+    const hasPrev = pill.dataset.x !== undefined && pill.dataset.w !== undefined;
+    const prevX = hasPrev ? parseFloat(pill.dataset.x) : x;
+    const prevW = hasPrev ? parseFloat(pill.dataset.w) : w;
+    pill.dataset.x = String(x);
+    pill.dataset.w = String(w);
+
+    pill.getAnimations().forEach((a) => a.cancel());
+    if (!animate || !hasPrev || (Math.abs(prevX - x) < 0.5 && Math.abs(prevW - w) < 0.5)) {
+      pill.style.transform = `translate3d(${x}px, 0, 0)`;
+      pill.style.width = `${w}px`;
+      return;
+    }
+
+    const dist = Math.abs(x - prevX);
+    const midX = (prevX + x) / 2;
+    const stretchW = Math.min(cRect.width - 8, Math.max(prevW, w) + Math.min(20, dist * 0.22));
+    const shiftMid = midX - (stretchW - (prevW + w) / 2) / 2;
+    const anim = pill.animate(
+      [
+        { transform: `translate3d(${prevX}px, 0, 0) scaleY(1)`, width: `${prevW}px` },
+        { transform: `translate3d(${shiftMid}px, 0, 0) scaleY(0.93)`, width: `${stretchW}px`, offset: 0.42 },
+        { transform: `translate3d(${x}px, 0, 0) scaleY(1)`, width: `${w}px` },
+      ],
+      { duration: nyxDur(340), easing: NYX_PILL_SPRING, fill: "forwards" }
+    );
+    anim.onfinish = () => {
+      pill.style.transform = `translate3d(${x}px, 0, 0)`;
+      pill.style.width = `${w}px`;
+      anim.cancel();
+    };
+  };
+
+  const ctrl = { container, sync };
+  segmentedPillControllers.push(ctrl);
+  requestAnimationFrame(() => sync(false));
+  return ctrl;
+}
+
+function refreshAllSegmentedPills(animate = false) {
+  requestAnimationFrame(() => {
+    segmentedPillControllers.forEach((c) => c.sync(animate));
+  });
+}
+
+window.addEventListener("resize", () => refreshAllSegmentedPills(false));
+
+let actionMenuCloseToken = 0;
+
+function closeActionMenu(instant = false) {
+  if (!actionMenuEl || actionMenuEl.classList.contains("hidden")) return;
+  const tok = ++actionMenuCloseToken;
+  actionMenuEl.getAnimations().forEach((a) => a.cancel());
+  if (instant) {
+    actionMenuEl.classList.add("hidden");
+    return;
+  }
+  const anim = actionMenuEl.animate(
+    [
+      { opacity: 1, transform: "scale(1)", filter: "blur(0px)" },
+      { opacity: 0, transform: "scale(0.86)", filter: "blur(3px)" },
+    ],
+    { duration: nyxDur(150), easing: NYX_SPRING, fill: "forwards" }
+  );
+  anim.onfinish = () => {
+    if (tok !== actionMenuCloseToken) return;
+    actionMenuEl.classList.add("hidden");
+    anim.cancel();
+  };
 }
 
 function closePlaylistModal() {
@@ -881,8 +1088,10 @@ async function performTrackAction(action, item) {
   }
 }
 
-function openItemActionMenu(item, clientX, clientY, isCollection = false) {
+function openItemActionMenu(item, clientX, clientY, isCollection = false, anchorX = null, anchorY = null) {
   if (!actionMenuEl || !item || !item.id) return;
+  ++actionMenuCloseToken;
+  actionMenuEl.getAnimations().forEach((a) => a.cancel());
 
   const isLibItem = String(item.type || "").startsWith("library-");
   const isStation = item.type === "stations" || item.type === "station";
@@ -937,16 +1146,30 @@ function openItemActionMenu(item, clientX, clientY, isCollection = false) {
 
   actionMenuEl.classList.remove("hidden");
   const rect = actionMenuEl.getBoundingClientRect();
-  const x = Math.min(clientX, window.innerWidth - rect.width - 12);
-  const y = Math.min(clientY, window.innerHeight - rect.height - 12);
-  actionMenuEl.style.left = `${Math.max(12, x)}px`;
-  actionMenuEl.style.top = `${Math.max(12, y)}px`;
+  const x = Math.max(12, Math.min(clientX, window.innerWidth - rect.width - 12));
+  const y = Math.max(12, Math.min(clientY, window.innerHeight - rect.height - 12));
+  actionMenuEl.style.left = `${x}px`;
+  actionMenuEl.style.top = `${y}px`;
+
+  const ax = typeof anchorX === "number" ? anchorX : clientX;
+  const ay = typeof anchorY === "number" ? anchorY : clientY;
+  const ox = Math.max(10, Math.min(rect.width - 10, ax - x));
+  const oy = Math.max(10, Math.min(rect.height - 10, ay - y));
+  actionMenuEl.style.transformOrigin = `${ox.toFixed(0)}px ${oy.toFixed(0)}px`;
+  const openAnim = actionMenuEl.animate(
+    [
+      { opacity: 0, transform: "scale(0.8)", filter: "blur(4px)" },
+      { opacity: 1, transform: "scale(1)", filter: "blur(0px)" },
+    ],
+    { duration: nyxDur(240), easing: NYX_SPRING }
+  );
+  openAnim.onfinish = () => openAnim.cancel();
 
   actionMenuEl.querySelectorAll(".action-item").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       const act = btn.dataset.action;
-      closeActionMenu();
+      closeActionMenu(true);
       performTrackAction(act, item);
     });
   });
@@ -1335,16 +1558,25 @@ el.userPill.addEventListener("click", () => {
 });
 
 // View Navigation
+function setStageScrollInstant(y) {
+  if (!el.stage) return;
+  const prev = el.stage.style.scrollBehavior;
+  el.stage.style.scrollBehavior = "auto";
+  el.stage.scrollTop = Math.max(0, Number(y) || 0);
+  el.stage.style.scrollBehavior = prev;
+}
+
 function captureCurrentViewEntry() {
+  const scrollTop = el.stage ? el.stage.scrollTop : 0;
   if (currentView === "detail") {
     if (currentDetailMode === "artist" && lastArtistData) {
-      return { view: "detail", mode: "artist", data: lastArtistData };
+      return { view: "detail", mode: "artist", data: lastArtistData, scrollTop };
     }
     if (currentDetailMode === "collection" && lastDetailData) {
-      return { view: "detail", mode: "collection", data: lastDetailData };
+      return { view: "detail", mode: "collection", data: lastDetailData, scrollTop };
     }
   }
-  return currentView;
+  return { view: currentView, scrollTop };
 }
 
 function getCurrentStageTitle() {
@@ -1390,20 +1622,31 @@ if (el.stage) {
   el.stage.addEventListener("scroll", updateTitlebarScrollTitle, { passive: true });
 }
 
-function switchView(viewName, pushHistory = true, forcePushDetail = false) {
+function switchView(viewName, pushHistory = true, forcePushDetail = false, skipEnterAnim = false, restoreScrollTop = 0) {
   if (pushHistory && (currentView !== viewName || (forcePushDetail && currentView === "detail"))) {
     viewHistory.push(captureCurrentViewEntry());
+  }
+  const prevSection = document.getElementById(`view-${currentView}`);
+  if (prevSection && currentView !== "detail") {
+    prevSection.classList.add("cards-settled");
   }
   currentView = viewName;
   el.btnBack.disabled = viewHistory.length === 0;
   document.querySelectorAll(".nav-item").forEach((n) => {
     n.classList.toggle("active", n.dataset.view === viewName);
   });
-  document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
+  document.querySelectorAll(".view").forEach((v) => {
+    v.classList.remove("active", "no-enter-anim");
+  });
   const target = document.getElementById(`view-${viewName}`);
-  if (target) target.classList.add("active");
-  if (el.stage) el.stage.scrollTop = 0;
-  el.immersive.classList.remove("open");
+  if (target) {
+    if (skipEnterAnim) target.classList.add("no-enter-anim");
+    target.classList.add("active");
+  }
+  setStageScrollInstant(restoreScrollTop);
+  if (viewName !== "detail") detailLoadSeq++;
+  if (typeof resetImmersiveTransitionState === "function") resetImmersiveTransitionState();
+  el.immersive.classList.remove("open", "morphing");
   document.body.classList.remove("immersive-open");
   immersiveOpen = false;
   if (viewName === "search" && !lastSearchTerm && el.searchContent && !el.searchContent.innerHTML.trim()) {
@@ -1413,21 +1656,58 @@ function switchView(viewName, pushHistory = true, forcePushDetail = false) {
     refreshRecentTracks();
   }
   updateTitlebarScrollTitle();
+  refreshAllSegmentedPills(false);
   if (typeof ensureTickLoop === "function") ensureTickLoop();
 }
 
 el.btnBack.addEventListener("click", () => {
   const prev = viewHistory.pop();
   if (!prev) return;
+  let returnMorph = null;
+  if (currentView === "detail") {
+    const heroArt = el.detailContent.querySelector(".detail-art, .artist-avatar-wrap");
+    const activeId =
+      currentDetailMode === "artist"
+        ? (lastArtistData && lastArtistData.id) || ""
+        : (lastDetailData && lastDetailData.id) || "";
+    if (heroArt && activeId) {
+      const imgNode = heroArt.tagName === "IMG" ? heroArt : heroArt.querySelector("img");
+      returnMorph = {
+        id: activeId,
+        rect: heroArt.getBoundingClientRect(),
+        radius: getComputedStyle(heroArt).borderRadius,
+        src: imgNode ? imgNode.src : "",
+      };
+    }
+  }
+  const prevView = typeof prev === "string" ? prev : prev.view;
+  const prevScroll = typeof prev === "object" ? Number(prev.scrollTop || 0) : 0;
   if (typeof prev === "object" && prev.view === "detail") {
-    switchView("detail", false);
+    switchView("detail", false, false, true, prevScroll);
     if (prev.mode === "artist" && prev.data) {
       renderArtistDetail(prev.data);
     } else if (prev.mode === "collection" && prev.data) {
       renderDetailData(prev.data);
     }
-  } else if (typeof prev === "string") {
-    switchView(prev, false);
+    setStageScrollInstant(prevScroll);
+  } else if (prevView) {
+    switchView(prevView, false, false, true, prevScroll);
+    if (returnMorph && returnMorph.id && returnMorph.src) {
+      const activeSection = document.getElementById(`view-${prevView}`);
+      const cards = activeSection ? activeSection.querySelectorAll(".media-card") : [];
+      for (const card of cards) {
+        if (card.dataset.id === returnMorph.id) {
+          const targetArt = card.querySelector(".card-art-wrap");
+          if (targetArt) {
+            const tr = targetArt.getBoundingClientRect();
+            if (tr.width > 0 && tr.bottom > 0 && tr.top < window.innerHeight) {
+              nyxFlyArtwork(returnMorph.rect, returnMorph.radius, targetArt, returnMorph.src, 340);
+            }
+          }
+          break;
+        }
+      }
+    }
   }
 });
 
@@ -1441,19 +1721,135 @@ document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
   });
 });
 
-// Immersive Overlay
+// Immersive Overlay with Continuity Sheet & 1:1 Cover Morph
 let immersiveOpen = false;
+let immAnimToken = 0;
+
+function resetImmersiveTransitionState() {
+  const dockCover = document.querySelector(".dock-cover-box");
+  const immCover = document.querySelector(".imm-cover-wrap");
+  const immTopbar = el.immersive ? el.immersive.querySelector(".immersive-topbar") : null;
+  const immRight = el.immersive ? el.immersive.querySelector(".imm-right") : null;
+  const immMetaNodes = [el.immTitle, el.immArtist, el.immAlbum, immActionsEl].filter(Boolean);
+
+  cancelAllArtworkFlyers();
+  if (dockCover) dockCover.style.visibility = "";
+  if (immCover) immCover.style.visibility = "";
+  [el.immersive, immTopbar, immRight, ...immMetaNodes].forEach((node) => {
+    if (node) node.getAnimations().forEach((a) => a.cancel());
+  });
+}
+
 function toggleImmersive(forceState) {
-  const next = typeof forceState === "boolean" ? forceState : !el.immersive.classList.contains("open");
+  const next = typeof forceState === "boolean" ? forceState : !immersiveOpen;
+  if (next === immersiveOpen && !el.immersive.classList.contains("morphing")) return;
+  const tok = ++immAnimToken;
   immersiveOpen = next;
-  el.immersive.classList.toggle("open", next);
-  document.body.classList.toggle("immersive-open", next);
+
+  const pageFrame = document.querySelector(".page-frame");
+  const capsule = document.querySelector(".playbar-capsule");
+  const dockCover = document.querySelector(".dock-cover-box");
+  const immCover = document.querySelector(".imm-cover-wrap");
+  const immTopbar = el.immersive.querySelector(".immersive-topbar");
+  const immRight = el.immersive.querySelector(".imm-right");
+  const immMetaNodes = [el.immTitle, el.immArtist, el.immAlbum, immActionsEl].filter(Boolean);
+
+  resetImmersiveTransitionState();
+
   if (next) {
+    const dockRect = dockCover ? dockCover.getBoundingClientRect() : null;
+    const dockRadius = dockCover ? getComputedStyle(dockCover).borderRadius : "10px";
+    const frameRect = pageFrame ? pageFrame.getBoundingClientRect() : null;
+    const capRect = capsule ? capsule.getBoundingClientRect() : null;
+
+    el.immersive.classList.add("open", "morphing");
+    document.body.classList.add("immersive-open");
     renderPlaybackFrame();
     updateLyricScrollTarget(true);
+    updateTitlebarScrollTitle();
+    refreshAllSegmentedPills(false);
+    if (typeof ensureTickLoop === "function") ensureTickLoop();
+
+    const totalDur = nyxDur(440);
+    if (frameRect && capRect && capRect.width > 0) {
+      const startClip = rectToClipInset(frameRect, capRect, 22);
+      const sheetAnim = el.immersive.animate(
+        [
+          { clipPath: startClip, opacity: 0.9 },
+          { clipPath: "inset(0px 0px 0px 0px round 18px)", opacity: 1 },
+        ],
+        { duration: totalDur, easing: NYX_SPRING }
+      );
+      sheetAnim.onfinish = () => {
+        if (tok === immAnimToken) el.immersive.classList.remove("morphing");
+      };
+    } else {
+      el.immersive.classList.remove("morphing");
+    }
+
+    if (dockRect && immCover && currentArt) {
+      nyxFlyArtwork(dockRect, dockRadius, immCover, currentArt, 440);
+    }
+
+    [immTopbar, ...immMetaNodes, immRight].forEach((node, idx) => {
+      if (!node) return;
+      node.animate(
+        [
+          { opacity: 0, transform: "translate3d(0, 12px, 0)" },
+          { opacity: 1, transform: "translate3d(0, 0, 0)" },
+        ],
+        { duration: nyxDur(300), delay: nyxDur(65 + Math.min(idx, 3) * 28), easing: NYX_SPRING, fill: "backwards" }
+      );
+    });
+  } else {
+    const frameRect = pageFrame ? pageFrame.getBoundingClientRect() : null;
+    const capRect = capsule ? capsule.getBoundingClientRect() : null;
+    const immRect = immCover ? immCover.getBoundingClientRect() : null;
+    const immRadius = immCover ? getComputedStyle(immCover).borderRadius : "18px";
+
+    el.immersive.classList.add("morphing");
+    updateTitlebarScrollTitle();
+
+    const totalDur = nyxDur(360);
+    [immTopbar, ...immMetaNodes, immRight].forEach((node) => {
+      if (!node) return;
+      node.animate([{ opacity: 1 }, { opacity: 0 }], { duration: nyxDur(130), easing: "ease-out", fill: "forwards" });
+    });
+
+    if (immRect && dockCover && currentArt) {
+      if (immCover) immCover.style.visibility = "hidden";
+      nyxFlyArtwork(immRect, immRadius, dockCover, currentArt, 360);
+    }
+
+    const finishClose = () => {
+      if (tok !== immAnimToken) return;
+      if (immCover) immCover.style.visibility = "";
+      el.immersive.classList.remove("open", "morphing");
+      document.body.classList.remove("immersive-open");
+      [immTopbar, ...immMetaNodes, immRight].forEach((node) => {
+        if (node) node.getAnimations().forEach((a) => a.cancel());
+      });
+      if (typeof ensureTickLoop === "function") ensureTickLoop();
+    };
+
+    if (frameRect && capRect && capRect.width > 0) {
+      const endClip = rectToClipInset(frameRect, capRect, 22);
+      const sheetAnim = el.immersive.animate(
+        [
+          { clipPath: "inset(0px 0px 0px 0px round 18px)", opacity: 1 },
+          { clipPath: endClip, opacity: 0.72 },
+        ],
+        { duration: totalDur, easing: NYX_SPRING, fill: "forwards" }
+      );
+      sheetAnim.onfinish = () => {
+        // Hide overlay BEFORE cancelling forwards clipPath to prevent a 1-frame flash
+        finishClose();
+        sheetAnim.cancel();
+      };
+    } else {
+      finishClose();
+    }
   }
-  updateTitlebarScrollTitle();
-  if (typeof ensureTickLoop === "function") ensureTickLoop();
 }
 
 function readLocalJson(key, fallback = null) {
@@ -1615,7 +2011,7 @@ document.getElementById("btn-dock-more").addEventListener("click", (e) => {
     return;
   }
   const rect = e.currentTarget.getBoundingClientRect();
-  openItemActionMenu(engineState.nowPlaying, rect.left - 150, rect.top - 190, false);
+  openItemActionMenu(engineState.nowPlaying, rect.right - 196, rect.top - 260, false, rect.left + rect.width / 2, rect.top);
 });
 document.getElementById("btn-imm-add-pl").addEventListener("click", () => {
   if (engineState.nowPlaying) openPlaylistModal(engineState.nowPlaying);
@@ -1624,19 +2020,136 @@ document.getElementById("btn-imm-more").addEventListener("click", (e) => {
   e.stopPropagation();
   if (!engineState.nowPlaying) return;
   const rect = e.currentTarget.getBoundingClientRect();
-  openItemActionMenu(engineState.nowPlaying, rect.left, rect.bottom + 8, false);
+  openItemActionMenu(engineState.nowPlaying, rect.left, rect.bottom + 8, false, rect.left + rect.width / 2, rect.bottom);
 });
 document.getElementById("btn-lyrics").addEventListener("click", () => toggleImmersive());
 document.getElementById("btn-close-immersive").addEventListener("click", () => toggleImmersive(false));
 
-document.querySelectorAll(".imm-tab").forEach((tab) => {
+const immTabsList = Array.from(document.querySelectorAll(".imm-tab"));
+const immTabsPill = attachSegmentedPill(document.querySelector(".immersive-tabs"), ".imm-tab");
+document.querySelectorAll(".theme-choices").forEach((group) => attachSegmentedPill(group, ".theme-choice"));
+
+immTabsList.forEach((tab, nextIdx) => {
   tab.addEventListener("click", () => {
+    const prevIdx = immTabsList.findIndex((t) => t.classList.contains("active"));
+    if (prevIdx === nextIdx) return;
+    const dir = nextIdx > prevIdx ? 1 : -1;
     const k = tab.dataset.imm;
-    document.querySelectorAll(".imm-tab").forEach((t) => t.classList.toggle("active", t === tab));
+    immTabsList.forEach((t) => t.classList.toggle("active", t === tab));
+    if (immTabsPill) immTabsPill.sync(true);
     document.querySelectorAll(".imm-pane").forEach((p) => p.classList.remove("active"));
-    document.getElementById(`imm-pane-${k}`).classList.add("active");
+    const nextPane = document.getElementById(`imm-pane-${k}`);
+    if (nextPane) {
+      nextPane.classList.add("active");
+      nextPane.animate(
+        [
+          { opacity: 0.25, transform: `translate3d(${dir * 18}px, 0, 0)` },
+          { opacity: 1, transform: "translate3d(0, 0, 0)" },
+        ],
+        { duration: nyxDur(280), easing: NYX_SPRING }
+      );
+    }
   });
 });
+
+// Library Albums Grid <-> List FLIP Layout Switcher
+const libAlbumsSegEl = document.getElementById("lib-albums-view-seg");
+const libAlbumsSegPill = attachSegmentedPill(libAlbumsSegEl, ".nyx-seg-btn");
+let libAlbumsLayout = "grid";
+try {
+  if (localStorage.getItem("nyx_lib_albums_layout") === "list") libAlbumsLayout = "list";
+} catch (_) {}
+
+function applyLibAlbumsLayout(mode, animateFlip = false) {
+  const nextMode = mode === "list" ? "list" : "grid";
+  libAlbumsLayout = nextMode;
+  try {
+    localStorage.setItem("nyx_lib_albums_layout", nextMode);
+  } catch (_) {}
+
+  if (libAlbumsSegEl) {
+    libAlbumsSegEl.querySelectorAll(".nyx-seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.layout === nextMode);
+    });
+    if (libAlbumsSegPill) libAlbumsSegPill.sync(animateFlip);
+  }
+  if (!el.libAlbumsGrid) return;
+
+  const cards = Array.from(el.libAlbumsGrid.querySelectorAll(".media-card"));
+  const snaps = animateFlip
+    ? cards
+        .map((card) => {
+          const cFirst = card.getBoundingClientRect();
+          if (cFirst.bottom < -120 || cFirst.top > window.innerHeight + 120) return null;
+          const art = card.querySelector(".card-art-wrap");
+          const meta = card.querySelector(".card-meta-wrap");
+          return {
+            card,
+            art,
+            meta,
+            cFirst,
+            aFirst: art ? art.getBoundingClientRect() : null,
+            mFirst: meta ? meta.getBoundingClientRect() : null,
+          };
+        })
+        .filter(Boolean)
+    : [];
+
+  el.libAlbumsGrid.classList.toggle("is-list-mode", nextMode === "list");
+
+  if (!snaps.length) return;
+  const totalDur = nyxDur(420);
+  snaps.forEach(({ card, art, meta, cFirst, aFirst, mFirst }, idx) => {
+    card.getAnimations().forEach((a) => a.cancel());
+    if (art) art.getAnimations().forEach((a) => a.cancel());
+    if (meta) meta.getAnimations().forEach((a) => a.cancel());
+
+    const cLast = card.getBoundingClientRect();
+    const delay = Math.min(idx, 10) * 14;
+    const cdx = cFirst.left - cLast.left;
+    const cdy = cFirst.top - cLast.top;
+    card.animate(
+      [{ transform: `translate3d(${cdx}px, ${cdy}px, 0)` }, { transform: "translate3d(0, 0, 0)" }],
+      { duration: totalDur, delay, easing: NYX_SPRING, fill: "backwards" }
+    );
+    if (art && aFirst) {
+      const aLast = art.getBoundingClientRect();
+      const adx = aFirst.left - aLast.left - cdx;
+      const ady = aFirst.top - aLast.top - cdy;
+      const scale = aFirst.width / Math.max(1, aLast.width);
+      art.style.transformOrigin = "top left";
+      const artAnim = art.animate(
+        [
+          { transform: `translate3d(${adx}px, ${ady}px, 0) scale(${scale})` },
+          { transform: "translate3d(0, 0, 0) scale(1)" },
+        ],
+        { duration: totalDur, delay, easing: NYX_SPRING, fill: "backwards" }
+      );
+      artAnim.onfinish = () => {
+        art.style.transformOrigin = "";
+      };
+    }
+    if (meta && mFirst) {
+      const mLast = meta.getBoundingClientRect();
+      const mdx = mFirst.left - mLast.left - cdx;
+      const mdy = mFirst.top - mLast.top - cdy;
+      meta.animate(
+        [{ transform: `translate3d(${mdx}px, ${mdy}px, 0)` }, { transform: "translate3d(0, 0, 0)" }],
+        { duration: totalDur, delay, easing: NYX_SPRING, fill: "backwards" }
+      );
+    }
+  });
+}
+
+if (libAlbumsSegEl) {
+  libAlbumsSegEl.querySelectorAll(".nyx-seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.layout === libAlbumsLayout) return;
+      applyLibAlbumsLayout(btn.dataset.layout, true);
+    });
+  });
+  applyLibAlbumsLayout(libAlbumsLayout, false);
+}
 
 // Transport Controls (Full + Mini)
 document.getElementById("btn-play").addEventListener("click", () => rpc("togglePlay").catch(console.error));
@@ -1773,8 +2286,10 @@ function renderCards(items) {
         ${badgeHtml}
         ${fabHtml}
       </div>
-      <div class="card-title">${escapeHtml(item.name)}</div>
-      <div class="card-sub">${escapeHtml(sub)}</div>
+      <div class="card-meta-wrap">
+        <div class="card-title">${escapeHtml(item.name)}</div>
+        <div class="card-sub">${escapeHtml(sub)}</div>
+      </div>
     </div>`;
     })
     .join("");
@@ -1852,12 +2367,26 @@ function bindCardEvents(container) {
     const card = e.target.closest(".media-card");
     if (card) {
       const cType = card.dataset.type || "";
+      const artWrap = card.querySelector(".card-art-wrap");
+      const artImg = card.querySelector(".card-art");
+      const subNode = card.querySelector(".card-sub");
+      const sourceCard = artWrap
+        ? {
+            id: card.dataset.id || "",
+            type: cType,
+            name: card.dataset.name || "",
+            subtitle: subNode ? subNode.textContent || "" : "",
+            artwork: artImg ? artImg.src || "" : "",
+            rect: artWrap.getBoundingClientRect(),
+            radius: getComputedStyle(artWrap).borderRadius || "12px",
+          }
+        : null;
       if (cType === "artists") {
-        openArtist({ artistId: card.dataset.id, artistName: card.dataset.name });
+        openArtist({ artistId: card.dataset.id, artistName: card.dataset.name, sourceCard });
       } else if (cType === "stations" || cType === "station") {
         playStationCard(card.dataset.id, card.dataset.name || "");
       } else {
-        openCollection(cType, card.dataset.id);
+        openCollection(cType, card.dataset.id, false, sourceCard);
       }
     }
   });
@@ -1898,7 +2427,7 @@ function bindSongEvents(container, collectionContext = null) {
       const row = moreBtn.closest(".track-row");
       if (!row) return;
       const rect = moreBtn.getBoundingClientRect();
-      openItemActionMenu(getRowTrackData(row), rect.right - 180, rect.bottom + 6, false);
+      openItemActionMenu(getRowTrackData(row), rect.right - 196, rect.bottom + 6, false, rect.left + rect.width / 2, rect.bottom);
       return;
     }
     const row = e.target.closest(".track-row");
@@ -1990,6 +2519,10 @@ function renderDetailData(d) {
     });
   }
   bindSongEvents(document.getElementById("detail-tracks"), { id: d.id, type: d.type });
+  if (activeDetailFlyer && activeDetailFlyer.isActive()) {
+    const freshArt = el.detailContent.querySelector(".detail-art");
+    if (freshArt) activeDetailFlyer.retarget(freshArt);
+  }
   updateTitlebarScrollTitle();
 }
 
@@ -2052,23 +2585,54 @@ function renderArtistDetail(artist) {
   if (albumsGrid) bindCardEvents(albumsGrid);
   const singlesGrid = document.getElementById("artist-singles-grid");
   if (singlesGrid) bindCardEvents(singlesGrid);
+  if (activeDetailFlyer && activeDetailFlyer.isActive()) {
+    const freshAvatar = el.detailContent.querySelector(".artist-avatar-wrap");
+    if (freshAvatar) activeDetailFlyer.retarget(freshAvatar);
+  }
   updateTitlebarScrollTitle();
 }
 
-async function openArtist({ artistId = "", artistName = "", songCatalogId = "", songId = "", albumId = "" } = {}) {
+let detailLoadSeq = 0;
+
+async function openArtist({ artistId = "", artistName = "", songCatalogId = "", songId = "", albumId = "", sourceCard = null } = {}) {
   const cleanId = String(artistId || "").trim();
   const cleanName = String(artistName || "").trim();
   if (!cleanId && !cleanName && !songCatalogId && !songId && !albumId) return;
 
-  switchView("detail", true, true);
+  const reqSeq = ++detailLoadSeq;
+  switchView("detail", true, true, Boolean(sourceCard && sourceCard.rect), 0);
   currentDetailMode = "artist";
   const cacheKey = `${settings.language || "zh-TW"}|artist|${cleanId || cleanName.toLowerCase() || songCatalogId || albumId}`;
   const cached = detailCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < 120000) {
     renderArtistDetail(cached.artist);
+    if (sourceCard && sourceCard.rect) {
+      const targetAvatar = el.detailContent.querySelector(".artist-avatar-wrap");
+      if (targetAvatar) {
+        activeDetailFlyer = nyxFlyArtwork(sourceCard.rect, sourceCard.radius, targetAvatar, sourceCard.artwork || cached.artist.artwork, 400);
+      }
+    }
     return;
   }
-  el.detailContent.innerHTML = `<div class="skeleton-hint">${escapeHtml(t("artist.loading"))}</div>`;
+  if (sourceCard && sourceCard.rect) {
+    const avatarHtml = sourceCard.artwork
+      ? `<img class="artist-avatar" src="${escapeHtml(sourceCard.artwork)}" alt="" />`
+      : `<div class="artist-avatar-fallback">${escapeHtml((cleanName || "?").slice(0, 1).toUpperCase())}</div>`;
+    el.detailContent.innerHTML = `
+      <div class="artist-hero">
+        <div class="artist-avatar-wrap">${avatarHtml}</div>
+        <div class="detail-info">
+          <h1>${escapeHtml(cleanName || sourceCard.name)}</h1>
+          <div class="artist-genres">${escapeHtml(sourceCard.subtitle || t("artist.genreFallback"))}</div>
+        </div>
+      </div>
+      <div class="skeleton-hint">${escapeHtml(t("artist.loading"))}</div>
+    `;
+    const targetAvatar = el.detailContent.querySelector(".artist-avatar-wrap");
+    if (targetAvatar) activeDetailFlyer = nyxFlyArtwork(sourceCard.rect, sourceCard.radius, targetAvatar, sourceCard.artwork, 400);
+  } else {
+    el.detailContent.innerHTML = `<div class="skeleton-hint">${escapeHtml(t("artist.loading"))}</div>`;
+  }
   try {
     const res = await rpc("getArtistDetail", {
       artistId: cleanId,
@@ -2078,6 +2642,7 @@ async function openArtist({ artistId = "", artistName = "", songCatalogId = "", 
       albumId,
       lang: settings.language,
     });
+    if (reqSeq !== detailLoadSeq) return;
     if (res && res.artist) {
       if (detailCache.size >= 24) {
         const firstKey = detailCache.keys().next().value;
@@ -2090,6 +2655,7 @@ async function openArtist({ artistId = "", artistName = "", songCatalogId = "", 
       renderArtistDetail(res.artist);
     }
   } catch (err) {
+    if (reqSeq !== detailLoadSeq) return;
     el.detailContent.innerHTML = `<div class="skeleton-hint">${escapeHtml(t("artist.notFound", { msg: err.message }))}</div>`;
   }
 }
@@ -2102,26 +2668,63 @@ function invalidateCollectionCache(colId) {
   }
 }
 
-async function openCollection(type, id, bypassCache = false) {
+async function openCollection(type, id, bypassCache = false, sourceCard = null) {
   if (type === "stations" || type === "station") {
     playStationCard(id, "");
     return;
   }
   if (type === "artists") {
-    openArtist({ artistId: id });
+    openArtist({ artistId: id, sourceCard });
     return;
   }
-  switchView("detail", true, true);
+  const reqSeq = ++detailLoadSeq;
+  switchView("detail", true, true, Boolean(sourceCard && sourceCard.rect), 0);
   currentDetailMode = "collection";
   const cacheKey = `${settings.language || "zh-TW"}|${type}|${id}`;
   const cached = !bypassCache ? detailCache.get(cacheKey) : null;
   if (cached && Date.now() - cached.ts < 90000) {
     renderDetailData(cached.detail);
+    if (sourceCard && sourceCard.rect) {
+      const targetArt = el.detailContent.querySelector(".detail-art");
+      if (targetArt) {
+        activeDetailFlyer = nyxFlyArtwork(sourceCard.rect, sourceCard.radius, targetArt, sourceCard.artwork || cached.detail.artwork, 400);
+      }
+      const infoEl = el.detailContent.querySelector(".detail-info");
+      if (infoEl) {
+        infoEl.animate(
+          [{ opacity: 0.25, transform: "translate3d(14px, 0, 0)" }, { opacity: 1, transform: "translate3d(0, 0, 0)" }],
+          { duration: nyxDur(340), easing: NYX_SPRING }
+        );
+      }
+    }
     return;
   }
-  el.detailContent.innerHTML = `<div class="skeleton-hint">${escapeHtml(t("detail.loading"))}</div>`;
+  if (sourceCard && sourceCard.rect) {
+    el.detailContent.innerHTML = `
+      <div class="detail-hero">
+        <img class="detail-art" src="${escapeHtml(sourceCard.artwork)}" alt="" />
+        <div class="detail-info">
+          <h1>${escapeHtml(sourceCard.name)}</h1>
+          <div class="detail-sub">${escapeHtml(sourceCard.subtitle || "Apple Music")}</div>
+        </div>
+      </div>
+      <div class="skeleton-hint">${escapeHtml(t("detail.loading"))}</div>
+    `;
+    const targetArt = el.detailContent.querySelector(".detail-art");
+    if (targetArt) activeDetailFlyer = nyxFlyArtwork(sourceCard.rect, sourceCard.radius, targetArt, sourceCard.artwork, 400);
+    const infoEl = el.detailContent.querySelector(".detail-info");
+    if (infoEl) {
+      infoEl.animate(
+        [{ opacity: 0.25, transform: "translate3d(14px, 0, 0)" }, { opacity: 1, transform: "translate3d(0, 0, 0)" }],
+        { duration: nyxDur(340), easing: NYX_SPRING }
+      );
+    }
+  } else {
+    el.detailContent.innerHTML = `<div class="skeleton-hint">${escapeHtml(t("detail.loading"))}</div>`;
+  }
   try {
     const res = await rpc("getCollectionDetail", { type, id, lang: settings.language, noCache: bypassCache });
+    if (reqSeq !== detailLoadSeq) return;
     if (res && res.detail) {
       if (detailCache.size >= 24) {
         const firstKey = detailCache.keys().next().value;
@@ -2131,6 +2734,7 @@ async function openCollection(type, id, bypassCache = false) {
     }
     renderDetailData(res.detail);
   } catch (err) {
+    if (reqSeq !== detailLoadSeq) return;
     el.detailContent.innerHTML = `<div class="skeleton-hint">${escapeHtml(t("detail.loadFailed", { msg: err.message }))}</div>`;
   }
 }
@@ -2857,7 +3461,7 @@ listen("engine-state", (event) => {
           moreBtn.addEventListener("click", (e) => {
             e.stopPropagation();
             const rect = moreBtn.getBoundingClientRect();
-            openItemActionMenu(getRowTrackData(row), rect.right - 180, rect.bottom + 6, false);
+            openItemActionMenu(getRowTrackData(row), rect.right - 196, rect.bottom + 6, false, rect.left + rect.width / 2, rect.bottom);
           });
         }
         row.addEventListener("contextmenu", (e) => {

@@ -297,9 +297,19 @@
 
             <!-- Library Albums -->
             <section id="view-library-albums" class="view">
-              <div class="page-hero">
-                <h1 class="page-title" data-i18n="page.libAlbums">資料庫專輯</h1>
-                <span id="lib-albums-count" class="page-sub"></span>
+              <div class="page-hero page-hero-split">
+                <div class="page-hero-left">
+                  <h1 class="page-title" data-i18n="page.libAlbums">資料庫專輯</h1>
+                  <span id="lib-albums-count" class="page-sub"></span>
+                </div>
+                <div id="lib-albums-view-seg" class="nyx-seg" role="group" aria-label="檢視方式">
+                  <button type="button" class="nyx-seg-btn active" data-layout="grid" title="網格檢視" data-i18n-title="lib.viewGrid">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>
+                  </button>
+                  <button type="button" class="nyx-seg-btn" data-layout="list" title="列表檢視" data-i18n-title="lib.viewList">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="8" y1="6" x2="20" y2="6"/><line x1="8" y1="12" x2="20" y2="12"/><line x1="8" y1="18" x2="20" y2="18"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/></svg>
+                  </button>
+                </div>
               </div>
               <div id="lib-albums-grid" class="card-grid"></div>
             </section>
@@ -681,7 +691,7 @@
                     <div class="update-meta-col">
                       <div class="setting-name update-title-row">
                         <span>Nyx</span>
-                        <span id="app-version-badge" class="version-pill">v0.2.5</span>
+                        <span id="app-version-badge" class="version-pill">v0.2.6</span>
                       </div>
                       <div id="update-status-desc" class="setting-desc" data-i18n="set.updateStatus.idle">自動從 GitHub Releases 檢查最新版本</div>
                       <div id="update-progress-wrap" class="update-progress-wrap hidden">

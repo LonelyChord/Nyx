@@ -790,6 +790,15 @@ body.immersive-open .stage {
   animation: viewEnter calc(380ms * var(--anim-scale)) var(--spring-soft) backwards;
 }
 
+.view.active.no-enter-anim,
+.view.active.no-enter-anim .detail-hero,
+.view.active.no-enter-anim .artist-hero,
+.view.active.no-enter-anim .media-card,
+.view.active.no-enter-anim .track-row,
+.view.active.cards-settled .media-card {
+  animation: none !important;
+}
+
 @keyframes viewEnter {
   from {
     opacity: 0;
@@ -1274,17 +1283,22 @@ body.motion-on .media-card:hover .card-art {
   padding: 20px 36px 104px;
   display: flex;
   flex-direction: column;
-  background: rgba(14, 15, 22, 0.62);
+  background: rgba(14, 15, 22, 0.72);
   opacity: 0;
   pointer-events: none;
-  transform: translateY(28px) scale(0.982);
-  transition: opacity calc(380ms * var(--anim-scale)) var(--spring-soft), transform calc(460ms * var(--anim-scale)) var(--spring-soft);
+  visibility: hidden;
+  will-change: clip-path, opacity;
 }
 
 .immersive-overlay.open {
   opacity: 1;
   pointer-events: auto;
-  transform: none;
+  visibility: visible;
+}
+
+.immersive-overlay.morphing {
+  visibility: visible;
+  pointer-events: none;
 }
 
 .immersive-topbar {
@@ -1295,6 +1309,7 @@ body.motion-on .media-card:hover .card-art {
 }
 
 .immersive-tabs {
+  position: relative;
   display: inline-flex;
   padding: 4px;
   border-radius: 999px;
@@ -1302,6 +1317,8 @@ body.motion-on .media-card:hover .card-art {
 }
 
 .imm-tab {
+  position: relative;
+  z-index: 1;
   padding: 6px 16px;
   border: none;
   border-radius: 999px;
@@ -1311,12 +1328,15 @@ body.motion-on .media-card:hover .card-art {
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
-  transition: background 180ms, color 180ms;
+  transition: color 180ms ease;
 }
 
 .imm-tab.active {
-  background: rgba(255, 255, 255, 0.18);
   color: #fff;
+}
+
+.immersive-tabs:not(.has-seg-pill) .imm-tab.active {
+  background: rgba(255, 255, 255, 0.18);
 }
 
 .imm-close {
@@ -1359,12 +1379,6 @@ body.motion-on .media-card:hover .card-art {
   align-items: center;
   justify-content: center;
   margin-bottom: 18px;
-  transform: scale(0.94);
-  transition: transform calc(520ms * var(--anim-scale)) var(--spring-soft), box-shadow calc(420ms * var(--anim-scale)) ease;
-}
-
-.immersive-overlay.open .imm-cover-wrap {
-  transform: scale(1);
 }
 
 .imm-artwork {
@@ -2015,8 +2029,6 @@ body.theme-light .immersive-overlay {
 
 .media-card {
   contain: layout style paint;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 235px;
 }
 
 .track-row {
@@ -2298,7 +2310,6 @@ body.theme-light .mini-icon-btn.active {
   flex-direction: column;
   gap: 2px;
   transform-origin: top left;
-  animation: menuPop calc(220ms * var(--anim-scale)) var(--spring-soft) backwards;
 }
 
 @keyframes menuPop {
@@ -2622,10 +2633,13 @@ body.theme-light .toast.toast-error {
 .imm-close:active,
 .imm-act-btn:active,
 .theme-choice:active,
-.user-pill:active,
-.dock-left:active {
+.user-pill:active {
   transform: scale(0.95) !important;
   transition-duration: 95ms !important;
+}
+
+.dock-left:active {
+  background: rgba(255, 255, 255, 0.14);
 }
 
 .nav-item:active {
@@ -3339,4 +3353,190 @@ body.theme-light .mini-vol-hud {
 .toast-action-btn:hover {
   filter: brightness(1.12);
   transform: scale(1.03);
+}
+
+/* Continuity Motion System: Shared Artwork Flyer, Fluid Segmented Pills & Library List Mode */
+.nyx-fly-art {
+  position: fixed;
+  z-index: 420;
+  pointer-events: none;
+  object-fit: cover;
+  overflow: hidden;
+  transform-origin: top left;
+  will-change: transform, border-radius;
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.45);
+}
+
+.nyx-seg-pill {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+  pointer-events: none;
+  will-change: transform, width;
+  z-index: 0;
+}
+
+body.theme-light .nyx-seg-pill {
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.1);
+}
+
+body.theme-light .immersive-tabs.has-seg-pill .imm-tab.active {
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-1);
+}
+
+.theme-choices.has-seg-pill {
+  position: relative;
+  padding: 4px;
+  gap: 4px;
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.theme-choices.has-seg-pill .nyx-seg-pill {
+  border-radius: 9px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+  box-shadow: 0 0 0 1px var(--accent-soft);
+}
+
+.theme-choices.has-seg-pill .theme-choice {
+  position: relative;
+  z-index: 1;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+}
+
+.theme-choices.has-seg-pill .theme-choice.active {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+}
+
+body.theme-light .theme-choices.has-seg-pill {
+  background: rgba(15, 23, 42, 0.06);
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+body.theme-light .theme-choices.has-seg-pill .nyx-seg-pill {
+  background: #ffffff;
+  border-color: var(--accent);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+}
+
+/* Library Albums Grid / List Toggle & FLIP List Layout */
+.page-hero-split {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.page-hero-left {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  min-width: 0;
+}
+
+.nyx-seg {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  flex-shrink: 0;
+}
+
+.nyx-seg-btn {
+  position: relative;
+  z-index: 1;
+  width: 32px;
+  height: 26px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: color 160ms ease;
+}
+
+.nyx-seg-btn.active {
+  color: #ffffff;
+}
+
+body.theme-light .nyx-seg {
+  background: rgba(15, 23, 42, 0.07);
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+body.theme-light .nyx-seg-btn.active {
+  color: var(--text-1);
+}
+
+.card-grid.is-list-mode {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.card-grid.is-list-mode .media-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  contain: none;
+  content-visibility: visible;
+}
+
+.card-grid.is-list-mode .card-art-wrap {
+  width: 52px;
+  height: 52px;
+  margin-bottom: 0;
+  border-radius: 8px;
+  flex-shrink: 0;
+}
+
+.card-grid.is-list-mode .card-play-fab {
+  width: 30px;
+  height: 30px;
+  right: 50%;
+  bottom: 50%;
+  transform: translate(50%, 50%) scale(0.86);
+}
+
+.card-grid.is-list-mode .media-card:hover .card-play-fab {
+  transform: translate(50%, 50%) scale(1);
+}
+
+.card-grid.is-list-mode .card-meta-wrap {
+  flex: 1;
+  min-width: 0;
+}
+
+.card-grid.is-list-mode .card-title {
+  font-size: 14px;
+  margin-bottom: 2px;
+}
+
+.card-grid.is-list-mode .card-sub {
+  font-size: 12.5px;
+}
+
+.card-meta-wrap {
+  min-width: 0;
 }
