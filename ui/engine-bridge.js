@@ -779,7 +779,34 @@
             type: "ratings",
             attributes: { value: 1 },
           });
-          emitToHost("rpc_result", id, { ok: true });
+          emitToHost("rpc_result", id, { ok: true, loved: true });
+          break;
+        }
+        case "unloveSong": {
+          const targetId = String(params.catalogId || params.id || "").trim();
+          const isLibSong = targetId.startsWith("i.");
+          const ratingType = isLibSong ? "library-songs" : "songs";
+          if (!targetId) throw new Error("缺少歌曲識別碼");
+          await apiMutate(mk, "DELETE", `/v1/me/ratings/${ratingType}/${targetId}`, {});
+          emitToHost("rpc_result", id, { ok: true, loved: false });
+          break;
+        }
+        case "getSongRating": {
+          if (!mk.isAuthorized) {
+            emitToHost("rpc_result", id, { ok: true, loved: false });
+            break;
+          }
+          const targetId = String(params.catalogId || params.id || "").trim();
+          if (!targetId) {
+            emitToHost("rpc_result", id, { ok: true, loved: false });
+            break;
+          }
+          const isLibSong = targetId.startsWith("i.");
+          const ratingType = isLibSong ? "library-songs" : "songs";
+          const res = await apiGet(mk, `/v1/me/ratings/${ratingType}/${targetId}`, undefined, { cache: "no-store" }).catch(() => null);
+          const item = res && Array.isArray(res.data) ? res.data[0] : null;
+          const val = item && item.attributes ? Number(item.attributes.value || 0) : 0;
+          emitToHost("rpc_result", id, { ok: true, loved: val === 1 });
           break;
         }
         case "signOut": {

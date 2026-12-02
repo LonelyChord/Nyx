@@ -3,13 +3,19 @@
 mod discord_rpc;
 
 use discord_rpc::{DiscordActivityPayload, DiscordRpcState};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tauri::{
-    window::Color, AppHandle, Emitter, LogicalSize, Manager, PhysicalSize, State, Theme, WebviewUrl,
-    WebviewWindowBuilder, WindowEvent,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    window::Color,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State, Theme,
+    WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_updater::UpdaterExt;
 
@@ -85,7 +91,18 @@ mod win_icon {
     }
 }
 
-struct WindowBoundsState(Mutex<Option<PhysicalSize<u32>>>);
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
+struct SavedWindowBounds {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+}
+
+struct WindowBoundsState(Mutex<Option<SavedWindowBounds>>);
+
+struct CloseToTrayState(AtomicBool);
 
 #[derive(Default, Clone, Copy)]
 struct MiniState {
@@ -99,6 +116,129 @@ struct MiniState {
 }
 
 struct MiniModeState(Mutex<MiniState>);
+
+fn window_state_path(app: &AppHandle) -> Option<PathBuf> {
+    let dir = app.path().app_data_dir().ok()?;
+    let _ = fs::create_dir_all(&dir);
+    Some(dir.join("window-state.json"))
+}
+
+fn load_window_bounds(app: &AppHandle) -> Option<SavedWindowBounds> {
+    let path = window_state_path(app)?;
+    let raw = fs::read_to_string(path).ok()?;
+    let parsed: SavedWindowBounds = serde_json::from_str(&raw).ok()?;
+    if parsed.width < 940 || parsed.width > 5120 || parsed.height < 640 || parsed.height > 2880 {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn save_window_bounds_to_disk(app: &AppHandle, bounds: SavedWindowBounds) {
+    if bounds.width < 940 || bounds.height < 640 {
+        return;
+    }
+    if let Some(path) = window_state_path(app) {
+        if let Ok(json) = serde_json::to_string_pretty(&bounds) {
+            let _ = fs::write(path, json);
+        }
+    }
+}
+
+fn persist_current_window_bounds(app: &AppHandle) {
+    let is_mini = app
+        .state::<MiniModeState>()
+        .0
+        .lock()
+        .map(|s| s.enabled)
+        .unwrap_or(false);
+    let mut to_save = app
+        .state::<WindowBoundsState>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| *g);
+
+    if !is_mini {
+        if let Some(win) = app.get_webview_window("main") {
+            let is_max = win.is_maximized().unwrap_or(false);
+            if is_max {
+                if let Some(ref mut b) = to_save {
+                    b.maximized = true;
+                } else {
+                    to_save = Some(SavedWindowBounds {
+                        x: 100,
+                        y: 100,
+                        width: 1280,
+                        height: 820,
+                        maximized: true,
+                    });
+                }
+            } else if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
+                if size.width >= 940 && size.height >= 640 {
+                    let b = SavedWindowBounds {
+                        x: pos.x,
+                        y: pos.y,
+                        width: size.width,
+                        height: size.height,
+                        maximized: false,
+                    };
+                    if let Ok(mut g) = app.state::<WindowBoundsState>().0.lock() {
+                        *g = Some(b);
+                    }
+                    to_save = Some(b);
+                }
+            }
+        }
+    }
+
+    if let Some(bounds) = to_save {
+        save_window_bounds_to_disk(app, bounds);
+    }
+}
+
+fn position_is_on_screen(win: &tauri::WebviewWindow, x: i32, y: i32, w: u32, h: u32) -> bool {
+    let Ok(monitors) = win.available_monitors() else {
+        return false;
+    };
+    let cx = x + (w as i32) / 2;
+    let cy = y + (h as i32) / 2;
+    monitors.into_iter().any(|m| {
+        let pos = m.position();
+        let size = m.size();
+        cx >= pos.x
+            && cx <= pos.x + size.width as i32
+            && cy >= pos.y
+            && cy <= pos.y + size.height as i32
+    })
+}
+
+fn show_and_focus_main(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn build_tray_menu(
+    app: &AppHandle,
+    show_label: &str,
+    play_label: &str,
+    prev_label: &str,
+    next_label: &str,
+    quit_label: &str,
+) -> tauri::Result<Menu<tauri::Wry>> {
+    let item_show = MenuItem::with_id(app, "tray_show", show_label, true, None::<&str>)?;
+    let item_play = MenuItem::with_id(app, "tray_play_pause", play_label, true, None::<&str>)?;
+    let item_prev = MenuItem::with_id(app, "tray_prev", prev_label, true, None::<&str>)?;
+    let item_next = MenuItem::with_id(app, "tray_next", next_label, true, None::<&str>)?;
+    let item_sep = PredefinedMenuItem::separator(app)?;
+    let item_quit = MenuItem::with_id(app, "tray_quit", quit_label, true, None::<&str>)?;
+    Menu::with_items(
+        app,
+        &[&item_show, &item_play, &item_prev, &item_next, &item_sep, &item_quit],
+    )
+}
 
 fn opaque_bg_color(is_light: bool) -> Color {
     if is_light {
@@ -237,8 +377,7 @@ fn set_mini_backdrop(
     let win = app
         .get_webview_window("main")
         .ok_or_else(|| "找不到主視窗".to_string())?;
-    {
-        let mut st = mini_state.0.lock().unwrap();
+    if let Ok(mut st) = mini_state.0.lock() {
         if st.enabled {
             let base_w = if capsule_shape { 388.0 } else { 368.0 };
             let base_h = 152.0;
@@ -281,18 +420,38 @@ fn set_mini_mode(
         .ok_or_else(|| "找不到主視窗".to_string())?;
 
     if enabled {
-        if win.is_maximized().unwrap_or(false) {
+        let was_maximized = win.is_maximized().unwrap_or(false);
+        if was_maximized {
+            if let Ok(mut b) = bounds_state.0.lock() {
+                if let Some(ref mut prev) = *b {
+                    prev.maximized = true;
+                } else {
+                    *b = Some(SavedWindowBounds {
+                        x: 100,
+                        y: 100,
+                        width: 1280,
+                        height: 820,
+                        maximized: true,
+                    });
+                }
+            }
             let _ = win.unmaximize();
-        }
-        if let Ok(size) = win.inner_size() {
+        } else if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
             if size.width > 500 && size.height > 300 {
-                *bounds_state.0.lock().unwrap() = Some(size);
+                if let Ok(mut b) = bounds_state.0.lock() {
+                    *b = Some(SavedWindowBounds {
+                        x: pos.x,
+                        y: pos.y,
+                        width: size.width,
+                        height: size.height,
+                        maximized: false,
+                    });
+                }
             }
         }
         let base_w = if capsule_shape { 388.0 } else { 368.0 };
         let base_h = 152.0;
-        {
-            let mut st = mini_state.0.lock().unwrap();
+        if let Ok(mut st) = mini_state.0.lock() {
             st.enabled = true;
             st.capsule_shape = capsule_shape;
             st.base_w = base_w;
@@ -305,14 +464,12 @@ fn set_mini_mode(
         let _ = win.set_max_size(Some(LogicalSize::new((base_w * 1.5).round(), (base_h * 1.5).round())));
         let _ = win.set_size(LogicalSize::new(base_w, base_h));
         let _ = win.set_always_on_top(always_on_top);
-        {
-            let mut st = mini_state.0.lock().unwrap();
+        if let Ok(mut st) = mini_state.0.lock() {
             st.adjusting = false;
         }
         apply_mini_backdrop(&win, translucent_window, gaussian_blur, capsule_shape, is_light);
     } else {
-        {
-            let mut st = mini_state.0.lock().unwrap();
+        if let Ok(mut st) = mini_state.0.lock() {
             st.enabled = false;
             st.capsule_shape = false;
             st.adjusting = false;
@@ -321,13 +478,51 @@ fn set_mini_mode(
         let _ = win.set_always_on_top(false);
         let _ = win.set_max_size(None::<LogicalSize<f64>>);
         let _ = win.set_min_size(Some(LogicalSize::new(940.0, 640.0)));
-        if let Some(prev) = bounds_state.0.lock().unwrap().take() {
-            let _ = win.set_size(prev);
+        let prev = bounds_state.0.lock().ok().and_then(|g| *g);
+        if let Some(prev) = prev {
+            let _ = win.set_size(PhysicalSize::new(prev.width, prev.height));
+            if position_is_on_screen(&win, prev.x, prev.y, prev.width, prev.height) {
+                let _ = win.set_position(PhysicalPosition::new(prev.x, prev.y));
+            }
+            if prev.maximized {
+                let _ = win.maximize();
+            }
         } else {
             let _ = win.set_size(LogicalSize::new(1280.0, 820.0));
         }
     }
     Ok(())
+}
+
+#[tauri::command]
+fn set_close_to_tray(tray_state: State<CloseToTrayState>, enabled: bool) -> Result<(), String> {
+    tray_state.0.store(enabled, Ordering::Relaxed);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_tray_labels(
+    app: AppHandle,
+    show: String,
+    play: String,
+    prev: String,
+    next: String,
+    quit: String,
+) -> Result<(), String> {
+    if let Some(tray) = app.tray_by_id("nyx-tray") {
+        let menu = build_tray_menu(&app, &show, &play, &prev, &next, &quit)
+            .map_err(|e| e.to_string())?;
+        tray.set_menu(Some(menu)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn reload_engine(app: AppHandle) -> Result<(), String> {
+    let engine = app
+        .get_webview_window("engine")
+        .ok_or_else(|| "找不到引擎視窗".to_string())?;
+    engine.eval("window.location.reload();").map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -496,19 +691,57 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn ensure_valid_webview2_runtime() {
+    if std::env::var_os("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER").is_some() {
+        return;
+    }
+    fn find_valid_ver_dir(base: &std::path::Path) -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = fs::read_dir(base)
+            .ok()?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && p.join("msedgewebview2.exe").is_file())
+            .collect();
+        candidates.sort();
+        candidates.pop()
+    }
+
+    let sys_base = PathBuf::from(r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application");
+    if find_valid_ver_dir(&sys_base).is_some() {
+        return;
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let user_base = PathBuf::from(local_app_data)
+            .join("Microsoft")
+            .join("EdgeWebView")
+            .join("Application");
+        if let Some(valid_dir) = find_valid_ver_dir(&user_base) {
+            std::env::set_var("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", &valid_dir);
+        }
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "windows")]
+    ensure_valid_webview2_runtime();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(WindowBoundsState(Mutex::new(None)))
+        .manage(CloseToTrayState(AtomicBool::new(true)))
         .manage(MiniModeState(Mutex::new(MiniState::default())))
         .manage(DiscordRpcState::spawn())
         .invoke_handler(tauri::generate_handler![
             engine_rpc,
             set_engine_visible,
+            reload_engine,
             open_official_lossless,
             set_mini_mode,
             set_mini_backdrop,
             set_always_on_top,
+            set_close_to_tray,
+            set_tray_labels,
             set_app_theme,
             update_discord_rpc,
             get_app_version,
@@ -531,6 +764,20 @@ fn main() {
                 .center()
                 .build()?;
 
+            // Restore previously saved normal window bounds if valid & visible on current display
+            if let Some(saved) = load_window_bounds(app.handle()) {
+                if let Ok(mut g) = app.state::<WindowBoundsState>().0.lock() {
+                    *g = Some(saved);
+                }
+                let _ = main_win.set_size(PhysicalSize::new(saved.width, saved.height));
+                if position_is_on_screen(&main_win, saved.x, saved.y, saved.width, saved.height) {
+                    let _ = main_win.set_position(PhysicalPosition::new(saved.x, saved.y));
+                }
+                if saved.maximized {
+                    let _ = main_win.maximize();
+                }
+            }
+
             let _ = main_win.set_background_color(Some(opaque_bg_color(false)));
             let _ = main_win.set_icon(tauri::image::Image::new(ICON_LIGHT_RGBA, 256, 256));
             #[cfg(target_os = "windows")]
@@ -538,17 +785,127 @@ fn main() {
                 win_icon::apply_light_icon(hwnd.0);
             }
 
+            // System Tray with playback controls and restore/quit actions
+            let tray_menu = build_tray_menu(
+                app.handle(),
+                "顯示 Nyx",
+                "播放 / 暫停",
+                "上一首",
+                "下一首",
+                "完全退出",
+            )?;
+
+            let _tray = TrayIconBuilder::with_id("nyx-tray")
+                .icon(tauri::image::Image::new(ICON_LIGHT_RGBA, 256, 256))
+                .tooltip("Nyx")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "tray_show" => show_and_focus_main(app),
+                    "tray_play_pause" => {
+                        if let Some(engine) = app.get_webview_window("engine") {
+                            let _ = engine.eval("window.__AM_ENGINE_BRIDGE__ && window.__AM_ENGINE_BRIDGE__.handleRpc({ id: 'tray', method: 'togglePlay', params: {} });");
+                        }
+                    }
+                    "tray_prev" => {
+                        if let Some(engine) = app.get_webview_window("engine") {
+                            let _ = engine.eval("window.__AM_ENGINE_BRIDGE__ && window.__AM_ENGINE_BRIDGE__.handleRpc({ id: 'tray', method: 'previous', params: {} });");
+                        }
+                    }
+                    "tray_next" => {
+                        if let Some(engine) = app.get_webview_window("engine") {
+                            let _ = engine.eval("window.__AM_ENGINE_BRIDGE__ && window.__AM_ENGINE_BRIDGE__.handleRpc({ id: 'tray', method: 'next', params: {} });");
+                        }
+                    }
+                    "tray_quit" => {
+                        persist_current_window_bounds(app);
+                        app.state::<DiscordRpcState>().shutdown();
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| match event {
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                    | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } => {
+                        show_and_focus_main(tray.app_handle());
+                    }
+                    _ => {}
+                })
+                .build(app)?;
+
             let app_handle = app.handle().clone();
             let main_win_evt = main_win.clone();
             main_win.on_window_event(move |event| match event {
-                WindowEvent::CloseRequested { .. } => {
-                    app_handle.state::<DiscordRpcState>().shutdown();
-                    app_handle.exit(0);
+                WindowEvent::CloseRequested { api, .. } => {
+                    persist_current_window_bounds(&app_handle);
+                    let hide_to_tray = app_handle
+                        .state::<CloseToTrayState>()
+                        .0
+                        .load(Ordering::Relaxed);
+                    if hide_to_tray {
+                        api.prevent_close();
+                        let _ = main_win_evt.hide();
+                    } else {
+                        app_handle.state::<DiscordRpcState>().shutdown();
+                        app_handle.exit(0);
+                    }
+                }
+                WindowEvent::Moved(phys_pos) => {
+                    let is_mini = app_handle
+                        .state::<MiniModeState>()
+                        .0
+                        .lock()
+                        .map(|s| s.enabled)
+                        .unwrap_or(false);
+                    if !is_mini && !main_win_evt.is_maximized().unwrap_or(false) {
+                        if let Ok(size) = main_win_evt.inner_size() {
+                            if size.width >= 940 && size.height >= 640 {
+                                if let Ok(mut g) = app_handle.state::<WindowBoundsState>().0.lock() {
+                                    *g = Some(SavedWindowBounds {
+                                        x: phys_pos.x,
+                                        y: phys_pos.y,
+                                        width: size.width,
+                                        height: size.height,
+                                        maximized: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
                 WindowEvent::Resized(phys_size) => {
                     let mini_state = app_handle.state::<MiniModeState>();
-                    let mut st = mini_state.0.lock().unwrap();
-                    if !st.enabled || st.adjusting || st.base_w <= 0.0 || st.base_h <= 0.0 {
+                    let Ok(mut st) = mini_state.0.lock() else {
+                        return;
+                    };
+                    if !st.enabled {
+                        drop(st);
+                        if !main_win_evt.is_maximized().unwrap_or(false)
+                            && phys_size.width >= 940
+                            && phys_size.height >= 640
+                        {
+                            if let Ok(pos) = main_win_evt.outer_position() {
+                                if let Ok(mut g) = app_handle.state::<WindowBoundsState>().0.lock() {
+                                    *g = Some(SavedWindowBounds {
+                                        x: pos.x,
+                                        y: pos.y,
+                                        width: phys_size.width,
+                                        height: phys_size.height,
+                                        maximized: false,
+                                    });
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    if st.adjusting || st.base_w <= 0.0 || st.base_h <= 0.0 {
                         return;
                     }
                     let dpi = main_win_evt.scale_factor().unwrap_or(1.0).max(0.5);
@@ -571,8 +928,9 @@ fn main() {
                         st.last_h = th;
                         drop(st);
                         let _ = main_win_evt.set_size(LogicalSize::new(tw, th));
-                        let mut st2 = mini_state.0.lock().unwrap();
-                        st2.adjusting = false;
+                        if let Ok(mut st2) = mini_state.0.lock() {
+                            st2.adjusting = false;
+                        }
                     } else {
                         st.last_w = lw;
                         st.last_h = lh;
