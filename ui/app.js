@@ -824,9 +824,11 @@ const NYX_SPRING = "cubic-bezier(0.32, 0.72, 0, 1)";
 const NYX_PILL_SPRING = "cubic-bezier(0.28, 1.12, 0.36, 1)";
 
 function nyxDur(ms) {
+  if (!ms || ms <= 0) return 0;
   const preset = getAnimPreset();
   const scale = preset === "fast" ? 0.62 : preset === "full" ? 1.28 : 1.0;
-  return Math.max(80, Math.round(ms * scale));
+  const scaled = Math.round(ms * scale);
+  return ms < 80 ? Math.max(1, scaled) : Math.max(80, scaled);
 }
 
 function rectToClipInset(frameRect, boxRect, radiusPx) {
@@ -854,14 +856,23 @@ function cancelAllArtworkFlyers() {
   activeDetailFlyer = null;
 }
 
-function nyxFlyArtwork(fromRect, fromRadius, toEl, artSrc, durationMs = 420, easing = NYX_SPRING) {
+function normalizeFlyShadow(shadowStr, scaleFactor = 1) {
+  const s = String(shadowStr || "").trim();
+  if (!s || s === "none") return "0px 0px 0px 0px rgba(0, 0, 0, 0)";
+  if (Math.abs(scaleFactor - 1) < 0.005) return s;
+  return s.replace(/(-?\d*\.?\d+)px/g, (_, num) => `${(parseFloat(num) * scaleFactor).toFixed(2)}px`);
+}
+
+function nyxFlyArtwork(fromRect, fromRadius, toEl, artSrc, durationMs = 420, easing = NYX_SPRING, fromShadow = "") {
   if (!fromRect || !toEl || !fromRect.width || !fromRect.height) return null;
-  const toRect = toEl.getBoundingClientRect();
+  let toRect = toEl.getBoundingClientRect();
   if (!toRect.width || !toRect.height) return null;
   const src = artSrc || (toEl.tagName === "IMG" ? toEl.src : (toEl.querySelector("img") && toEl.querySelector("img").src) || "");
   if (!src) return null;
 
-  const toRadiusStr = getComputedStyle(toEl).borderRadius || "12px";
+  const toCS = getComputedStyle(toEl);
+  const toRadiusStr = toCS.borderRadius || "12px";
+  const toShadowRaw = toCS.boxShadow || "none";
   const fromR = parseRadiusPx(fromRadius, fromRect.width);
   const toR = parseRadiusPx(toRadiusStr, toRect.width);
   const isCircle =
@@ -873,7 +884,9 @@ function nyxFlyArtwork(fromRect, fromRadius, toEl, artSrc, durationMs = 420, eas
   // Always rasterize the flyer at the larger box size so artwork stays razor-sharp and corners stay proportional
   const expanding = toRect.width >= fromRect.width;
   const baseRect = expanding ? toRect : fromRect;
-  const smallScale = Math.min(fromRect.width, toRect.width) / Math.max(1, baseRect.width);
+  const scaleX = (expanding ? fromRect.width : toRect.width) / Math.max(1, baseRect.width);
+  const scaleY = (expanding ? fromRect.height : toRect.height) / Math.max(1, baseRect.height);
+  const smallScale = Math.min(scaleX, scaleY);
 
   const flyer = document.createElement("img");
   flyer.src = src;
@@ -888,41 +901,110 @@ function nyxFlyArtwork(fromRect, fromRadius, toEl, artSrc, durationMs = 420, eas
   let currentTarget = toEl;
   currentTarget.style.visibility = "hidden";
 
-  const startRadius = isCircle ? "50%" : `${(expanding ? fromR / smallScale : fromR).toFixed(1)}px`;
-  const endRadius = isCircle ? "50%" : `${(expanding ? toR : toR / smallScale).toFixed(1)}px`;
+  const invScale = 1 / Math.max(0.05, smallScale);
+  const startRadius = isCircle ? "50%" : `${(expanding ? fromR * invScale : fromR).toFixed(1)}px`;
+  const endRadius = isCircle ? "50%" : `${(expanding ? toR : toR * invScale).toFixed(1)}px`;
+  const startShadow = normalizeFlyShadow(fromShadow, expanding ? invScale : 1);
+  const endShadow = normalizeFlyShadow(toShadowRaw, expanding ? 1 : invScale);
   const startTransform = expanding
-    ? `translate3d(${fromRect.left - toRect.left}px, ${fromRect.top - toRect.top}px, 0) scale(${smallScale})`
-    : "translate3d(0, 0, 0) scale(1)";
+    ? `translate3d(${(fromRect.left - toRect.left).toFixed(2)}px, ${(fromRect.top - toRect.top).toFixed(2)}px, 0) scale(${scaleX.toFixed(5)}, ${scaleY.toFixed(5)})`
+    : "translate3d(0, 0, 0) scale(1, 1)";
   const endTransform = expanding
-    ? "translate3d(0, 0, 0) scale(1)"
-    : `translate3d(${toRect.left - fromRect.left}px, ${toRect.top - fromRect.top}px, 0) scale(${smallScale})`;
+    ? "translate3d(0, 0, 0) scale(1, 1)"
+    : `translate3d(${(toRect.left - fromRect.left).toFixed(2)}px, ${(toRect.top - fromRect.top).toFixed(2)}px, 0) scale(${scaleX.toFixed(5)}, ${scaleY.toFixed(5)})`;
 
-  const anim = flyer.animate(
+  const totalDur = nyxDur(durationMs);
+  const startedAt = performance.now();
+  let anim = flyer.animate(
     [
-      { transform: startTransform, borderRadius: startRadius },
-      { transform: endTransform, borderRadius: endRadius },
+      { transform: startTransform, borderRadius: startRadius, boxShadow: startShadow },
+      { transform: endTransform, borderRadius: endRadius, boxShadow: endShadow },
     ],
-    { duration: nyxDur(durationMs), easing, fill: "forwards" }
+    { duration: totalDur, easing, fill: "forwards" }
   );
 
   let cleaned = false;
+  let safetyTimer = 0;
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
+    if (safetyTimer) {
+      clearTimeout(safetyTimer);
+      safetyTimer = 0;
+    }
     if (currentTarget) currentTarget.style.visibility = "";
     flyer.remove();
     activeFlyers.delete(handle);
     if (activeDetailFlyer === handle) activeDetailFlyer = null;
   };
 
+  const bindAnimCleanup = (a, waitMs) => {
+    a.onfinish = cleanup;
+    a.oncancel = cleanup;
+    if (safetyTimer) clearTimeout(safetyTimer);
+    safetyTimer = setTimeout(() => {
+      try {
+        a.cancel();
+      } catch (_) {}
+      cleanup();
+    }, waitMs + 180);
+  };
+
   const handle = {
-    anim,
+    get anim() {
+      return anim;
+    },
     isActive: () => !cleaned,
     retarget: (nextEl) => {
       if (cleaned || !nextEl) return;
       if (currentTarget) currentTarget.style.visibility = "";
       currentTarget = nextEl;
       currentTarget.style.visibility = "hidden";
+      const nextRect = nextEl.getBoundingClientRect();
+      if (
+        nextRect.width > 0 &&
+        nextRect.height > 0 &&
+        (Math.abs(nextRect.left - toRect.left) > 0.5 ||
+          Math.abs(nextRect.top - toRect.top) > 0.5 ||
+          Math.abs(nextRect.width - toRect.width) > 0.5 ||
+          Math.abs(nextRect.height - toRect.height) > 0.5)
+      ) {
+        const curRect = flyer.getBoundingClientRect();
+        const curCS = getComputedStyle(flyer);
+        const nextCS = getComputedStyle(nextEl);
+        const remMs = Math.max(120, Math.round(totalDur - (performance.now() - startedAt)));
+        toRect = nextRect;
+        anim.onfinish = null;
+        anim.oncancel = null;
+        try {
+          anim.cancel();
+        } catch (_) {}
+        flyer.style.left = `${nextRect.left}px`;
+        flyer.style.top = `${nextRect.top}px`;
+        flyer.style.width = `${nextRect.width}px`;
+        flyer.style.height = `${nextRect.height}px`;
+        const rSx = curRect.width / Math.max(1, nextRect.width);
+        const rSy = curRect.height / Math.max(1, nextRect.height);
+        const rInv = 1 / Math.max(0.05, Math.min(rSx, rSy));
+        const rStartRad = isCircle ? "50%" : `${(parseRadiusPx(curCS.borderRadius, curRect.width) * rInv).toFixed(1)}px`;
+        const rEndRad = isCircle ? "50%" : `${parseRadiusPx(nextCS.borderRadius, nextRect.width).toFixed(1)}px`;
+        anim = flyer.animate(
+          [
+            {
+              transform: `translate3d(${(curRect.left - nextRect.left).toFixed(2)}px, ${(curRect.top - nextRect.top).toFixed(2)}px, 0) scale(${rSx.toFixed(5)}, ${rSy.toFixed(5)})`,
+              borderRadius: rStartRad,
+              boxShadow: normalizeFlyShadow(curCS.boxShadow, rInv),
+            },
+            {
+              transform: "translate3d(0, 0, 0) scale(1, 1)",
+              borderRadius: rEndRad,
+              boxShadow: normalizeFlyShadow(nextCS.boxShadow, 1),
+            },
+          ],
+          { duration: remMs, easing, fill: "forwards" }
+        );
+        bindAnimCleanup(anim, remMs);
+      }
     },
     cancel: () => {
       try {
@@ -932,8 +1014,7 @@ function nyxFlyArtwork(fromRect, fromRadius, toEl, artSrc, durationMs = 420, eas
     },
   };
   activeFlyers.add(handle);
-  anim.onfinish = cleanup;
-  anim.oncancel = cleanup;
+  bindAnimCleanup(anim, totalDur);
   return handle;
 }
 
@@ -1015,18 +1096,26 @@ function closeActionMenu(instant = false) {
     actionMenuEl.classList.add("hidden");
     return;
   }
+  const closeDur = nyxDur(150);
   const anim = actionMenuEl.animate(
     [
       { opacity: 1, transform: "scale(1)", filter: "blur(0px)" },
       { opacity: 0, transform: "scale(0.86)", filter: "blur(3px)" },
     ],
-    { duration: nyxDur(150), easing: NYX_SPRING, fill: "forwards" }
+    { duration: closeDur, easing: NYX_SPRING, fill: "forwards" }
   );
-  anim.onfinish = () => {
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
     if (tok !== actionMenuCloseToken) return;
     actionMenuEl.classList.add("hidden");
-    anim.cancel();
+    try {
+      anim.cancel();
+    } catch (_) {}
   };
+  anim.onfinish = finish;
+  setTimeout(finish, closeDur + 100);
 }
 
 function closePlaylistModal() {
@@ -1178,7 +1267,7 @@ function openItemActionMenu(item, clientX, clientY, isCollection = false, anchor
   actionMenuEl.style.transformOrigin = `${ox.toFixed(0)}px ${oy.toFixed(0)}px`;
   const openAnim = actionMenuEl.animate(
     [
-      { opacity: 0, transform: "scale(0.8)", filter: "blur(4px)" },
+      { opacity: 0.001, transform: "scale(0.8)", filter: "blur(4px)" },
       { opacity: 1, transform: "scale(1)", filter: "blur(0px)" },
     ],
     { duration: nyxDur(240), easing: NYX_SPRING }
@@ -1345,10 +1434,12 @@ function seekByDelta(deltaSec) {
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     const devMenuWasOpen = audioDeviceMenuEl && !audioDeviceMenuEl.classList.contains("hidden");
-    closeActionMenu();
-    closePlaylistModal();
-    if (devMenuWasOpen) {
-      closeAudioDeviceMenu();
+    const actionMenuWasOpen = actionMenuEl && !actionMenuEl.classList.contains("hidden");
+    const plModalWasOpen = playlistModalEl && !playlistModalEl.classList.contains("hidden");
+    if (devMenuWasOpen || actionMenuWasOpen || plModalWasOpen) {
+      if (actionMenuWasOpen) closeActionMenu();
+      if (plModalWasOpen) closePlaylistModal();
+      if (devMenuWasOpen) closeAudioDeviceMenu();
       return;
     }
     if (cinemaOpen) {
@@ -1688,7 +1779,7 @@ function switchView(viewName, pushHistory = true, forcePushDetail = false, skipE
   if (viewName !== "detail") detailLoadSeq++;
   if (cinemaOpen && typeof toggleCinema === "function") toggleCinema(false, true);
   if (typeof resetImmersiveTransitionState === "function") resetImmersiveTransitionState();
-  el.immersive.classList.remove("open", "morphing");
+  el.immersive.classList.remove("open", "morphing", "closing");
   document.body.classList.remove("immersive-open");
   immersiveOpen = false;
   if (viewName === "search" && !lastSearchTerm && el.searchContent && !el.searchContent.innerHTML.trim()) {
@@ -1718,6 +1809,7 @@ el.btnBack.addEventListener("click", () => {
         id: activeId,
         rect: heroArt.getBoundingClientRect(),
         radius: getComputedStyle(heroArt).borderRadius,
+        shadow: getComputedStyle(heroArt).boxShadow,
         src: imgNode ? imgNode.src : "",
       };
     }
@@ -1743,7 +1835,7 @@ el.btnBack.addEventListener("click", () => {
           if (targetArt) {
             const tr = targetArt.getBoundingClientRect();
             if (tr.width > 0 && tr.bottom > 0 && tr.top < window.innerHeight) {
-              nyxFlyArtwork(returnMorph.rect, returnMorph.radius, targetArt, returnMorph.src, 340);
+              nyxFlyArtwork(returnMorph.rect, returnMorph.radius, targetArt, returnMorph.src, 340, NYX_SPRING, returnMorph.shadow);
             }
           }
           break;
@@ -1766,8 +1858,13 @@ document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
 // Immersive Overlay with Continuity Sheet & 1:1 Cover Morph
 let immersiveOpen = false;
 let immAnimToken = 0;
+let immMorphTimer = 0;
 
 function resetImmersiveTransitionState() {
+  if (immMorphTimer) {
+    clearTimeout(immMorphTimer);
+    immMorphTimer = 0;
+  }
   const dockCover = document.querySelector(".dock-cover-box");
   const immCover = document.querySelector(".imm-cover-wrap");
   const immTopbar = el.immersive ? el.immersive.querySelector(".immersive-topbar") : null;
@@ -1777,6 +1874,7 @@ function resetImmersiveTransitionState() {
   cancelAllArtworkFlyers();
   if (dockCover) dockCover.style.visibility = "";
   if (immCover) immCover.style.visibility = "";
+  if (el.immersive) el.immersive.classList.remove("morphing", "closing");
   [el.immersive, immTopbar, immRight, ...immMetaNodes].forEach((node) => {
     if (node) node.getAnimations().forEach((a) => a.cancel());
   });
@@ -1799,10 +1897,13 @@ function toggleImmersive(forceState) {
   resetImmersiveTransitionState();
 
   if (next) {
+    if (!cinemaOpen && immRightEl && immBodyEl && immRightEl.parentElement !== immBodyEl) {
+      immBodyEl.appendChild(immRightEl);
+    }
+    const immRightLive = el.immersive.querySelector(".imm-right") || immRight;
     const dockRect = dockCover ? dockCover.getBoundingClientRect() : null;
     const dockRadius = dockCover ? getComputedStyle(dockCover).borderRadius : "10px";
-    const frameRect = pageFrame ? pageFrame.getBoundingClientRect() : null;
-    const capRect = capsule ? capsule.getBoundingClientRect() : null;
+    const dockShadow = dockCover ? getComputedStyle(dockCover).boxShadow : "none";
 
     el.immersive.classList.add("open", "morphing");
     document.body.classList.add("immersive-open");
@@ -1812,85 +1913,89 @@ function toggleImmersive(forceState) {
     refreshAllSegmentedPills(false);
     if (typeof ensureTickLoop === "function") ensureTickLoop();
 
-    const totalDur = nyxDur(440);
-    if (frameRect && capRect && capRect.width > 0) {
-      const startClip = rectToClipInset(frameRect, capRect, 22);
-      const sheetAnim = el.immersive.animate(
-        [
-          { clipPath: startClip, opacity: 0.9 },
-          { clipPath: "inset(0px 0px 0px 0px round 18px)", opacity: 1 },
-        ],
-        { duration: totalDur, easing: NYX_SPRING }
-      );
-      sheetAnim.onfinish = () => {
-        if (tok === immAnimToken) el.immersive.classList.remove("morphing");
-      };
-    } else {
-      el.immersive.classList.remove("morphing");
-    }
-
+    // Measure immCover target rect & launch artwork flight BEFORE applying sheetAnim transform so landing is pixel-exact!
     if (dockRect && immCover && currentArt) {
-      nyxFlyArtwork(dockRect, dockRadius, immCover, currentArt, 440);
+      nyxFlyArtwork(dockRect, dockRadius, immCover, currentArt, 400, NYX_SPRING, dockShadow);
     }
 
-    [immTopbar, ...immMetaNodes, immRight].forEach((node, idx) => {
-      if (!node) return;
-      node.animate(
-        [
-          { opacity: 0, transform: "translate3d(0, 12px, 0)" },
-          { opacity: 1, transform: "translate3d(0, 0, 0)" },
-        ],
-        { duration: nyxDur(300), delay: nyxDur(65 + Math.min(idx, 3) * 28), easing: NYX_SPRING, fill: "backwards" }
-      );
-    });
+    const totalDur = nyxDur(380);
+    let openDone = false;
+    const finishOpen = () => {
+      if (openDone) return;
+      openDone = true;
+      if (immMorphTimer) {
+        clearTimeout(immMorphTimer);
+        immMorphTimer = 0;
+      }
+      if (tok !== immAnimToken) return;
+      el.immersive.classList.remove("morphing", "closing");
+      [el.immersive, immTopbar, ...immMetaNodes, immRightLive].forEach((node) => {
+        if (node) node.getAnimations().forEach((a) => a.cancel());
+      });
+      void el.immersive.offsetHeight;
+    };
+
+    // Single unified GPU opacity + gentle slide layer (no clip-path + nested child WAAPI layers that can drop tiles on idle wake-up)
+    const sheetAnim = el.immersive.animate(
+      [
+        { opacity: 0.001, transform: "translate3d(0, 22px, 0) scale(0.988)" },
+        { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+      ],
+      { duration: totalDur, easing: NYX_SPRING }
+    );
+    sheetAnim.onfinish = finishOpen;
+    sheetAnim.oncancel = finishOpen;
+    immMorphTimer = setTimeout(finishOpen, totalDur + 120);
   } else {
-    const frameRect = pageFrame ? pageFrame.getBoundingClientRect() : null;
-    const capRect = capsule ? capsule.getBoundingClientRect() : null;
     const immRect = immCover ? immCover.getBoundingClientRect() : null;
     const immRadius = immCover ? getComputedStyle(immCover).borderRadius : "18px";
+    const immShadow = immCover ? getComputedStyle(immCover).boxShadow : "none";
 
-    el.immersive.classList.add("morphing");
+    el.immersive.classList.add("morphing", "closing");
     updateTitlebarScrollTitle();
 
-    const totalDur = nyxDur(360);
-    [immTopbar, ...immMetaNodes, immRight].forEach((node) => {
-      if (!node) return;
-      node.animate([{ opacity: 1 }, { opacity: 0 }], { duration: nyxDur(130), easing: "ease-out", fill: "forwards" });
-    });
+    const totalDur = nyxDur(300);
 
     if (immRect && dockCover && currentArt) {
       if (immCover) immCover.style.visibility = "hidden";
-      nyxFlyArtwork(immRect, immRadius, dockCover, currentArt, 360);
+      nyxFlyArtwork(immRect, immRadius, dockCover, currentArt, 320, NYX_SPRING, immShadow);
     }
 
+    let closeDone = false;
     const finishClose = () => {
+      if (closeDone) return;
+      closeDone = true;
+      if (immMorphTimer) {
+        clearTimeout(immMorphTimer);
+        immMorphTimer = 0;
+      }
       if (tok !== immAnimToken) return;
       if (immCover) immCover.style.visibility = "";
-      el.immersive.classList.remove("open", "morphing");
+      el.immersive.classList.remove("open", "morphing", "closing");
       document.body.classList.remove("immersive-open");
-      [immTopbar, ...immMetaNodes, immRight].forEach((node) => {
+      [el.immersive, immTopbar, ...immMetaNodes, immRight].forEach((node) => {
         if (node) node.getAnimations().forEach((a) => a.cancel());
       });
       if (typeof ensureTickLoop === "function") ensureTickLoop();
     };
 
-    if (frameRect && capRect && capRect.width > 0) {
-      const endClip = rectToClipInset(frameRect, capRect, 22);
-      const sheetAnim = el.immersive.animate(
-        [
-          { clipPath: "inset(0px 0px 0px 0px round 18px)", opacity: 1 },
-          { clipPath: endClip, opacity: 0.72 },
-        ],
-        { duration: totalDur, easing: NYX_SPRING, fill: "forwards" }
-      );
-      sheetAnim.onfinish = () => {
-        // Hide overlay BEFORE cancelling forwards clipPath to prevent a 1-frame flash
-        finishClose();
-        sheetAnim.cancel();
-      };
-    } else {
+    const sheetAnim = el.immersive.animate(
+      [
+        { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+        { opacity: 0, transform: "translate3d(0, 20px, 0) scale(0.988)" },
+      ],
+      { duration: totalDur, easing: NYX_SPRING, fill: "forwards" }
+    );
+    sheetAnim.onfinish = () => {
       finishClose();
-    }
+      sheetAnim.cancel();
+    };
+    immMorphTimer = setTimeout(() => {
+      finishClose();
+      try {
+        sheetAnim.cancel();
+      } catch (_) {}
+    }, totalDur + 120);
   }
 }
 
@@ -1962,14 +2067,18 @@ function setCinemaRightCollapsed(collapsed, animate = true) {
       );
     }
 
+    const fadeDur = nyxDur(260);
     const fadeOut = el.cinemaRightSlot.animate(
       [
         { opacity: 1, transform: "translate3d(0, 0, 0)" },
         { opacity: 0, transform: "translate3d(28px, 0, 0)" },
       ],
-      { duration: nyxDur(260), easing: "ease-out", fill: "forwards" }
+      { duration: fadeDur, easing: "ease-out", fill: "forwards" }
     );
-    fadeOut.onfinish = () => {
+    let fadeDone = false;
+    const finishCollapse = () => {
+      if (fadeDone) return;
+      fadeDone = true;
       if (rTok !== cinemaRightAnimToken) return;
       el.cinemaOverlay.classList.remove("right-collapsing");
       el.cinemaRightSlot.style.position = "";
@@ -1978,9 +2087,14 @@ function setCinemaRightCollapsed(collapsed, animate = true) {
       el.cinemaRightSlot.style.width = "";
       el.cinemaRightSlot.style.height = "";
       el.cinemaRightSlot.style.pointerEvents = "";
-      fadeOut.cancel();
+      try {
+        fadeOut.cancel();
+      } catch (_) {}
       if (typeof ensureTickLoop === "function") ensureTickLoop();
     };
+    fadeOut.onfinish = finishCollapse;
+    fadeOut.oncancel = finishCollapse;
+    setTimeout(finishCollapse, fadeDur + 120);
   } else {
     el.cinemaOverlay.classList.remove("right-collapsed", "right-collapsing");
     const leftLast = cinemaLeft.getBoundingClientRect();
@@ -1993,7 +2107,7 @@ function setCinemaRightCollapsed(collapsed, animate = true) {
     }
     el.cinemaRightSlot.animate(
       [
-        { opacity: 0, transform: "translate3d(28px, 0, 0)" },
+        { opacity: 0.001, transform: "translate3d(28px, 0, 0)" },
         { opacity: 1, transform: "translate3d(0, 0, 0)" },
       ],
       { duration: nyxDur(360), delay: nyxDur(80), easing: NYX_CINEMA_EASE, fill: "backwards" }
@@ -2038,19 +2152,27 @@ function closeAudioDeviceMenu(instant = false) {
     audioDeviceMenuEl.classList.add("hidden");
     return;
   }
+  const closeDur = nyxDur(150);
   const anim = audioDeviceMenuEl.animate(
     [
       { opacity: 1, transform: "scale(1) translate3d(0, 0, 0)" },
       { opacity: 0, transform: "scale(0.94) translate3d(0, 6px, 0)" },
     ],
-    { duration: nyxDur(150), easing: "ease-out", fill: "forwards" }
+    { duration: closeDur, easing: "ease-out", fill: "forwards" }
   );
-  anim.onfinish = () => {
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
     if (tok === audioDeviceMenuCloseToken) {
       audioDeviceMenuEl.classList.add("hidden");
     }
-    anim.cancel();
+    try {
+      anim.cancel();
+    } catch (_) {}
   };
+  anim.onfinish = finish;
+  setTimeout(finish, closeDur + 100);
 }
 
 async function openAudioDeviceMenu(anchorBtn) {
@@ -2101,7 +2223,7 @@ async function openAudioDeviceMenu(anchorBtn) {
   audioDeviceMenuEl.classList.remove("hidden");
   const openAnim = audioDeviceMenuEl.animate(
     [
-      { opacity: 0, transform: "scale(0.92) translate3d(0, 8px, 0)" },
+      { opacity: 0.001, transform: "scale(0.92) translate3d(0, 8px, 0)" },
       { opacity: 1, transform: "scale(1) translate3d(0, 0, 0)" },
     ],
     { duration: nyxDur(220), easing: NYX_SPRING, fill: "backwards" }
@@ -2287,6 +2409,9 @@ function resetCinemaTransitionState() {
   const r = getCinemaMorphRefs();
   cancelAllArtworkFlyers();
   document.body.classList.remove("cinema-morphing", "cinema-capsule-hidden");
+  if (el.cinemaOverlay) {
+    el.cinemaOverlay.classList.remove("morphing", "closing");
+  }
   [
     r.cinemaCover,
     r.dockCover,
@@ -2370,7 +2495,9 @@ function resetCinemaTransitionState() {
 function toggleCinema(forceState, instant = false) {
   if (!el.cinemaOverlay) return;
   const next = typeof forceState === "boolean" ? forceState : !cinemaOpen;
-  if (next === cinemaOpen && !el.cinemaOverlay.classList.contains("morphing")) return;
+  const overlayHasOpen = el.cinemaOverlay.classList.contains("open");
+  const overlayMorphing = el.cinemaOverlay.classList.contains("morphing") || el.cinemaOverlay.classList.contains("closing");
+  if (next === cinemaOpen && next === overlayHasOpen && !overlayMorphing) return;
   const tok = ++cinemaAnimToken;
   cinemaOpen = next;
 
@@ -2379,12 +2506,14 @@ function toggleCinema(forceState, instant = false) {
   resetCinemaTransitionState();
 
   if (next) {
+    el.cinemaOverlay.classList.remove("open");
     cinemaOpenedFromImmersive = Boolean(immersiveOpen);
     refreshCinemaAudioDevice();
     const srcCover = cinemaOpenedFromImmersive && r.immCover ? r.immCover : r.dockCover;
     const snap = {
       coverRect: srcCover ? srcCover.getBoundingClientRect() : null,
       coverRadius: srcCover ? getComputedStyle(srcCover).borderRadius : "16px",
+      coverShadow: srcCover ? getComputedStyle(srcCover).boxShadow : "none",
       titleRect: getTextVisualRect(cinemaOpenedFromImmersive ? el.immTitle : el.dockTitle),
       titleFs: parseFloat(getComputedStyle(cinemaOpenedFromImmersive ? el.immTitle : el.dockTitle).fontSize) || 20,
       artistRect: getTextVisualRect(cinemaOpenedFromImmersive ? el.immArtist : el.dockArtist),
@@ -2407,7 +2536,7 @@ function toggleCinema(forceState, instant = false) {
     }
 
     cinemaRightCollapsed = false;
-    el.cinemaOverlay.classList.remove("right-collapsed", "right-collapsing");
+    el.cinemaOverlay.classList.remove("right-collapsed", "right-collapsing", "closing");
 
     // Add cinema-morphing BEFORE cinema-open so .app-shell NEVER flashes to opacity:0 during layout measurement!
     if (!instant) {
@@ -2426,11 +2555,50 @@ function toggleCinema(forceState, instant = false) {
     if (typeof ensureTickLoop === "function") ensureTickLoop();
 
     if (instant) {
-      el.cinemaOverlay.classList.remove("morphing");
+      el.cinemaOverlay.classList.remove("morphing", "closing");
       return;
     }
 
     const openDur = 500;
+    cinemaMorphTimer = setTimeout(() => {
+      cinemaMorphTimer = 0;
+      if (tok !== cinemaAnimToken) return;
+      document.body.classList.remove("cinema-morphing", "cinema-capsule-hidden");
+      el.cinemaOverlay.classList.remove("morphing", "closing");
+      [
+        r.sidebar,
+        r.titlebar,
+        r.immTopbar,
+        r.pageFrame,
+        el.immAlbum,
+        r.immActions,
+        r.dockLeft,
+        r.cinemaBackdrop,
+        r.cinemaTopbar,
+        r.btnCinemaAddPl,
+        el.cinemaAlbum,
+        r.cinemaVolMaxIco,
+        r.btnCinemaDevice,
+        r.btnCinemaTabQueue,
+        immRightEl,
+      ].forEach((node) => {
+        if (node) node.getAnimations().forEach((a) => a.cancel());
+      });
+      [
+        r.immCover,
+        el.immTitle,
+        el.immArtist,
+        r.dockTransport,
+        r.dockScrubber,
+        r.volumeBox,
+        el.btnDockLove,
+        r.btnDockMore,
+        r.btnLyrics,
+      ].forEach((node) => {
+        if (node) node.style.visibility = "";
+      });
+      void el.cinemaOverlay.offsetHeight;
+    }, nyxDur(openDur + 40));
 
     // Hide ONLY the shared source nodes that physically fly across (so zero ghost duplicates)
     [
@@ -2485,7 +2653,7 @@ function toggleCinema(forceState, instant = false) {
 
     // Soft cross-fade of Cinema backdrop tint
     if (r.cinemaBackdrop) {
-      r.cinemaBackdrop.animate([{ opacity: 0 }, { opacity: 1 }], {
+      r.cinemaBackdrop.animate([{ opacity: 0.001 }, { opacity: 1 }], {
         duration: nyxDur(380),
         easing: "ease-out",
         fill: "backwards",
@@ -2494,7 +2662,7 @@ function toggleCinema(forceState, instant = false) {
 
     // 1. 1:1 High-Res Shared Album Artwork Flight (unified fluid curve!)
     if (snap.coverRect && snap.coverRect.width > 0 && r.cinemaCover && currentArt) {
-      nyxFlyArtwork(snap.coverRect, snap.coverRadius, r.cinemaCover, currentArt, openDur, NYX_CINEMA_EASE);
+      nyxFlyArtwork(snap.coverRect, snap.coverRadius, r.cinemaCover, currentArt, openDur, NYX_CINEMA_EASE, snap.coverShadow);
     }
 
     // 2. Live Lyrics / Queue Column Fluid Glide
@@ -2562,7 +2730,7 @@ function toggleCinema(forceState, instant = false) {
       scaleMode: "uniform",
     });
 
-    // 7. Cinema-ONLY elements gently FADE IN (zero abrupt pop-in!)
+    // 7. Cinema-ONLY elements gently FADE IN (start at 0.001 so Chromium GPU always rasterizes layer on frame 0!)
     [
       { node: r.cinemaTopbar, y: -6, delay: 150, dur: 320 },
       { node: r.btnCinemaAddPl, y: 0, delay: 160, dur: 280 },
@@ -2572,7 +2740,7 @@ function toggleCinema(forceState, instant = false) {
       { node: r.btnCinemaTabQueue, y: 0, delay: 180, dur: 280 },
     ].forEach(({ node, y, delay, dur }) => {
       if (!node) return;
-      const fromKf = y ? { opacity: 0, transform: `translate3d(0, ${y}px, 0)` } : { opacity: 0 };
+      const fromKf = y ? { opacity: 0.001, transform: `translate3d(0, ${y}px, 0)` } : { opacity: 0.001 };
       const toKf = y ? { opacity: 1, transform: "translate3d(0, 0, 0)" } : { opacity: 1 };
       node.animate([fromKf, toKf], {
         duration: nyxDur(dur),
@@ -2581,36 +2749,13 @@ function toggleCinema(forceState, instant = false) {
         fill: "backwards",
       });
     });
-
-    cinemaMorphTimer = setTimeout(() => {
-      cinemaMorphTimer = 0;
-      if (tok !== cinemaAnimToken) return;
-      document.body.classList.remove("cinema-morphing", "cinema-capsule-hidden");
-      el.cinemaOverlay.classList.remove("morphing");
-      [r.sidebar, r.titlebar, r.immTopbar, r.pageFrame, el.immAlbum, r.immActions, r.dockLeft].forEach((node) => {
-        if (node) node.getAnimations().forEach((a) => a.cancel());
-      });
-      [
-        r.immCover,
-        el.immTitle,
-        el.immArtist,
-        r.dockTransport,
-        r.dockScrubber,
-        r.volumeBox,
-        el.btnDockLove,
-        r.btnDockMore,
-        r.btnLyrics,
-      ].forEach((node) => {
-        if (node) node.style.visibility = "";
-      });
-    }, nyxDur(openDur + 40));
   } else {
     const finishInstantClose = () => {
       if (tok !== cinemaAnimToken) return;
       if (immRightEl && immBodyEl && immRightEl.parentElement !== immBodyEl) {
         immBodyEl.appendChild(immRightEl);
       }
-      el.cinemaOverlay.classList.remove("open", "morphing");
+      el.cinemaOverlay.classList.remove("open", "morphing", "closing");
       document.body.classList.remove("cinema-open", "cinema-morphing", "cinema-capsule-hidden");
       if (immersiveOpen) {
         updateLyricScrollTarget(true);
@@ -2628,6 +2773,7 @@ function toggleCinema(forceState, instant = false) {
     const snap = {
       coverRect: r.cinemaCover ? r.cinemaCover.getBoundingClientRect() : null,
       coverRadius: r.cinemaCover ? getComputedStyle(r.cinemaCover).borderRadius : "16px",
+      coverShadow: r.cinemaCover ? getComputedStyle(r.cinemaCover).boxShadow : "none",
       titleRect: getTextVisualRect(el.cinemaTitle),
       titleFs: el.cinemaTitle ? parseFloat(getComputedStyle(el.cinemaTitle).fontSize) || 17 : 17,
       artistRect: getTextVisualRect(el.cinemaArtist),
@@ -2654,10 +2800,48 @@ function toggleCinema(forceState, instant = false) {
       immBodyEl.appendChild(immRightEl);
     }
 
-    // Keep #cinema-overlay open (non-interactive) ONLY to smoothly FADE OUT Cinema-only elements!
-    el.cinemaOverlay.classList.add("morphing");
+    // Keep #cinema-overlay open (non-interactive via .closing) ONLY to smoothly FADE OUT Cinema-only elements!
+    el.cinemaOverlay.classList.add("morphing", "closing");
     document.body.classList.remove("cinema-open");
     document.body.classList.add("cinema-morphing", "cinema-capsule-hidden");
+
+    const closeDur = 460;
+    cinemaMorphTimer = setTimeout(() => {
+      cinemaMorphTimer = 0;
+      if (tok !== cinemaAnimToken) return;
+      el.cinemaOverlay.classList.remove("open", "morphing", "closing");
+      document.body.classList.remove("cinema-morphing", "cinema-capsule-hidden");
+      [
+        r.cinemaBackdrop,
+        r.cinemaTopbar,
+        r.btnCinemaAddPl,
+        r.btnCinemaDevice,
+        r.btnCinemaTabQueue,
+        r.sidebar,
+        r.titlebar,
+        r.immTopbar,
+        el.immAlbum,
+        r.immActions,
+        r.dockLeft,
+        immRightEl,
+      ].forEach((node) => {
+        if (node) node.getAnimations().forEach((a) => a.cancel());
+      });
+      [
+        r.cinemaCover,
+        el.cinemaTitle,
+        el.cinemaArtist,
+        el.btnCinemaLove,
+        r.btnCinemaMore,
+        r.cinemaScrubber,
+        r.cinemaTransport,
+        r.cinemaVolumeRow,
+        r.btnCinemaTabLyrics,
+      ].forEach((node) => {
+        if (node) node.style.visibility = "";
+      });
+      if (el.immersive) void el.immersive.offsetHeight;
+    }, nyxDur(closeDur + 40));
 
     // Hide Cinema's shared elements immediately while Cinema-only elements fade smoothly out
     [
@@ -2676,7 +2860,7 @@ function toggleCinema(forceState, instant = false) {
     [r.cinemaBackdrop, r.cinemaTopbar, r.btnCinemaAddPl, r.btnCinemaDevice, r.btnCinemaTabQueue].forEach((node) => {
       if (!node) return;
       node.animate([{ opacity: 1 }, { opacity: 0 }], {
-        duration: nyxDur(220),
+        duration: nyxDur(190),
         easing: "ease-out",
         fill: "forwards",
       });
@@ -2695,13 +2879,12 @@ function toggleCinema(forceState, instant = false) {
     }
     if (typeof ensureTickLoop === "function") ensureTickLoop();
 
-    const closeDur = 460;
     const toImm = Boolean(cinemaOpenedFromImmersive && immersiveOpen);
     const targetCover = toImm && r.immCover ? r.immCover : r.dockCover;
 
     // 1. 1:1 Shared Artwork Flight back (unified fluid curve!)
     if (snap.coverRect && snap.coverRect.width > 0 && targetCover && currentArt) {
-      nyxFlyArtwork(snap.coverRect, snap.coverRadius, targetCover, currentArt, closeDur, NYX_CINEMA_EASE);
+      nyxFlyArtwork(snap.coverRect, snap.coverRadius, targetCover, currentArt, closeDur, NYX_CINEMA_EASE, snap.coverShadow);
     }
 
     // 2. Live Lyrics / Queue Column glides seamlessly back into Sidebar Immersive (or fades in if collapsed)
@@ -2715,7 +2898,7 @@ function toggleCinema(forceState, instant = false) {
       } else {
         immRightEl.animate(
           [
-            { opacity: 0, transform: "translate3d(24px, 0, 0)" },
+            { opacity: 0.001, transform: "translate3d(24px, 0, 0)" },
             { opacity: 1, transform: "translate3d(0, 0, 0)" },
           ],
           { duration: nyxDur(340), delay: nyxDur(100), easing: NYX_CINEMA_EASE, fill: "backwards" }
@@ -2747,7 +2930,7 @@ function toggleCinema(forceState, instant = false) {
         if (!node) return;
         node.animate(
           [
-            { opacity: 0, transform: "translate3d(0, 6px, 0)" },
+            { opacity: 0.001, transform: "translate3d(0, 6px, 0)" },
             { opacity: 1, transform: "translate3d(0, 0, 0)" },
           ],
           { duration: nyxDur(280), delay: nyxDur(150), easing: "ease-out", fill: "backwards" }
@@ -2791,7 +2974,7 @@ function toggleCinema(forceState, instant = false) {
     if (r.sidebar) {
       r.sidebar.animate(
         [
-          { transform: "translate3d(-28px, 0, 0)", opacity: 0 },
+          { transform: "translate3d(-28px, 0, 0)", opacity: 0.001 },
           { transform: "translate3d(0, 0, 0)", opacity: 1 },
         ],
         { duration: nyxDur(380), easing: NYX_CINEMA_EASE, fill: "backwards" }
@@ -2801,43 +2984,20 @@ function toggleCinema(forceState, instant = false) {
       if (!node) return;
       node.animate(
         [
-          { transform: "translate3d(0, -10px, 0)", opacity: 0 },
+          { transform: "translate3d(0, -10px, 0)", opacity: 0.001 },
           { transform: "translate3d(0, 0, 0)", opacity: 1 },
         ],
         { duration: nyxDur(320), delay: nyxDur(80), easing: "ease-out", fill: "backwards" }
       );
     });
     if (r.dockLeft) {
-      r.dockLeft.animate([{ opacity: 0 }, { opacity: 1 }], {
+      r.dockLeft.animate([{ opacity: 0.001 }, { opacity: 1 }], {
         duration: nyxDur(260),
         delay: nyxDur(150),
         easing: "ease-out",
         fill: "backwards",
       });
     }
-
-    cinemaMorphTimer = setTimeout(() => {
-      cinemaMorphTimer = 0;
-      if (tok !== cinemaAnimToken) return;
-      el.cinemaOverlay.classList.remove("open", "morphing");
-      document.body.classList.remove("cinema-morphing", "cinema-capsule-hidden");
-      [r.cinemaBackdrop, r.cinemaTopbar, r.btnCinemaAddPl, r.btnCinemaDevice, r.btnCinemaTabQueue].forEach((node) => {
-        if (node) node.getAnimations().forEach((a) => a.cancel());
-      });
-      [
-        r.cinemaCover,
-        el.cinemaTitle,
-        el.cinemaArtist,
-        el.btnCinemaLove,
-        r.btnCinemaMore,
-        r.cinemaScrubber,
-        r.cinemaTransport,
-        r.cinemaVolumeRow,
-        r.btnCinemaTabLyrics,
-      ].forEach((node) => {
-        if (node) node.style.visibility = "";
-      });
-    }, nyxDur(closeDur + 40));
   }
 }
 
@@ -3192,7 +3352,7 @@ function applyLibAlbumsLayout(mode, animateFlip = false) {
     if (meta) meta.getAnimations().forEach((a) => a.cancel());
 
     const cLast = card.getBoundingClientRect();
-    const delay = Math.min(idx, 10) * 14;
+    const delay = nyxDur(Math.min(idx, 10) * 14);
     const cdx = cFirst.left - cLast.left;
     const cdy = cFirst.top - cLast.top;
     card.animate(
@@ -3212,9 +3372,11 @@ function applyLibAlbumsLayout(mode, animateFlip = false) {
         ],
         { duration: totalDur, delay, easing: NYX_SPRING, fill: "backwards" }
       );
-      artAnim.onfinish = () => {
+      const resetArtOrigin = () => {
         art.style.transformOrigin = "";
       };
+      artAnim.onfinish = resetArtOrigin;
+      artAnim.oncancel = resetArtOrigin;
     }
     if (meta && mFirst) {
       const mLast = meta.getBoundingClientRect();
@@ -3556,6 +3718,7 @@ function bindCardEvents(container) {
             artwork: artImg ? artImg.src || "" : "",
             rect: artWrap.getBoundingClientRect(),
             radius: getComputedStyle(artWrap).borderRadius || "12px",
+            shadow: getComputedStyle(artWrap).boxShadow || "none",
           }
         : null;
       if (cType === "artists") {
@@ -3786,7 +3949,7 @@ async function openArtist({ artistId = "", artistName = "", songCatalogId = "", 
     if (sourceCard && sourceCard.rect) {
       const targetAvatar = el.detailContent.querySelector(".artist-avatar-wrap");
       if (targetAvatar) {
-        activeDetailFlyer = nyxFlyArtwork(sourceCard.rect, sourceCard.radius, targetAvatar, sourceCard.artwork || cached.artist.artwork, 400);
+        activeDetailFlyer = nyxFlyArtwork(sourceCard.rect, sourceCard.radius, targetAvatar, sourceCard.artwork || cached.artist.artwork, 400, NYX_SPRING, sourceCard.shadow);
       }
     }
     return;
@@ -3806,7 +3969,7 @@ async function openArtist({ artistId = "", artistName = "", songCatalogId = "", 
       <div class="skeleton-hint">${escapeHtml(t("artist.loading"))}</div>
     `;
     const targetAvatar = el.detailContent.querySelector(".artist-avatar-wrap");
-    if (targetAvatar) activeDetailFlyer = nyxFlyArtwork(sourceCard.rect, sourceCard.radius, targetAvatar, sourceCard.artwork, 400);
+    if (targetAvatar) activeDetailFlyer = nyxFlyArtwork(sourceCard.rect, sourceCard.radius, targetAvatar, sourceCard.artwork, 400, NYX_SPRING, sourceCard.shadow);
   } else {
     el.detailContent.innerHTML = `<div class="skeleton-hint">${escapeHtml(t("artist.loading"))}</div>`;
   }
@@ -3864,7 +4027,7 @@ async function openCollection(type, id, bypassCache = false, sourceCard = null) 
     if (sourceCard && sourceCard.rect) {
       const targetArt = el.detailContent.querySelector(".detail-art");
       if (targetArt) {
-        activeDetailFlyer = nyxFlyArtwork(sourceCard.rect, sourceCard.radius, targetArt, sourceCard.artwork || cached.detail.artwork, 400);
+        activeDetailFlyer = nyxFlyArtwork(sourceCard.rect, sourceCard.radius, targetArt, sourceCard.artwork || cached.detail.artwork, 400, NYX_SPRING, sourceCard.shadow);
       }
       const infoEl = el.detailContent.querySelector(".detail-info");
       if (infoEl) {
@@ -3888,7 +4051,7 @@ async function openCollection(type, id, bypassCache = false, sourceCard = null) 
       <div class="skeleton-hint">${escapeHtml(t("detail.loading"))}</div>
     `;
     const targetArt = el.detailContent.querySelector(".detail-art");
-    if (targetArt) activeDetailFlyer = nyxFlyArtwork(sourceCard.rect, sourceCard.radius, targetArt, sourceCard.artwork, 400);
+    if (targetArt) activeDetailFlyer = nyxFlyArtwork(sourceCard.rect, sourceCard.radius, targetArt, sourceCard.artwork, 400, NYX_SPRING, sourceCard.shadow);
     const infoEl = el.detailContent.querySelector(".detail-info");
     if (infoEl) {
       infoEl.animate(

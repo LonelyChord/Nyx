@@ -802,7 +802,7 @@ body.immersive-open .stage {
 
 @keyframes viewEnter {
   from {
-    opacity: 0;
+    opacity: 0.001;
     transform: translateY(14px) scale(0.992);
   }
   to {
@@ -867,7 +867,7 @@ body.immersive-open .stage {
 
 @keyframes cardFade {
   from {
-    opacity: 0;
+    opacity: 0.001;
     transform: translateY(12px) scale(0.975);
   }
   to {
@@ -1284,11 +1284,12 @@ body.motion-on .media-card:hover .card-art {
   padding: 20px 36px 104px;
   display: flex;
   flex-direction: column;
+  border-radius: 19px;
   background: rgba(14, 15, 22, 0.72);
   opacity: 0;
   pointer-events: none;
   visibility: hidden;
-  will-change: clip-path, opacity;
+  transition: background-color calc(360ms * var(--anim-scale)) ease;
 }
 
 .immersive-overlay.open {
@@ -1299,6 +1300,9 @@ body.motion-on .media-card:hover .card-art {
 
 .immersive-overlay.morphing {
   visibility: visible;
+}
+
+.immersive-overlay.closing {
   pointer-events: none;
 }
 
@@ -1429,7 +1433,7 @@ body.motion-on .media-card:hover .card-art {
 
 @keyframes immPaneEnter {
   from {
-    opacity: 0;
+    opacity: 0.001;
     transform: translateY(10px);
   }
   to {
@@ -1829,21 +1833,6 @@ body.cinema-capsule-hidden .playbar-capsule::before {
   filter: drop-shadow(0 0 9px var(--accent-glow));
 }
 
-#btn-shuffle.active,
-#btn-cinema-shuffle.active {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.16);
-  border-radius: 9px;
-  opacity: 1;
-}
-
-#btn-shuffle.active:hover,
-#btn-cinema-shuffle.active:hover {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.24);
-  filter: drop-shadow(0 0 8px rgba(255, 255, 255, 0.35));
-}
-
 .t-btn.t-main {
   width: 38px;
   height: 38px;
@@ -2073,6 +2062,11 @@ body.theme-light .immersive-overlay {
   contain-intrinsic-size: auto 56px;
 }
 
+.queue-scroll .track-row {
+  contain: none;
+  content-visibility: visible;
+}
+
 body.page-hidden .ambient-img,
 body.page-hidden .ambient-orb {
   animation-play-state: paused !important;
@@ -2158,21 +2152,6 @@ body.theme-light .t-btn:hover {
 body.theme-light .t-btn.active:hover {
   color: var(--accent);
   filter: drop-shadow(0 0 8px var(--accent-glow));
-}
-
-body.theme-light #btn-shuffle.active,
-body.theme-light #btn-cinema-shuffle.active {
-  color: #11141c;
-  background: rgba(15, 23, 42, 0.12);
-  border-radius: 9px;
-  opacity: 1;
-}
-
-body.theme-light #btn-shuffle.active:hover,
-body.theme-light #btn-cinema-shuffle.active:hover {
-  color: #000000;
-  background: rgba(15, 23, 42, 0.18);
-  filter: drop-shadow(0 0 7px rgba(15, 23, 42, 0.22));
 }
 
 body.theme-light .theme-choice.active {
@@ -2365,7 +2344,7 @@ body.theme-light .mini-icon-btn.active {
 
 @keyframes menuPop {
   from {
-    opacity: 0;
+    opacity: 0.001;
     transform: translateY(-6px) scale(0.95);
   }
   to {
@@ -2447,7 +2426,7 @@ body.theme-light .mini-icon-btn.active {
 
 @keyframes modalFadeIn {
   from {
-    opacity: 0;
+    opacity: 0.001;
   }
   to {
     opacity: 1;
@@ -2456,7 +2435,7 @@ body.theme-light .mini-icon-btn.active {
 
 @keyframes modalPopIn {
   from {
-    opacity: 0;
+    opacity: 0.001;
     transform: translateY(14px) scale(0.95);
   }
   to {
@@ -2755,7 +2734,7 @@ body.anim-full .card-play-fab:hover {
 
 @keyframes rowSlideIn {
   from {
-    opacity: 0;
+    opacity: 0.001;
     transform: translateY(8px);
   }
   to {
@@ -3414,8 +3393,7 @@ body.theme-light .mini-vol-hud {
   object-fit: cover;
   overflow: hidden;
   transform-origin: top left;
-  will-change: transform, border-radius;
-  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.45);
+  will-change: transform, border-radius, box-shadow;
 }
 
 .nyx-seg-pill {
@@ -3601,19 +3579,19 @@ body.theme-light .nyx-seg-btn.active {
 /* Full-Window Cinema Player Overlay (Edge-to-Edge Apple Music Fullscreen Style) */
 body.cinema-open .app-shell {
   background-color: transparent;
+  pointer-events: none;
 }
 
 body.cinema-open:not(.cinema-morphing) .app-shell {
   opacity: 0;
-  pointer-events: none;
-}
-
-body.cinema-morphing .app-shell {
-  pointer-events: none;
 }
 
 body.cinema-morphing .page-frame {
   overflow: visible;
+}
+
+body:not(.theme-light).cinema-morphing:not(.cinema-open) .immersive-overlay {
+  background: rgba(14, 15, 22, 0.56);
 }
 
 body.cinema-morphing .right-column {
@@ -3623,6 +3601,11 @@ body.cinema-morphing .right-column {
 
 body.cinema-morphing .cinema-right-slot {
   overflow: visible;
+}
+
+body.cinema-open .ambient-img,
+body.cinema-morphing .ambient-img {
+  transition-duration: calc(460ms * var(--anim-scale));
 }
 
 body.cinema-open .ambient-img.ready {
@@ -3662,6 +3645,9 @@ body.theme-light.cinema-open .ambient-img.ready {
 
 .cinema-overlay.morphing {
   visibility: visible;
+}
+
+.cinema-overlay.closing {
   pointer-events: none;
 }
 
