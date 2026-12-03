@@ -409,6 +409,26 @@ const el = {
   btnVolMute: document.getElementById("btn-vol-mute"),
   volIcoOn: document.getElementById("vol-ico-on"),
   volIcoMute: document.getElementById("vol-ico-mute"),
+  // Full-Window Cinema Player
+  cinemaOverlay: document.getElementById("cinema-overlay"),
+  cinemaArtwork: document.getElementById("cinema-artwork"),
+  cinemaPlaceholder: document.getElementById("cinema-placeholder"),
+  cinemaTitle: document.getElementById("cinema-title"),
+  cinemaArtist: document.getElementById("cinema-artist"),
+  cinemaAlbum: document.getElementById("cinema-album"),
+  cinemaProgressSlider: document.getElementById("cinema-progress-slider"),
+  cinemaTimeCur: document.getElementById("cinema-time-cur"),
+  cinemaTimeTot: document.getElementById("cinema-time-tot"),
+  cinemaIconPlay: document.getElementById("cinema-icon-play"),
+  cinemaIconPause: document.getElementById("cinema-icon-pause"),
+  btnCinemaShuffle: document.getElementById("btn-cinema-shuffle"),
+  btnCinemaRepeat: document.getElementById("btn-cinema-repeat"),
+  btnCinemaLove: document.getElementById("btn-cinema-love"),
+  cinemaVolumeSlider: document.getElementById("cinema-volume-slider"),
+  btnCinemaVolMute: document.getElementById("btn-cinema-vol-mute"),
+  cinemaVolOn: document.getElementById("cinema-vol-on"),
+  cinemaVolMute: document.getElementById("cinema-vol-mute"),
+  cinemaRightSlot: document.getElementById("cinema-right-slot"),
   // Mini player
   miniArtwork: document.getElementById("mini-artwork"),
   miniPlaceholder: document.getElementById("mini-placeholder"),
@@ -834,7 +854,7 @@ function cancelAllArtworkFlyers() {
   activeDetailFlyer = null;
 }
 
-function nyxFlyArtwork(fromRect, fromRadius, toEl, artSrc, durationMs = 420) {
+function nyxFlyArtwork(fromRect, fromRadius, toEl, artSrc, durationMs = 420, easing = NYX_SPRING) {
   if (!fromRect || !toEl || !fromRect.width || !fromRect.height) return null;
   const toRect = toEl.getBoundingClientRect();
   if (!toRect.width || !toRect.height) return null;
@@ -882,7 +902,7 @@ function nyxFlyArtwork(fromRect, fromRadius, toEl, artSrc, durationMs = 420) {
       { transform: startTransform, borderRadius: startRadius },
       { transform: endTransform, borderRadius: endRadius },
     ],
-    { duration: nyxDur(durationMs), easing: NYX_SPRING, fill: "forwards" }
+    { duration: nyxDur(durationMs), easing, fill: "forwards" }
   );
 
   let cleaned = false;
@@ -1273,6 +1293,9 @@ document.addEventListener("click", (e) => {
   if (actionMenuEl && !actionMenuEl.classList.contains("hidden") && !actionMenuEl.contains(e.target)) {
     closeActionMenu();
   }
+  if (typeof closeAudioDeviceMenu === "function" && audioDeviceMenuEl && !audioDeviceMenuEl.classList.contains("hidden") && !audioDeviceMenuEl.contains(e.target)) {
+    closeAudioDeviceMenu();
+  }
 });
 function isTypingElement(node) {
   if (!node) return false;
@@ -1321,15 +1344,25 @@ function seekByDelta(deltaSec) {
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
+    const devMenuWasOpen = audioDeviceMenuEl && !audioDeviceMenuEl.classList.contains("hidden");
     closeActionMenu();
     closePlaylistModal();
-    if (immersiveOpen) toggleImmersive(false);
+    if (devMenuWasOpen) {
+      closeAudioDeviceMenu();
+      return;
+    }
+    if (cinemaOpen) {
+      toggleCinema(false);
+    } else if (immersiveOpen) {
+      toggleImmersive(false);
+    }
     return;
   }
 
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     if (isMiniMode) setMiniMode(false);
+    if (cinemaOpen) toggleCinema(false, true);
     if (el.searchInput) {
       el.searchInput.focus();
       el.searchInput.select();
@@ -1342,6 +1375,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "/" && !e.ctrlKey && !e.metaKey) {
     e.preventDefault();
     if (isMiniMode) setMiniMode(false);
+    if (cinemaOpen) toggleCinema(false, true);
     if (el.searchInput) {
       el.searchInput.focus();
       el.searchInput.select();
@@ -1375,13 +1409,13 @@ document.addEventListener("keydown", (e) => {
     return;
   }
 
-  if (e.key === "ArrowUp" && (e.ctrlKey || e.metaKey || isMiniMode || immersiveOpen)) {
+  if (e.key === "ArrowUp" && (e.ctrlKey || e.metaKey || isMiniMode || immersiveOpen || cinemaOpen)) {
     e.preventDefault();
     adjustVolumeBy(5, isMiniMode);
     return;
   }
 
-  if (e.key === "ArrowDown" && (e.ctrlKey || e.metaKey || isMiniMode || immersiveOpen)) {
+  if (e.key === "ArrowDown" && (e.ctrlKey || e.metaKey || isMiniMode || immersiveOpen || cinemaOpen)) {
     e.preventDefault();
     adjustVolumeBy(-5, isMiniMode);
     return;
@@ -1396,7 +1430,11 @@ document.addEventListener("keydown", (e) => {
 
   if (lower === "l" && !e.ctrlKey && !e.metaKey && !isMiniMode) {
     e.preventDefault();
-    toggleImmersive();
+    if (cinemaOpen) {
+      toggleCinema(false);
+    } else {
+      toggleImmersive();
+    }
   }
 });
 
@@ -1408,13 +1446,13 @@ document.getElementById("btn-lossless").addEventListener("click", () => {
   invoke("open_official_lossless").catch(console.error);
 });
 
-// Make all non-interactive regions of the titlebar, sidebar brand header, and mini player draggable
-for (const selector of [".titlebar", ".brand-header", "#mini-player"]) {
+// Make all non-interactive regions of the titlebar, sidebar brand header, mini player, and cinema topbar draggable
+for (const selector of [".titlebar", ".brand-header", "#mini-player", ".cinema-topbar"]) {
   const region = document.querySelector(selector);
   if (!region) continue;
   region.addEventListener("mousedown", (e) => {
     if (e.button !== 0 || e.detail > 1) return;
-    if (e.target.closest("button, input, a, .search-pill, .mini-actions")) return;
+    if (e.target.closest("button, input, a, .search-pill, .mini-actions, .cinema-handle, .cinema-topbar-right")) return;
     appWindow.startDragging().catch(() => {});
   });
 }
@@ -1436,6 +1474,9 @@ function updateMiniScale() {
 window.addEventListener("resize", updateMiniScale);
 
 async function setMiniMode(enabled) {
+  if (enabled && cinemaOpen && typeof toggleCinema === "function") {
+    toggleCinema(false, true);
+  }
   isMiniMode = enabled;
   document.body.classList.toggle("mini-mode", enabled);
   lastRenderedMiniPct = "";
@@ -1645,6 +1686,7 @@ function switchView(viewName, pushHistory = true, forcePushDetail = false, skipE
   }
   setStageScrollInstant(restoreScrollTop);
   if (viewName !== "detail") detailLoadSeq++;
+  if (cinemaOpen && typeof toggleCinema === "function") toggleCinema(false, true);
   if (typeof resetImmersiveTransitionState === "function") resetImmersiveTransitionState();
   el.immersive.classList.remove("open", "morphing");
   document.body.classList.remove("immersive-open");
@@ -1852,6 +1894,953 @@ function toggleImmersive(forceState) {
   }
 }
 
+// Full-Window Cinema Player Overlay (Edge-to-Edge Apple Music Fullscreen Style + Fluid Continuity)
+const NYX_CINEMA_EASE = "cubic-bezier(0.32, 0.72, 0, 1)";
+let cinemaOpen = false;
+let cinemaRightCollapsed = false;
+let cinemaRightAnimToken = 0;
+let cinemaAnimToken = 0;
+let cinemaMorphTimer = 0;
+let cinemaOpenedFromImmersive = false;
+const immBodyEl = document.querySelector(".immersive-body");
+const immRightEl = document.querySelector(".imm-right");
+
+function resetCinemaRightCollapseState() {
+  const cinemaLeft = el.cinemaOverlay ? el.cinemaOverlay.querySelector(".cinema-left") : null;
+  if (cinemaLeft) cinemaLeft.getAnimations().forEach((a) => a.cancel());
+  if (el.cinemaRightSlot) {
+    el.cinemaRightSlot.getAnimations().forEach((a) => a.cancel());
+    el.cinemaRightSlot.style.position = "";
+    el.cinemaRightSlot.style.left = "";
+    el.cinemaRightSlot.style.top = "";
+    el.cinemaRightSlot.style.width = "";
+    el.cinemaRightSlot.style.height = "";
+    el.cinemaRightSlot.style.pointerEvents = "";
+  }
+  if (el.cinemaOverlay) el.cinemaOverlay.classList.remove("right-collapsing");
+}
+
+function setCinemaRightCollapsed(collapsed, animate = true) {
+  if (!el.cinemaOverlay) return;
+  const next = Boolean(collapsed);
+  if (next === cinemaRightCollapsed && !el.cinemaOverlay.classList.contains("right-collapsing")) {
+    syncCinemaPaneButtons();
+    return;
+  }
+  const rTok = ++cinemaRightAnimToken;
+  cinemaRightCollapsed = next;
+  syncCinemaPaneButtons();
+
+  const cinemaLeft = el.cinemaOverlay.querySelector(".cinema-left");
+  resetCinemaRightCollapseState();
+
+  if (!animate || !cinemaOpen || !cinemaLeft || !el.cinemaRightSlot) {
+    el.cinemaOverlay.classList.toggle("right-collapsed", next);
+    if (!next) updateLyricScrollTarget(true);
+    if (typeof ensureTickLoop === "function") ensureTickLoop();
+    return;
+  }
+
+  const leftFirst = cinemaLeft.getBoundingClientRect();
+
+  if (next) {
+    const rightRect = el.cinemaRightSlot.getBoundingClientRect();
+    el.cinemaOverlay.classList.add("right-collapsed", "right-collapsing");
+    el.cinemaRightSlot.style.position = "fixed";
+    el.cinemaRightSlot.style.left = `${rightRect.left}px`;
+    el.cinemaRightSlot.style.top = `${rightRect.top}px`;
+    el.cinemaRightSlot.style.width = `${rightRect.width}px`;
+    el.cinemaRightSlot.style.height = `${rightRect.height}px`;
+    el.cinemaRightSlot.style.pointerEvents = "none";
+
+    const leftLast = cinemaLeft.getBoundingClientRect();
+    const dx = leftFirst.left - leftLast.left;
+    if (Math.abs(dx) > 0.5) {
+      cinemaLeft.animate(
+        [{ transform: `translate3d(${dx.toFixed(1)}px, 0, 0)` }, { transform: "translate3d(0, 0, 0)" }],
+        { duration: nyxDur(460), easing: NYX_CINEMA_EASE, fill: "backwards" }
+      );
+    }
+
+    const fadeOut = el.cinemaRightSlot.animate(
+      [
+        { opacity: 1, transform: "translate3d(0, 0, 0)" },
+        { opacity: 0, transform: "translate3d(28px, 0, 0)" },
+      ],
+      { duration: nyxDur(260), easing: "ease-out", fill: "forwards" }
+    );
+    fadeOut.onfinish = () => {
+      if (rTok !== cinemaRightAnimToken) return;
+      el.cinemaOverlay.classList.remove("right-collapsing");
+      el.cinemaRightSlot.style.position = "";
+      el.cinemaRightSlot.style.left = "";
+      el.cinemaRightSlot.style.top = "";
+      el.cinemaRightSlot.style.width = "";
+      el.cinemaRightSlot.style.height = "";
+      el.cinemaRightSlot.style.pointerEvents = "";
+      fadeOut.cancel();
+      if (typeof ensureTickLoop === "function") ensureTickLoop();
+    };
+  } else {
+    el.cinemaOverlay.classList.remove("right-collapsed", "right-collapsing");
+    const leftLast = cinemaLeft.getBoundingClientRect();
+    const dx = leftFirst.left - leftLast.left;
+    if (Math.abs(dx) > 0.5) {
+      cinemaLeft.animate(
+        [{ transform: `translate3d(${dx.toFixed(1)}px, 0, 0)` }, { transform: "translate3d(0, 0, 0)" }],
+        { duration: nyxDur(460), easing: NYX_CINEMA_EASE, fill: "backwards" }
+      );
+    }
+    el.cinemaRightSlot.animate(
+      [
+        { opacity: 0, transform: "translate3d(28px, 0, 0)" },
+        { opacity: 1, transform: "translate3d(0, 0, 0)" },
+      ],
+      { duration: nyxDur(360), delay: nyxDur(80), easing: NYX_CINEMA_EASE, fill: "backwards" }
+    );
+    updateLyricScrollTarget(true);
+    if (typeof ensureTickLoop === "function") ensureTickLoop();
+  }
+}
+
+const audioDeviceMenuEl = document.getElementById("audio-device-menu");
+let audioDeviceMenuCloseToken = 0;
+
+function audioDeviceIconSvg(kind) {
+  if (kind === "headphones") {
+    return `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13v-1a8 8 0 0 1 16 0v1"/><rect x="3" y="13" width="4" height="7" rx="2"/><rect x="17" y="13" width="4" height="7" rx="2"/></svg>`;
+  }
+  if (kind === "display") {
+    return `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><line x1="8" y1="20" x2="16" y2="20"/><line x1="12" y1="16" x2="12" y2="20"/></svg>`;
+  }
+  return `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="3"/><circle cx="12" cy="14" r="3.5"/><circle cx="12" cy="7.2" r="1" fill="currentColor" stroke="none"/></svg>`;
+}
+
+function applyCinemaDeviceUi(info) {
+  const labelEl = document.getElementById("cinema-device-label");
+  const icoSpeaker = document.getElementById("cinema-dev-ico-speaker");
+  const icoHeadphones = document.getElementById("cinema-dev-ico-headphones");
+  const icoDisplay = document.getElementById("cinema-dev-ico-display");
+  if (!labelEl) return;
+  const name = info && info.name ? String(info.name).trim() : "";
+  const kind = info && info.kind ? String(info.kind) : "speaker";
+  labelEl.textContent = name || t("cinema.deviceFallback");
+  if (icoSpeaker) icoSpeaker.classList.toggle("hidden", kind !== "speaker");
+  if (icoHeadphones) icoHeadphones.classList.toggle("hidden", kind !== "headphones");
+  if (icoDisplay) icoDisplay.classList.toggle("hidden", kind !== "display");
+}
+
+function closeAudioDeviceMenu(instant = false) {
+  if (!audioDeviceMenuEl || audioDeviceMenuEl.classList.contains("hidden")) return;
+  const tok = ++audioDeviceMenuCloseToken;
+  audioDeviceMenuEl.getAnimations().forEach((a) => a.cancel());
+  if (instant) {
+    audioDeviceMenuEl.classList.add("hidden");
+    return;
+  }
+  const anim = audioDeviceMenuEl.animate(
+    [
+      { opacity: 1, transform: "scale(1) translate3d(0, 0, 0)" },
+      { opacity: 0, transform: "scale(0.94) translate3d(0, 6px, 0)" },
+    ],
+    { duration: nyxDur(150), easing: "ease-out", fill: "forwards" }
+  );
+  anim.onfinish = () => {
+    if (tok === audioDeviceMenuCloseToken) {
+      audioDeviceMenuEl.classList.add("hidden");
+    }
+    anim.cancel();
+  };
+}
+
+async function openAudioDeviceMenu(anchorBtn) {
+  if (!audioDeviceMenuEl || !anchorBtn) return;
+  if (!audioDeviceMenuEl.classList.contains("hidden")) {
+    closeAudioDeviceMenu();
+    return;
+  }
+  closeActionMenu(true);
+  ++audioDeviceMenuCloseToken;
+
+  let devices = [];
+  try {
+    devices = (await invoke("list_audio_output_devices")) || [];
+  } catch (_) {
+    devices = [];
+  }
+
+  const headHtml = `<div class="audio-device-menu-head">${escapeHtml(t("cinema.deviceMenuTitle"))}</div>`;
+  const rowsHtml = devices.length
+    ? devices
+        .map((dev) => {
+          const label = dev.name || t("cinema.deviceFallback");
+          const checkHtml = dev.isDefault
+            ? `<span class="audio-device-item-check"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span>`
+            : "";
+          return `
+          <button type="button" class="audio-device-item ${dev.isDefault ? "active" : ""}" data-dev-id="${escapeHtml(dev.id)}" data-dev-name="${escapeHtml(label)}" data-dev-kind="${escapeHtml(dev.kind || "speaker")}">
+            <span class="audio-device-item-ico">${audioDeviceIconSvg(dev.kind)}</span>
+            <span class="audio-device-item-name">${escapeHtml(label)}</span>
+            ${checkHtml}
+          </button>`;
+        })
+        .join("")
+    : `<div class="sidebar-muted">${escapeHtml(t("cinema.deviceEmpty"))}</div>`;
+
+  audioDeviceMenuEl.innerHTML = headHtml + rowsHtml;
+  const rect = anchorBtn.getBoundingClientRect();
+  const menuW = 286;
+  const left = Math.max(12, Math.min(window.innerWidth - menuW - 12, rect.left));
+  const bottom = Math.max(12, window.innerHeight - rect.top + 8);
+  audioDeviceMenuEl.style.left = `${left}px`;
+  audioDeviceMenuEl.style.top = "";
+  audioDeviceMenuEl.style.bottom = `${bottom}px`;
+  audioDeviceMenuEl.style.transformOrigin = "bottom left";
+
+  audioDeviceMenuEl.getAnimations().forEach((a) => a.cancel());
+  audioDeviceMenuEl.classList.remove("hidden");
+  const openAnim = audioDeviceMenuEl.animate(
+    [
+      { opacity: 0, transform: "scale(0.92) translate3d(0, 8px, 0)" },
+      { opacity: 1, transform: "scale(1) translate3d(0, 0, 0)" },
+    ],
+    { duration: nyxDur(220), easing: NYX_SPRING, fill: "backwards" }
+  );
+  openAnim.onfinish = () => openAnim.cancel();
+
+  audioDeviceMenuEl.querySelectorAll(".audio-device-item").forEach((itemBtn) => {
+    itemBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const id = itemBtn.dataset.devId || "";
+      const name = itemBtn.dataset.devName || "";
+      const kind = itemBtn.dataset.devKind || "speaker";
+      closeAudioDeviceMenu();
+      if (!id) return;
+      try {
+        await invoke("set_audio_output_device", { id });
+        applyCinemaDeviceUi({ id, name, kind, isDefault: true });
+        showToast(t("cinema.deviceSwitched", { name }));
+        setTimeout(() => refreshCinemaAudioDevice(), 180);
+      } catch (err) {
+        showToast((err && err.message) || t("toast.actionFailed"), true);
+      }
+    });
+  });
+}
+
+async function refreshCinemaAudioDevice() {
+  try {
+    const info = await invoke("get_audio_output_device");
+    applyCinemaDeviceUi(info);
+  } catch (_) {
+    const labelEl = document.getElementById("cinema-device-label");
+    if (labelEl && !labelEl.textContent.trim()) {
+      labelEl.textContent = t("cinema.deviceFallback");
+    }
+  }
+}
+
+window.addEventListener("focus", () => {
+  if (cinemaOpen) refreshCinemaAudioDevice();
+});
+
+function getTextVisualRect(node) {
+  if (!node) return null;
+  try {
+    if (node.firstChild && node.textContent && node.textContent.trim()) {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const r = range.getBoundingClientRect();
+      if (r && r.width > 0 && r.height > 0) return r;
+    }
+  } catch (_) {}
+  const fallback = node.getBoundingClientRect();
+  return fallback && fallback.width > 0 ? fallback : null;
+}
+
+function flipElementFromRect(node, fromRect, {
+  duration = 500,
+  delay = 0,
+  easing = NYX_CINEMA_EASE,
+  scaleMode = "center", // "center" | "uniform" | "text" | "lyric-slot"
+  fromFontSize = 0,
+  toFontSize = 0,
+  anchorNode = null,
+  fromAnchorRect = null,
+  scaleOverride = null,
+  opacityFrom = null,
+  useVisualText = false,
+} = {}) {
+  if (!node || !fromRect || fromRect.width <= 0 || fromRect.height <= 0) return null;
+  const measureTo = anchorNode || node;
+  const toRect = useVisualText ? getTextVisualRect(measureTo) : measureTo.getBoundingClientRect();
+  const refFrom = fromAnchorRect || fromRect;
+  if (!toRect || toRect.width <= 0 || toRect.height <= 0) return null;
+
+  let dx;
+  let dy;
+  let scale = 1;
+  let restoreOrigin = false;
+
+  if (scaleMode === "text") {
+    const boxRect = measureTo.getBoundingClientRect();
+    const ox = toRect.left - boxRect.left;
+    const oy = (toRect.top + toRect.height / 2) - boxRect.top;
+    dx = refFrom.left - toRect.left;
+    dy = (refFrom.top + refFrom.height / 2) - (toRect.top + toRect.height / 2);
+    if (fromFontSize > 0 && toFontSize > 0) {
+      scale = Math.max(0.68, Math.min(1.48, fromFontSize / toFontSize));
+    }
+    node.style.transformOrigin = `${ox.toFixed(1)}px ${oy.toFixed(1)}px`;
+    restoreOrigin = true;
+  } else if (scaleMode === "lyric-slot") {
+    dx = refFrom.left - toRect.left;
+    dy = (refFrom.top + refFrom.height * 0.44) - (toRect.top + toRect.height * 0.44);
+  } else if (scaleMode === "uniform") {
+    dx = (refFrom.left + refFrom.width / 2) - (toRect.left + toRect.width / 2);
+    dy = (refFrom.top + refFrom.height / 2) - (toRect.top + toRect.height / 2);
+    scale = scaleOverride !== null
+      ? scaleOverride
+      : Math.max(0.62, Math.min(1.5, refFrom.height / Math.max(1, toRect.height)));
+  } else {
+    dx = (refFrom.left + refFrom.width / 2) - (toRect.left + toRect.width / 2);
+    dy = (refFrom.top + refFrom.height / 2) - (toRect.top + toRect.height / 2);
+    if (scaleOverride !== null) scale = scaleOverride;
+  }
+
+  const fromTransform =
+    Math.abs(scale - 1) > 0.01
+      ? `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0) scale(${scale.toFixed(4)})`
+      : `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
+
+  const kfFrom = { transform: fromTransform };
+  const kfTo = { transform: "translate3d(0, 0, 0) scale(1)" };
+  if (opacityFrom !== null) {
+    kfFrom.opacity = opacityFrom;
+    kfTo.opacity = 1;
+  }
+
+  const anim = node.animate([kfFrom, kfTo], {
+    duration: nyxDur(duration),
+    delay: nyxDur(delay),
+    easing,
+    fill: "backwards",
+  });
+  if (restoreOrigin) {
+    const cleanup = () => {
+      node.style.transformOrigin = "";
+    };
+    anim.onfinish = cleanup;
+    anim.oncancel = cleanup;
+  }
+  return anim;
+}
+
+function getCinemaMorphRefs() {
+  return {
+    sidebar: document.querySelector(".sidebar"),
+    titlebar: document.querySelector(".titlebar"),
+    pageFrame: document.querySelector(".page-frame"),
+    immTopbar: el.immersive ? el.immersive.querySelector(".immersive-topbar") : null,
+    immLeft: el.immersive ? el.immersive.querySelector(".imm-left") : null,
+    immCover: document.querySelector(".imm-cover-wrap"),
+    immActions: document.getElementById("imm-actions"),
+    dockCover: document.querySelector(".dock-cover-box"),
+    playbarCapsule: document.querySelector(".playbar-capsule"),
+    dockLeft: document.querySelector(".dock-left"),
+    dockTransport: document.querySelector(".transport-row"),
+    dockScrubber: document.querySelector(".scrubber-row"),
+    volumeBox: document.querySelector(".vol-wrap"),
+    btnImmAddPl: document.getElementById("btn-imm-add-pl"),
+    btnImmMore: document.getElementById("btn-imm-more"),
+    btnDockMore: document.getElementById("btn-dock-more"),
+    btnLyrics: document.getElementById("btn-lyrics"),
+    btnPlay: document.getElementById("btn-play"),
+    btnPrev: document.getElementById("btn-prev"),
+    btnNext: document.getElementById("btn-next"),
+    cinemaBackdrop: el.cinemaOverlay ? el.cinemaOverlay.querySelector(".cinema-backdrop") : null,
+    cinemaTopbar: el.cinemaOverlay ? el.cinemaOverlay.querySelector(".cinema-topbar") : null,
+    cinemaCover: el.cinemaOverlay ? el.cinemaOverlay.querySelector(".cinema-cover-wrap") : null,
+    cinemaDeck: el.cinemaOverlay ? el.cinemaOverlay.querySelector(".cinema-deck") : null,
+    cinemaScrubber: el.cinemaOverlay ? el.cinemaOverlay.querySelector(".cinema-scrubber-block") : null,
+    cinemaTransport: el.cinemaOverlay ? el.cinemaOverlay.querySelector(".cinema-transport") : null,
+    cinemaVolumeRow: el.cinemaOverlay ? el.cinemaOverlay.querySelector(".cinema-volume-row") : null,
+    cinemaVolMaxIco: el.cinemaOverlay ? el.cinemaOverlay.querySelector(".cinema-vol-max-ico") : null,
+    cinemaPaneToggles: el.cinemaOverlay ? el.cinemaOverlay.querySelector(".cinema-pane-toggles") : null,
+    btnCinemaAddPl: document.getElementById("btn-cinema-add-pl"),
+    btnCinemaMore: document.getElementById("btn-cinema-more"),
+    btnCinemaPlay: document.getElementById("btn-cinema-play"),
+    btnCinemaPrev: document.getElementById("btn-cinema-prev"),
+    btnCinemaNext: document.getElementById("btn-cinema-next"),
+    btnCinemaDevice: document.getElementById("btn-cinema-device"),
+    btnCinemaTabQueue: document.getElementById("btn-cinema-tab-queue"),
+    btnCinemaTabLyrics: document.getElementById("btn-cinema-tab-lyrics"),
+  };
+}
+
+function resetCinemaTransitionState() {
+  if (cinemaMorphTimer) {
+    clearTimeout(cinemaMorphTimer);
+    cinemaMorphTimer = 0;
+  }
+  resetCinemaRightCollapseState();
+  const r = getCinemaMorphRefs();
+  cancelAllArtworkFlyers();
+  document.body.classList.remove("cinema-morphing", "cinema-capsule-hidden");
+  [
+    r.cinemaCover,
+    r.dockCover,
+    r.immCover,
+    r.immLeft,
+    el.immTitle,
+    el.immArtist,
+    r.dockTransport,
+    r.dockScrubber,
+    r.volumeBox,
+    el.btnDockLove,
+    r.btnDockMore,
+    r.btnLyrics,
+    el.cinemaTitle,
+    el.cinemaArtist,
+    el.btnCinemaLove,
+    r.btnCinemaMore,
+    r.cinemaScrubber,
+    r.cinemaTransport,
+    r.cinemaVolumeRow,
+    r.btnCinemaTabLyrics,
+  ].forEach((node) => {
+    if (node) node.style.visibility = "";
+  });
+  [
+    el.cinemaOverlay,
+    r.cinemaBackdrop,
+    r.cinemaTopbar,
+    r.cinemaDeck,
+    el.cinemaRightSlot,
+    immRightEl,
+    r.sidebar,
+    r.titlebar,
+    r.pageFrame,
+    r.immTopbar,
+    r.immLeft,
+    r.immActions,
+    r.playbarCapsule,
+    r.dockLeft,
+    r.dockScrubber,
+    r.volumeBox,
+    el.immTitle,
+    el.immArtist,
+    el.immAlbum,
+    r.btnImmAddPl,
+    r.btnImmMore,
+    el.btnDockLove,
+    r.btnDockMore,
+    r.btnLyrics,
+    el.btnShuffle,
+    r.btnPrev,
+    r.btnPlay,
+    r.btnNext,
+    el.btnRepeat,
+    el.cinemaTitle,
+    el.cinemaArtist,
+    el.cinemaAlbum,
+    r.btnCinemaAddPl,
+    el.btnCinemaLove,
+    r.btnCinemaMore,
+    r.cinemaScrubber,
+    r.cinemaTransport,
+    el.btnCinemaShuffle,
+    r.btnCinemaPrev,
+    r.btnCinemaPlay,
+    r.btnCinemaNext,
+    el.btnCinemaRepeat,
+    r.cinemaVolumeRow,
+    r.cinemaVolMaxIco,
+    r.cinemaPaneToggles,
+    r.btnCinemaDevice,
+    r.btnCinemaTabQueue,
+    r.btnCinemaTabLyrics,
+  ].forEach((node) => {
+    if (!node) return;
+    node.getAnimations().forEach((a) => a.cancel());
+    node.style.transformOrigin = "";
+  });
+}
+
+function toggleCinema(forceState, instant = false) {
+  if (!el.cinemaOverlay) return;
+  const next = typeof forceState === "boolean" ? forceState : !cinemaOpen;
+  if (next === cinemaOpen && !el.cinemaOverlay.classList.contains("morphing")) return;
+  const tok = ++cinemaAnimToken;
+  cinemaOpen = next;
+
+  const r = getCinemaMorphRefs();
+  closeAudioDeviceMenu(true);
+  resetCinemaTransitionState();
+
+  if (next) {
+    cinemaOpenedFromImmersive = Boolean(immersiveOpen);
+    refreshCinemaAudioDevice();
+    const srcCover = cinemaOpenedFromImmersive && r.immCover ? r.immCover : r.dockCover;
+    const snap = {
+      coverRect: srcCover ? srcCover.getBoundingClientRect() : null,
+      coverRadius: srcCover ? getComputedStyle(srcCover).borderRadius : "16px",
+      titleRect: getTextVisualRect(cinemaOpenedFromImmersive ? el.immTitle : el.dockTitle),
+      titleFs: parseFloat(getComputedStyle(cinemaOpenedFromImmersive ? el.immTitle : el.dockTitle).fontSize) || 20,
+      artistRect: getTextVisualRect(cinemaOpenedFromImmersive ? el.immArtist : el.dockArtist),
+      artistFs: parseFloat(getComputedStyle(cinemaOpenedFromImmersive ? el.immArtist : el.dockArtist).fontSize) || 14,
+      loveRect: el.btnDockLove ? el.btnDockLove.getBoundingClientRect() : null,
+      moreRect: (r.btnDockMore || r.btnImmMore)?.getBoundingClientRect() || null,
+      sliderRect: el.progressSlider ? el.progressSlider.getBoundingClientRect() : null,
+      shuffleRect: el.btnShuffle ? el.btnShuffle.getBoundingClientRect() : null,
+      prevRect: r.btnPrev ? r.btnPrev.getBoundingClientRect() : null,
+      playRect: r.btnPlay ? r.btnPlay.getBoundingClientRect() : null,
+      nextRect: r.btnNext ? r.btnNext.getBoundingClientRect() : null,
+      repeatRect: el.btnRepeat ? el.btnRepeat.getBoundingClientRect() : null,
+      volRect: r.volumeBox ? r.volumeBox.getBoundingClientRect() : null,
+      lyricsBtnRect: r.btnLyrics ? r.btnLyrics.getBoundingClientRect() : null,
+      immRightRect: cinemaOpenedFromImmersive && immRightEl ? immRightEl.getBoundingClientRect() : null,
+    };
+
+    if (immRightEl && el.cinemaRightSlot && immRightEl.parentElement !== el.cinemaRightSlot) {
+      el.cinemaRightSlot.appendChild(immRightEl);
+    }
+
+    cinemaRightCollapsed = false;
+    el.cinemaOverlay.classList.remove("right-collapsed", "right-collapsing");
+
+    // Add cinema-morphing BEFORE cinema-open so .app-shell NEVER flashes to opacity:0 during layout measurement!
+    if (!instant) {
+      document.body.classList.add("cinema-morphing", "cinema-capsule-hidden");
+    }
+    el.cinemaOverlay.classList.add("open", "morphing");
+    document.body.classList.add("cinema-open");
+
+    lastRenderedCurText = "";
+    lastRenderedTotText = "";
+    lastRenderedSliderVal = "";
+    renderPlaybackFrame();
+    syncDockLoveUi(false);
+    syncCinemaPaneButtons();
+    updateLyricScrollTarget(true);
+    if (typeof ensureTickLoop === "function") ensureTickLoop();
+
+    if (instant) {
+      el.cinemaOverlay.classList.remove("morphing");
+      return;
+    }
+
+    const openDur = 500;
+
+    // Hide ONLY the shared source nodes that physically fly across (so zero ghost duplicates)
+    [
+      cinemaOpenedFromImmersive ? r.immCover : null,
+      cinemaOpenedFromImmersive ? el.immTitle : null,
+      cinemaOpenedFromImmersive ? el.immArtist : null,
+      r.dockTransport,
+      r.dockScrubber,
+      r.volumeBox,
+      el.btnDockLove,
+      r.btnDockMore,
+      r.btnLyrics,
+    ].forEach((node) => {
+      if (node) node.style.visibility = "hidden";
+    });
+
+    // Smoothly fade OUT non-shared Immersive / Dock elements instead of popping them away
+    [el.immAlbum, r.immActions, r.dockLeft].forEach((node) => {
+      if (!node) return;
+      node.animate([{ opacity: 1 }, { opacity: 0 }], {
+        duration: nyxDur(210),
+        easing: "ease-out",
+        fill: "forwards",
+      });
+    });
+    if (r.sidebar) {
+      r.sidebar.animate(
+        [
+          { transform: "translate3d(0, 0, 0)", opacity: 1 },
+          { transform: "translate3d(-28px, 0, 0)", opacity: 0 },
+        ],
+        { duration: nyxDur(340), easing: NYX_CINEMA_EASE, fill: "forwards" }
+      );
+    }
+    [r.titlebar, r.immTopbar].forEach((node) => {
+      if (!node) return;
+      node.animate(
+        [
+          { transform: "translate3d(0, 0, 0)", opacity: 1 },
+          { transform: "translate3d(0, -10px, 0)", opacity: 0 },
+        ],
+        { duration: nyxDur(250), easing: "ease-out", fill: "forwards" }
+      );
+    });
+    if (r.pageFrame) {
+      r.pageFrame.animate([{ opacity: 1 }, { opacity: 0 }], {
+        duration: nyxDur(300),
+        easing: "ease-out",
+        fill: "forwards",
+      });
+    }
+
+    // Soft cross-fade of Cinema backdrop tint
+    if (r.cinemaBackdrop) {
+      r.cinemaBackdrop.animate([{ opacity: 0 }, { opacity: 1 }], {
+        duration: nyxDur(380),
+        easing: "ease-out",
+        fill: "backwards",
+      });
+    }
+
+    // 1. 1:1 High-Res Shared Album Artwork Flight (unified fluid curve!)
+    if (snap.coverRect && snap.coverRect.width > 0 && r.cinemaCover && currentArt) {
+      nyxFlyArtwork(snap.coverRect, snap.coverRadius, r.cinemaCover, currentArt, openDur, NYX_CINEMA_EASE);
+    }
+
+    // 2. Live Lyrics / Queue Column Fluid Glide
+    if (snap.immRightRect && snap.immRightRect.width > 0 && immRightEl) {
+      flipElementFromRect(immRightEl, snap.immRightRect, {
+        duration: openDur,
+        easing: NYX_CINEMA_EASE,
+        scaleMode: "lyric-slot",
+      });
+    }
+
+    // 3. Shared Title & Artist Morph
+    const cinTitleFs = el.cinemaTitle ? parseFloat(getComputedStyle(el.cinemaTitle).fontSize) || 17 : 17;
+    const cinArtistFs = el.cinemaArtist ? parseFloat(getComputedStyle(el.cinemaArtist).fontSize) || 13.5 : 13.5;
+    flipElementFromRect(el.cinemaTitle, snap.titleRect, {
+      duration: openDur,
+      easing: NYX_CINEMA_EASE,
+      scaleMode: "text",
+      fromFontSize: snap.titleFs,
+      toFontSize: cinTitleFs,
+      useVisualText: true,
+    });
+    flipElementFromRect(el.cinemaArtist, snap.artistRect, {
+      duration: openDur,
+      easing: NYX_CINEMA_EASE,
+      scaleMode: "text",
+      fromFontSize: snap.artistFs,
+      toFontSize: cinArtistFs,
+      useVisualText: true,
+    });
+
+    // 4. Shared Action Icons (♡ & ... glide side-by-side from dock)
+    flipElementFromRect(el.btnCinemaLove, snap.loveRect, { duration: openDur, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
+    flipElementFromRect(r.btnCinemaMore, snap.moreRect, { duration: openDur, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
+
+    // 5. Shared Progress Scrubber & 5 Transport Buttons (silky fluid curve, tiny gentle offset)
+    flipElementFromRect(r.cinemaScrubber, snap.sliderRect, {
+      duration: 480,
+      delay: 0,
+      easing: NYX_CINEMA_EASE,
+      scaleMode: "center",
+      anchorNode: el.cinemaProgressSlider,
+      fromAnchorRect: snap.sliderRect,
+      opacityFrom: 0.78,
+    });
+    flipElementFromRect(el.btnCinemaShuffle, snap.shuffleRect, { duration: openDur, delay: 18, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
+    flipElementFromRect(r.btnCinemaPrev, snap.prevRect, { duration: openDur, delay: 18, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
+    flipElementFromRect(r.btnCinemaPlay, snap.playRect, { duration: openDur, delay: 18, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
+    flipElementFromRect(r.btnCinemaNext, snap.nextRect, { duration: openDur, delay: 18, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
+    flipElementFromRect(el.btnCinemaRepeat, snap.repeatRect, { duration: openDur, delay: 18, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
+
+    // 6. Shared Volume Row & Lyrics Toggle
+    flipElementFromRect(r.cinemaVolumeRow, snap.volRect, {
+      duration: 490,
+      delay: 0,
+      easing: NYX_CINEMA_EASE,
+      scaleMode: "uniform",
+      scaleOverride: 0.88,
+      opacityFrom: 0.78,
+    });
+    flipElementFromRect(r.btnCinemaTabLyrics, snap.lyricsBtnRect, {
+      duration: openDur,
+      delay: 24,
+      easing: NYX_CINEMA_EASE,
+      scaleMode: "uniform",
+    });
+
+    // 7. Cinema-ONLY elements gently FADE IN (zero abrupt pop-in!)
+    [
+      { node: r.cinemaTopbar, y: -6, delay: 150, dur: 320 },
+      { node: r.btnCinemaAddPl, y: 0, delay: 160, dur: 280 },
+      { node: el.cinemaAlbum, y: 0, delay: 170, dur: 280 },
+      { node: r.cinemaVolMaxIco, y: 0, delay: 180, dur: 260 },
+      { node: r.btnCinemaDevice, y: 6, delay: 160, dur: 300 },
+      { node: r.btnCinemaTabQueue, y: 0, delay: 180, dur: 280 },
+    ].forEach(({ node, y, delay, dur }) => {
+      if (!node) return;
+      const fromKf = y ? { opacity: 0, transform: `translate3d(0, ${y}px, 0)` } : { opacity: 0 };
+      const toKf = y ? { opacity: 1, transform: "translate3d(0, 0, 0)" } : { opacity: 1 };
+      node.animate([fromKf, toKf], {
+        duration: nyxDur(dur),
+        delay: nyxDur(delay),
+        easing: "ease-out",
+        fill: "backwards",
+      });
+    });
+
+    cinemaMorphTimer = setTimeout(() => {
+      cinemaMorphTimer = 0;
+      if (tok !== cinemaAnimToken) return;
+      document.body.classList.remove("cinema-morphing", "cinema-capsule-hidden");
+      el.cinemaOverlay.classList.remove("morphing");
+      [r.sidebar, r.titlebar, r.immTopbar, r.pageFrame, el.immAlbum, r.immActions, r.dockLeft].forEach((node) => {
+        if (node) node.getAnimations().forEach((a) => a.cancel());
+      });
+      [
+        r.immCover,
+        el.immTitle,
+        el.immArtist,
+        r.dockTransport,
+        r.dockScrubber,
+        r.volumeBox,
+        el.btnDockLove,
+        r.btnDockMore,
+        r.btnLyrics,
+      ].forEach((node) => {
+        if (node) node.style.visibility = "";
+      });
+    }, nyxDur(openDur + 40));
+  } else {
+    const finishInstantClose = () => {
+      if (tok !== cinemaAnimToken) return;
+      if (immRightEl && immBodyEl && immRightEl.parentElement !== immBodyEl) {
+        immBodyEl.appendChild(immRightEl);
+      }
+      el.cinemaOverlay.classList.remove("open", "morphing");
+      document.body.classList.remove("cinema-open", "cinema-morphing", "cinema-capsule-hidden");
+      if (immersiveOpen) {
+        updateLyricScrollTarget(true);
+        refreshAllSegmentedPills(false);
+      }
+      if (typeof ensureTickLoop === "function") ensureTickLoop();
+    };
+
+    if (instant) {
+      finishInstantClose();
+      return;
+    }
+
+    // Capture exact Cinema element positions BEFORE closing
+    const snap = {
+      coverRect: r.cinemaCover ? r.cinemaCover.getBoundingClientRect() : null,
+      coverRadius: r.cinemaCover ? getComputedStyle(r.cinemaCover).borderRadius : "16px",
+      titleRect: getTextVisualRect(el.cinemaTitle),
+      titleFs: el.cinemaTitle ? parseFloat(getComputedStyle(el.cinemaTitle).fontSize) || 17 : 17,
+      artistRect: getTextVisualRect(el.cinemaArtist),
+      artistFs: el.cinemaArtist ? parseFloat(getComputedStyle(el.cinemaArtist).fontSize) || 13.5 : 13.5,
+      loveRect: el.btnCinemaLove ? el.btnCinemaLove.getBoundingClientRect() : null,
+      moreRect: r.btnCinemaMore ? r.btnCinemaMore.getBoundingClientRect() : null,
+      sliderRect: el.cinemaProgressSlider ? el.cinemaProgressSlider.getBoundingClientRect() : null,
+      shuffleRect: el.btnCinemaShuffle ? el.btnCinemaShuffle.getBoundingClientRect() : null,
+      prevRect: r.btnCinemaPrev ? r.btnCinemaPrev.getBoundingClientRect() : null,
+      playRect: r.btnCinemaPlay ? r.btnCinemaPlay.getBoundingClientRect() : null,
+      nextRect: r.btnCinemaNext ? r.btnCinemaNext.getBoundingClientRect() : null,
+      repeatRect: el.btnCinemaRepeat ? el.btnCinemaRepeat.getBoundingClientRect() : null,
+      volRect: r.cinemaVolumeRow ? r.cinemaVolumeRow.getBoundingClientRect() : null,
+      lyricsBtnRect: r.btnCinemaTabLyrics ? r.btnCinemaTabLyrics.getBoundingClientRect() : null,
+      immRightRect: !cinemaRightCollapsed && immRightEl ? immRightEl.getBoundingClientRect() : null,
+    };
+
+    const wasRightCollapsed = cinemaRightCollapsed;
+    cinemaRightCollapsed = false;
+    el.cinemaOverlay.classList.remove("right-collapsed", "right-collapsing");
+
+    // Reparent live lyrics/queue back into Sidebar Immersive immediately
+    if (immRightEl && immBodyEl && immRightEl.parentElement !== immBodyEl) {
+      immBodyEl.appendChild(immRightEl);
+    }
+
+    // Keep #cinema-overlay open (non-interactive) ONLY to smoothly FADE OUT Cinema-only elements!
+    el.cinemaOverlay.classList.add("morphing");
+    document.body.classList.remove("cinema-open");
+    document.body.classList.add("cinema-morphing", "cinema-capsule-hidden");
+
+    // Hide Cinema's shared elements immediately while Cinema-only elements fade smoothly out
+    [
+      r.cinemaCover,
+      el.cinemaTitle,
+      el.cinemaArtist,
+      el.btnCinemaLove,
+      r.btnCinemaMore,
+      r.cinemaScrubber,
+      r.cinemaTransport,
+      r.cinemaVolumeRow,
+      r.btnCinemaTabLyrics,
+    ].forEach((node) => {
+      if (node) node.style.visibility = "hidden";
+    });
+    [r.cinemaBackdrop, r.cinemaTopbar, r.btnCinemaAddPl, r.btnCinemaDevice, r.btnCinemaTabQueue].forEach((node) => {
+      if (!node) return;
+      node.animate([{ opacity: 1 }, { opacity: 0 }], {
+        duration: nyxDur(220),
+        easing: "ease-out",
+        fill: "forwards",
+      });
+    });
+
+    // Smoothly fade IN the floating playbar glass capsule shell on next frame as controls dock into it
+    requestAnimationFrame(() => {
+      if (tok === cinemaAnimToken) {
+        document.body.classList.remove("cinema-capsule-hidden");
+      }
+    });
+
+    if (immersiveOpen) {
+      updateLyricScrollTarget(true);
+      refreshAllSegmentedPills(false);
+    }
+    if (typeof ensureTickLoop === "function") ensureTickLoop();
+
+    const closeDur = 460;
+    const toImm = Boolean(cinemaOpenedFromImmersive && immersiveOpen);
+    const targetCover = toImm && r.immCover ? r.immCover : r.dockCover;
+
+    // 1. 1:1 Shared Artwork Flight back (unified fluid curve!)
+    if (snap.coverRect && snap.coverRect.width > 0 && targetCover && currentArt) {
+      nyxFlyArtwork(snap.coverRect, snap.coverRadius, targetCover, currentArt, closeDur, NYX_CINEMA_EASE);
+    }
+
+    // 2. Live Lyrics / Queue Column glides seamlessly back into Sidebar Immersive (or fades in if collapsed)
+    if (toImm && immRightEl) {
+      if (!wasRightCollapsed && snap.immRightRect && snap.immRightRect.width > 0) {
+        flipElementFromRect(immRightEl, snap.immRightRect, {
+          duration: closeDur,
+          easing: NYX_CINEMA_EASE,
+          scaleMode: "lyric-slot",
+        });
+      } else {
+        immRightEl.animate(
+          [
+            { opacity: 0, transform: "translate3d(24px, 0, 0)" },
+            { opacity: 1, transform: "translate3d(0, 0, 0)" },
+          ],
+          { duration: nyxDur(340), delay: nyxDur(100), easing: NYX_CINEMA_EASE, fill: "backwards" }
+        );
+      }
+    }
+
+    // 3. Shared Title & Artist glide back to .imm-left; non-shared Album & Actions softly fade in
+    if (toImm) {
+      const immTitleFs = el.immTitle ? parseFloat(getComputedStyle(el.immTitle).fontSize) || 24 : 24;
+      const immArtistFs = el.immArtist ? parseFloat(getComputedStyle(el.immArtist).fontSize) || 15.5 : 15.5;
+      flipElementFromRect(el.immTitle, snap.titleRect, {
+        duration: closeDur,
+        easing: NYX_CINEMA_EASE,
+        scaleMode: "text",
+        fromFontSize: snap.titleFs,
+        toFontSize: immTitleFs,
+        useVisualText: true,
+      });
+      flipElementFromRect(el.immArtist, snap.artistRect, {
+        duration: closeDur,
+        easing: NYX_CINEMA_EASE,
+        scaleMode: "text",
+        fromFontSize: snap.artistFs,
+        toFontSize: immArtistFs,
+        useVisualText: true,
+      });
+      [el.immAlbum, r.immActions].forEach((node) => {
+        if (!node) return;
+        node.animate(
+          [
+            { opacity: 0, transform: "translate3d(0, 6px, 0)" },
+            { opacity: 1, transform: "translate3d(0, 0, 0)" },
+          ],
+          { duration: nyxDur(280), delay: nyxDur(150), easing: "ease-out", fill: "backwards" }
+        );
+      });
+    }
+
+    // 4. Shared Dock Controls glide smoothly down from Cinema Deck into Floating Playbar Capsule
+    flipElementFromRect(el.btnDockLove, snap.loveRect, { duration: closeDur, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
+    flipElementFromRect(r.btnDockMore, snap.moreRect, { duration: closeDur, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
+    flipElementFromRect(el.btnShuffle, snap.shuffleRect, { duration: 440, delay: 0, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
+    flipElementFromRect(r.btnPrev, snap.prevRect, { duration: 440, delay: 0, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
+    flipElementFromRect(r.btnPlay, snap.playRect, { duration: 440, delay: 0, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
+    flipElementFromRect(r.btnNext, snap.nextRect, { duration: 440, delay: 0, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
+    flipElementFromRect(el.btnRepeat, snap.repeatRect, { duration: 440, delay: 0, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
+    flipElementFromRect(r.dockScrubber, snap.sliderRect, {
+      duration: closeDur,
+      delay: 18,
+      easing: NYX_CINEMA_EASE,
+      scaleMode: "center",
+      anchorNode: el.progressSlider,
+      fromAnchorRect: snap.sliderRect,
+      opacityFrom: 0.78,
+    });
+    flipElementFromRect(r.volumeBox, snap.volRect, {
+      duration: 440,
+      delay: 0,
+      easing: NYX_CINEMA_EASE,
+      scaleMode: "uniform",
+      scaleOverride: 1.1,
+      opacityFrom: 0.78,
+    });
+    flipElementFromRect(r.btnLyrics, snap.lyricsBtnRect, {
+      duration: closeDur,
+      delay: 24,
+      easing: NYX_CINEMA_EASE,
+      scaleMode: "uniform",
+    });
+
+    // 5. Chrome & non-shared Dock elements gently fade/slide back in
+    if (r.sidebar) {
+      r.sidebar.animate(
+        [
+          { transform: "translate3d(-28px, 0, 0)", opacity: 0 },
+          { transform: "translate3d(0, 0, 0)", opacity: 1 },
+        ],
+        { duration: nyxDur(380), easing: NYX_CINEMA_EASE, fill: "backwards" }
+      );
+    }
+    [r.titlebar, toImm ? r.immTopbar : null].forEach((node) => {
+      if (!node) return;
+      node.animate(
+        [
+          { transform: "translate3d(0, -10px, 0)", opacity: 0 },
+          { transform: "translate3d(0, 0, 0)", opacity: 1 },
+        ],
+        { duration: nyxDur(320), delay: nyxDur(80), easing: "ease-out", fill: "backwards" }
+      );
+    });
+    if (r.dockLeft) {
+      r.dockLeft.animate([{ opacity: 0 }, { opacity: 1 }], {
+        duration: nyxDur(260),
+        delay: nyxDur(150),
+        easing: "ease-out",
+        fill: "backwards",
+      });
+    }
+
+    cinemaMorphTimer = setTimeout(() => {
+      cinemaMorphTimer = 0;
+      if (tok !== cinemaAnimToken) return;
+      el.cinemaOverlay.classList.remove("open", "morphing");
+      document.body.classList.remove("cinema-morphing", "cinema-capsule-hidden");
+      [r.cinemaBackdrop, r.cinemaTopbar, r.btnCinemaAddPl, r.btnCinemaDevice, r.btnCinemaTabQueue].forEach((node) => {
+        if (node) node.getAnimations().forEach((a) => a.cancel());
+      });
+      [
+        r.cinemaCover,
+        el.cinemaTitle,
+        el.cinemaArtist,
+        el.btnCinemaLove,
+        r.btnCinemaMore,
+        r.cinemaScrubber,
+        r.cinemaTransport,
+        r.cinemaVolumeRow,
+        r.btnCinemaTabLyrics,
+      ].forEach((node) => {
+        if (node) node.style.visibility = "";
+      });
+    }, nyxDur(closeDur + 40));
+  }
+}
+
 function readLocalJson(key, fallback = null) {
   try {
     const raw = localStorage.getItem(key);
@@ -1930,16 +2919,19 @@ function getLoveTrackKey(item) {
 }
 
 function syncDockLoveUi(pop = false) {
-  if (!el.btnDockLove) return;
   const np = engineState.nowPlaying;
   const key = getLoveTrackKey(np);
   const isLoved = Boolean(key && lovedTrackMap.get(key));
-  el.btnDockLove.classList.toggle("loved", isLoved);
-  el.btnDockLove.title = isLoved ? t("dock.unloveTitle") : t("dock.loveTitle");
-  if (pop) {
-    el.btnDockLove.classList.remove("heart-pop");
-    void el.btnDockLove.offsetWidth;
-    el.btnDockLove.classList.add("heart-pop");
+  const titleStr = isLoved ? t("dock.unloveTitle") : t("dock.loveTitle");
+  for (const btn of [el.btnDockLove, el.btnCinemaLove]) {
+    if (!btn) continue;
+    btn.classList.toggle("loved", isLoved);
+    btn.title = titleStr;
+    if (pop) {
+      btn.classList.remove("heart-pop");
+      void btn.offsetWidth;
+      btn.classList.add("heart-pop");
+    }
   }
 }
 
@@ -1972,36 +2964,41 @@ async function fetchSongRating(np) {
   } catch (_) {}
 }
 
+async function toggleCurrentSongLove(e) {
+  if (e) e.stopPropagation();
+  const np = engineState.nowPlaying;
+  if (!np || (!np.id && !np.catalogId)) {
+    showToast(t("toast.noCurrentSong"));
+    return;
+  }
+  if (!engineState.authorized) {
+    showToast(t("toast.signInRequired"), true);
+    return;
+  }
+  const key = getLoveTrackKey(np);
+  const nextLoved = !Boolean(lovedTrackMap.get(key));
+  setTrackLovedState(np, nextLoved, true);
+  try {
+    await rpc(nextLoved ? "loveSong" : "unloveSong", {
+      id: np.id || "",
+      catalogId: np.catalogId || "",
+    });
+    showToast(
+      t(nextLoved ? "toast.loved" : "toast.unloved", {
+        title: np.title || t("common.songFallback"),
+      })
+    );
+  } catch (err) {
+    setTrackLovedState(np, !nextLoved, false);
+    showToast((err && err.message) || t("toast.actionFailed"), true);
+  }
+}
+
 if (el.btnDockLove) {
-  el.btnDockLove.addEventListener("click", async (e) => {
-    e.stopPropagation();
-    const np = engineState.nowPlaying;
-    if (!np || (!np.id && !np.catalogId)) {
-      showToast(t("toast.noCurrentSong"));
-      return;
-    }
-    if (!engineState.authorized) {
-      showToast(t("toast.signInRequired"), true);
-      return;
-    }
-    const key = getLoveTrackKey(np);
-    const nextLoved = !Boolean(lovedTrackMap.get(key));
-    setTrackLovedState(np, nextLoved, true);
-    try {
-      await rpc(nextLoved ? "loveSong" : "unloveSong", {
-        id: np.id || "",
-        catalogId: np.catalogId || "",
-      });
-      showToast(
-        t(nextLoved ? "toast.loved" : "toast.unloved", {
-          title: np.title || t("common.songFallback"),
-        })
-      );
-    } catch (err) {
-      setTrackLovedState(np, !nextLoved, false);
-      showToast((err && err.message) || t("toast.actionFailed"), true);
-    }
-  });
+  el.btnDockLove.addEventListener("click", toggleCurrentSongLove);
+}
+if (el.btnCinemaLove) {
+  el.btnCinemaLove.addEventListener("click", toggleCurrentSongLove);
 }
 
 document.getElementById("btn-dock-more").addEventListener("click", (e) => {
@@ -2025,22 +3022,92 @@ document.getElementById("btn-imm-more").addEventListener("click", (e) => {
 document.getElementById("btn-lyrics").addEventListener("click", () => toggleImmersive());
 document.getElementById("btn-close-immersive").addEventListener("click", () => toggleImmersive(false));
 
+// Full-Window Cinema Triggers & Controls
+const btnImmCinemaEl = document.getElementById("btn-imm-cinema");
+const btnCinemaHandleEl = document.getElementById("btn-cinema-handle");
+const btnCinemaExitEl = document.getElementById("btn-cinema-exit");
+const btnCinemaMinEl = document.getElementById("cinema-min");
+const btnCinemaMaxEl = document.getElementById("cinema-max");
+const btnCinemaWinCloseEl = document.getElementById("cinema-win-close");
+const btnCinemaAddPlEl = document.getElementById("btn-cinema-add-pl");
+const btnCinemaMoreEl = document.getElementById("btn-cinema-more");
+const btnCinemaDeviceEl = document.getElementById("btn-cinema-device");
+
+if (btnImmCinemaEl) btnImmCinemaEl.addEventListener("click", () => toggleCinema(true));
+if (btnCinemaHandleEl) btnCinemaHandleEl.addEventListener("click", () => toggleCinema(false));
+if (btnCinemaExitEl) btnCinemaExitEl.addEventListener("click", () => toggleCinema(false));
+if (btnCinemaMinEl) btnCinemaMinEl.addEventListener("click", () => appWindow.minimize());
+if (btnCinemaMaxEl) btnCinemaMaxEl.addEventListener("click", () => appWindow.toggleMaximize());
+if (btnCinemaWinCloseEl) btnCinemaWinCloseEl.addEventListener("click", () => appWindow.close());
+if (btnCinemaDeviceEl) {
+  btnCinemaDeviceEl.addEventListener("click", (e) => {
+    e.stopPropagation();
+    openAudioDeviceMenu(btnCinemaDeviceEl);
+  });
+}
+if (btnCinemaAddPlEl) {
+  btnCinemaAddPlEl.addEventListener("click", () => {
+    if (engineState.nowPlaying) openPlaylistModal(engineState.nowPlaying);
+  });
+}
+if (btnCinemaMoreEl) {
+  btnCinemaMoreEl.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!engineState.nowPlaying) {
+      showToast(t("toast.noCurrentSong"));
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    openItemActionMenu(engineState.nowPlaying, rect.right - 196, rect.bottom + 8, false, rect.left + rect.width / 2, rect.bottom);
+  });
+}
+if (el.cinemaArtist) {
+  el.cinemaArtist.addEventListener("click", (e) => {
+    const np = engineState.nowPlaying;
+    if (!np || !np.artist) return;
+    e.stopPropagation();
+    toggleCinema(false, true);
+    openArtist({
+      artistName: np.artist,
+      songCatalogId: np.catalogId || "",
+      songId: np.id || "",
+    });
+  });
+}
+
 const immTabsList = Array.from(document.querySelectorAll(".imm-tab"));
+const cinemaPaneBtns = Array.from(document.querySelectorAll(".cinema-pane-btn[data-cinema-tab]"));
 const immTabsPill = attachSegmentedPill(document.querySelector(".immersive-tabs"), ".imm-tab");
 document.querySelectorAll(".theme-choices").forEach((group) => attachSegmentedPill(group, ".theme-choice"));
 
-immTabsList.forEach((tab, nextIdx) => {
-  tab.addEventListener("click", () => {
-    const prevIdx = immTabsList.findIndex((t) => t.classList.contains("active"));
-    if (prevIdx === nextIdx) return;
-    const dir = nextIdx > prevIdx ? 1 : -1;
-    const k = tab.dataset.imm;
-    immTabsList.forEach((t) => t.classList.toggle("active", t === tab));
-    if (immTabsPill) immTabsPill.sync(true);
-    document.querySelectorAll(".imm-pane").forEach((p) => p.classList.remove("active"));
-    const nextPane = document.getElementById(`imm-pane-${k}`);
-    if (nextPane) {
-      nextPane.classList.add("active");
+function getActiveImmPaneKey() {
+  const activeTab = immTabsList.find((t) => t.classList.contains("active"));
+  return activeTab ? activeTab.dataset.imm : "lyrics";
+}
+
+function syncCinemaPaneButtons() {
+  const activeKey = getActiveImmPaneKey();
+  cinemaPaneBtns.forEach((btn) => {
+    btn.classList.toggle("active", !cinemaRightCollapsed && btn.dataset.cinemaTab === activeKey);
+  });
+}
+
+function switchImmersivePane(targetKey, animate = true) {
+  const prevIdx = immTabsList.findIndex((t) => t.classList.contains("active"));
+  const nextIdx = immTabsList.findIndex((t) => t.dataset.imm === targetKey);
+  if (nextIdx < 0 || prevIdx === nextIdx) {
+    syncCinemaPaneButtons();
+    return;
+  }
+  const dir = nextIdx > prevIdx ? 1 : -1;
+  immTabsList.forEach((t, idx) => t.classList.toggle("active", idx === nextIdx));
+  if (immTabsPill) immTabsPill.sync(animate);
+  syncCinemaPaneButtons();
+  document.querySelectorAll(".imm-pane").forEach((p) => p.classList.remove("active"));
+  const nextPane = document.getElementById(`imm-pane-${targetKey}`);
+  if (nextPane) {
+    nextPane.classList.add("active");
+    if (animate) {
       nextPane.animate(
         [
           { opacity: 0.25, transform: `translate3d(${dir * 18}px, 0, 0)` },
@@ -2048,6 +3115,26 @@ immTabsList.forEach((tab, nextIdx) => {
         ],
         { duration: nyxDur(280), easing: NYX_SPRING }
       );
+    }
+    if (targetKey === "lyrics") {
+      updateLyricScrollTarget(true);
+    }
+  }
+}
+
+immTabsList.forEach((tab) => {
+  tab.addEventListener("click", () => switchImmersivePane(tab.dataset.imm, true));
+});
+cinemaPaneBtns.forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const targetKey = btn.dataset.cinemaTab;
+    if (!cinemaRightCollapsed && getActiveImmPaneKey() === targetKey) {
+      setCinemaRightCollapsed(true, true);
+    } else if (cinemaRightCollapsed) {
+      switchImmersivePane(targetKey, false);
+      setCinemaRightCollapsed(false, true);
+    } else {
+      switchImmersivePane(targetKey, true);
     }
   });
 });
@@ -2151,7 +3238,7 @@ if (libAlbumsSegEl) {
   applyLibAlbumsLayout(libAlbumsLayout, false);
 }
 
-// Transport Controls (Full + Mini)
+// Transport Controls (Full + Mini + Cinema)
 document.getElementById("btn-play").addEventListener("click", () => rpc("togglePlay").catch(console.error));
 document.getElementById("btn-prev").addEventListener("click", () => rpc("previous").catch(console.error));
 document.getElementById("btn-next").addEventListener("click", () => rpc("next").catch(console.error));
@@ -2160,6 +3247,15 @@ document.getElementById("btn-mini-prev").addEventListener("click", () => rpc("pr
 document.getElementById("btn-mini-next").addEventListener("click", () => rpc("next").catch(console.error));
 el.btnShuffle.addEventListener("click", () => rpc("toggleShuffle").catch(console.error));
 el.btnRepeat.addEventListener("click", () => rpc("cycleRepeat").catch(console.error));
+
+const btnCinemaPlayEl = document.getElementById("btn-cinema-play");
+const btnCinemaPrevEl = document.getElementById("btn-cinema-prev");
+const btnCinemaNextEl = document.getElementById("btn-cinema-next");
+if (btnCinemaPlayEl) btnCinemaPlayEl.addEventListener("click", () => rpc("togglePlay").catch(console.error));
+if (btnCinemaPrevEl) btnCinemaPrevEl.addEventListener("click", () => rpc("previous").catch(console.error));
+if (btnCinemaNextEl) btnCinemaNextEl.addEventListener("click", () => rpc("next").catch(console.error));
+if (el.btnCinemaShuffle) el.btnCinemaShuffle.addEventListener("click", () => rpc("toggleShuffle").catch(console.error));
+if (el.btnCinemaRepeat) el.btnCinemaRepeat.addEventListener("click", () => rpc("cycleRepeat").catch(console.error));
 
 function setSliderFill(input, pctOverride = null) {
   if (!input) return;
@@ -2180,10 +3276,21 @@ let lastNonZeroVolume = 100;
 function updateVolumeUi(volPct) {
   const v = Math.max(0, Math.min(100, Math.round(Number(volPct) || 0)));
   if (v > 0) lastNonZeroVolume = v;
+  if (el.volumeSlider && document.activeElement !== el.volumeSlider) {
+    el.volumeSlider.value = String(v);
+  }
+  if (el.cinemaVolumeSlider && document.activeElement !== el.cinemaVolumeSlider) {
+    el.cinemaVolumeSlider.value = String(v);
+  }
   setSliderFill(el.volumeSlider, v);
+  setSliderFill(el.cinemaVolumeSlider, v);
   if (el.volIcoOn && el.volIcoMute) {
     el.volIcoOn.classList.toggle("hidden", v === 0);
     el.volIcoMute.classList.toggle("hidden", v > 0);
+  }
+  if (el.cinemaVolOn && el.cinemaVolMute) {
+    el.cinemaVolOn.classList.toggle("hidden", v === 0);
+    el.cinemaVolMute.classList.toggle("hidden", v > 0);
   }
 }
 
@@ -2191,10 +3298,18 @@ el.progressSlider.addEventListener("input", () => {
   isScrubbing = true;
   const ratio = Number(el.progressSlider.value) / 1000;
   setSliderFill(el.progressSlider, ratio * 100);
+  if (el.cinemaProgressSlider) {
+    el.cinemaProgressSlider.value = el.progressSlider.value;
+    setSliderFill(el.cinemaProgressSlider, ratio * 100);
+  }
   if (lastDurSec > 0) {
     const sec = ratio * lastDurSec;
-    el.timeCur.textContent = formatTimeSec(sec);
-    el.timeTot.textContent = showRemainingTime ? `-${formatTimeSec(Math.max(0, lastDurSec - sec))}` : formatTimeSec(lastDurSec);
+    const curStr = formatTimeSec(sec);
+    const totStr = showRemainingTime ? `-${formatTimeSec(Math.max(0, lastDurSec - sec))}` : formatTimeSec(lastDurSec);
+    el.timeCur.textContent = curStr;
+    el.timeTot.textContent = totStr;
+    if (el.cinemaTimeCur) el.cinemaTimeCur.textContent = curStr;
+    if (el.cinemaTimeTot) el.cinemaTimeTot.textContent = totStr;
   }
 });
 
@@ -2217,6 +3332,43 @@ el.progressSlider.addEventListener("change", () => {
     rpc("seek", { sec: targetSec }).catch(console.error);
   }
 });
+
+if (el.cinemaProgressSlider) {
+  el.cinemaProgressSlider.addEventListener("input", () => {
+    isScrubbing = true;
+    const ratio = Number(el.cinemaProgressSlider.value) / 1000;
+    setSliderFill(el.cinemaProgressSlider, ratio * 100);
+    el.progressSlider.value = el.cinemaProgressSlider.value;
+    setSliderFill(el.progressSlider, ratio * 100);
+    if (lastDurSec > 0) {
+      const sec = ratio * lastDurSec;
+      const curStr = formatTimeSec(sec);
+      const totStr = showRemainingTime ? `-${formatTimeSec(Math.max(0, lastDurSec - sec))}` : formatTimeSec(lastDurSec);
+      el.timeCur.textContent = curStr;
+      el.timeTot.textContent = totStr;
+      if (el.cinemaTimeCur) el.cinemaTimeCur.textContent = curStr;
+      if (el.cinemaTimeTot) el.cinemaTimeTot.textContent = totStr;
+    }
+  });
+  el.cinemaProgressSlider.addEventListener("change", () => {
+    isScrubbing = false;
+    if (lastDurationValid()) {
+      const targetSec = (Number(el.cinemaProgressSlider.value) / 1000) * lastDurSec;
+      lastPosSec = targetSec;
+      lastSyncAt = performance.now();
+      ignoreRemoteTimeUntil = lastSyncAt + 900;
+      syncDiscordPresence(true);
+      rpc("seek", { sec: targetSec }).catch(console.error);
+    }
+  });
+}
+if (el.cinemaTimeTot) {
+  el.cinemaTimeTot.addEventListener("click", () => {
+    showRemainingTime = !showRemainingTime;
+    lastRenderedTotText = "";
+    renderPlaybackFrame();
+  });
+}
 
 if (el.miniProgressSlider) {
   el.miniProgressSlider.addEventListener("input", () => {
@@ -2247,14 +3399,39 @@ el.volumeSlider.addEventListener("input", () => {
   rpc("setVolume", { volume: v / 100 }).catch(console.error);
 });
 
-if (el.btnVolMute) {
-  el.btnVolMute.addEventListener("click", () => {
-    const cur = Number(el.volumeSlider.value || 0);
-    const next = cur > 0 ? 0 : (lastNonZeroVolume > 0 ? lastNonZeroVolume : 100);
-    el.volumeSlider.value = String(next);
-    updateVolumeUi(next);
-    rpc("setVolume", { volume: next / 100 }).catch(console.error);
+if (el.cinemaVolumeSlider) {
+  el.cinemaVolumeSlider.addEventListener("input", () => {
+    const v = Number(el.cinemaVolumeSlider.value);
+    updateVolumeUi(v);
+    rpc("setVolume", { volume: v / 100 }).catch(console.error);
   });
+}
+
+function toggleMuteVolume() {
+  const cur = Number(el.volumeSlider.value || 0);
+  const next = cur > 0 ? 0 : (lastNonZeroVolume > 0 ? lastNonZeroVolume : 100);
+  el.volumeSlider.value = String(next);
+  if (el.cinemaVolumeSlider) el.cinemaVolumeSlider.value = String(next);
+  updateVolumeUi(next);
+  rpc("setVolume", { volume: next / 100 }).catch(console.error);
+}
+
+if (el.btnVolMute) {
+  el.btnVolMute.addEventListener("click", toggleMuteVolume);
+}
+if (el.btnCinemaVolMute) {
+  el.btnCinemaVolMute.addEventListener("click", toggleMuteVolume);
+}
+const cinemaVolRowEl = document.querySelector(".cinema-volume-row");
+if (cinemaVolRowEl) {
+  cinemaVolRowEl.addEventListener(
+    "wheel",
+    (e) => {
+      e.preventDefault();
+      adjustVolumeBy(e.deltaY < 0 ? 5 : -5, false);
+    },
+    { passive: false }
+  );
 }
 updateVolumeUi(Number(el.volumeSlider.value || 100));
 
@@ -3201,7 +4378,9 @@ function updateArtwork(url) {
     [el.dockArtwork, el.dockPlaceholder],
     [el.immArtwork, el.immPlaceholder],
     [el.miniArtwork, el.miniPlaceholder],
+    [el.cinemaArtwork, el.cinemaPlaceholder],
   ]) {
+    if (!imgEl || !phEl) continue;
     if (hasUrl) {
       imgEl.src = url;
       imgEl.classList.remove("hidden");
@@ -3344,8 +4523,12 @@ listen("engine-state", (event) => {
   el.iconPause.classList.toggle("hidden", !playing);
   el.miniIconPlay.classList.toggle("hidden", playing);
   el.miniIconPause.classList.toggle("hidden", !playing);
+  if (el.cinemaIconPlay) el.cinemaIconPlay.classList.toggle("hidden", playing);
+  if (el.cinemaIconPause) el.cinemaIconPause.classList.toggle("hidden", !playing);
   el.btnShuffle.classList.toggle("active", Boolean(st.shuffleMode));
   el.btnRepeat.classList.toggle("active", Boolean(st.repeatMode));
+  if (el.btnCinemaShuffle) el.btnCinemaShuffle.classList.toggle("active", Boolean(st.shuffleMode));
+  if (el.btnCinemaRepeat) el.btnCinemaRepeat.classList.toggle("active", Boolean(st.repeatMode));
 
   const nowPerf = performance.now();
   const incomingPos = Number(st.positionSec || 0);
@@ -3371,9 +4554,14 @@ listen("engine-state", (event) => {
     }
   }
 
-  if (typeof st.volume === "number" && document.activeElement !== el.volumeSlider) {
+  if (
+    typeof st.volume === "number" &&
+    document.activeElement !== el.volumeSlider &&
+    document.activeElement !== el.cinemaVolumeSlider
+  ) {
     const volPct = Math.round(st.volume * 100);
     el.volumeSlider.value = String(volPct);
+    if (el.cinemaVolumeSlider) el.cinemaVolumeSlider.value = String(volPct);
     updateVolumeUi(volPct);
   }
 
@@ -3396,6 +4584,13 @@ listen("engine-state", (event) => {
       el.immArtist.classList.toggle("artist-clickable", hasArtist);
       el.immArtist.title = hasArtist ? t("menu.goToArtist") : "";
       el.immAlbum.textContent = npAlbum;
+      if (el.cinemaTitle) el.cinemaTitle.textContent = npTitle;
+      if (el.cinemaArtist) {
+        el.cinemaArtist.textContent = npArtist;
+        el.cinemaArtist.classList.toggle("artist-clickable", hasArtist);
+        el.cinemaArtist.title = hasArtist ? t("menu.goToArtist") : "";
+      }
+      if (el.cinemaAlbum) el.cinemaAlbum.textContent = npAlbum;
       el.miniTitle.textContent = npTitle;
       lastMiniLyricText = "";
       syncMiniSubtitle();
@@ -3575,6 +4770,7 @@ function renderPlaybackFrame() {
       if (curStr !== lastRenderedCurText) {
         lastRenderedCurText = curStr;
         el.timeCur.textContent = curStr;
+        if (el.cinemaTimeCur) el.cinemaTimeCur.textContent = curStr;
       }
       const totStr = showRemainingTime && lastDurSec > 0
         ? `-${formatTimeSec(Math.max(0, lastDurSec - clamped))}`
@@ -3582,12 +4778,17 @@ function renderPlaybackFrame() {
       if (totStr !== lastRenderedTotText) {
         lastRenderedTotText = totStr;
         el.timeTot.textContent = totStr;
+        if (el.cinemaTimeTot) el.cinemaTimeTot.textContent = totStr;
       }
       const sliderVal = String(Math.round(ratio * 1000));
       if (sliderVal !== lastRenderedSliderVal) {
         lastRenderedSliderVal = sliderVal;
         el.progressSlider.value = sliderVal;
         setSliderFill(el.progressSlider, ratio * 100);
+        if (el.cinemaProgressSlider) {
+          el.cinemaProgressSlider.value = sliderVal;
+          setSliderFill(el.cinemaProgressSlider, ratio * 100);
+        }
       }
     }
   }
@@ -3596,7 +4797,7 @@ function renderPlaybackFrame() {
     syncMiniSubtitle(clamped * 1000);
   }
 
-  if (immersiveOpen && lyricLines.length && cachedLyricNodes.length && !isMiniMode) {
+  if ((immersiveOpen || (cinemaOpen && !cinemaRightCollapsed)) && lyricLines.length && cachedLyricNodes.length && !isMiniMode) {
     const posMs = clamped * 1000;
     let nextIdx = -1;
     for (let i = 0; i < lyricLines.length; i++) {
@@ -3699,7 +4900,7 @@ let tickIntervalId = 0;
 
 function needHighFpsLoop(now) {
   return !document.hidden && (
-    (immersiveOpen && lyricLines.length > 0 && engineState.playing && !isMiniMode) ||
+    ((immersiveOpen || (cinemaOpen && !cinemaRightCollapsed)) && lyricLines.length > 0 && engineState.playing && !isMiniMode) ||
     (lyricScrollActive && now < scrollSettleUntil)
   );
 }

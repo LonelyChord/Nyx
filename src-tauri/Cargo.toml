@@ -1,6 +1,6 @@
 [package]
 name = "nyx"
-version = "0.2.6"
+version = "0.2.7"
 description = "Nyx — Custom Tauri v2 Apple Music desktop client"
 authors = ["Bocchi"]
 edition = "2021"

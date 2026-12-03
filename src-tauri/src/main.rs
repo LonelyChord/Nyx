@@ -691,6 +691,337 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Serialize, Clone)]
+struct AudioDeviceInfo {
+    id: String,
+    name: String,
+    kind: String,
+    #[serde(rename = "isDefault")]
+    is_default: bool,
+}
+
+#[cfg(target_os = "windows")]
+mod win_audio {
+    use super::AudioDeviceInfo;
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const DRV_QUERYFUNCTIONINSTANCEID: u32 = 0x0811;
+    const DRV_QUERYFUNCTIONINSTANCEIDSIZE: u32 = 0x0812;
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const CLSID_POLICY_CONFIG_CLIENT: Guid = Guid {
+        data1: 0x870a_f99c,
+        data2: 0x171d,
+        data3: 0x4f9e,
+        data4: [0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9],
+    };
+
+    const IID_POLICY_CONFIG: Guid = Guid {
+        data1: 0xf867_9f50,
+        data2: 0x850a,
+        data3: 0x41cf,
+        data4: [0x9c, 0x72, 0x43, 0x0f, 0x29, 0x02, 0x90, 0xc8],
+    };
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn waveOutGetNumDevs() -> u32;
+        fn waveOutMessage(hwo: *mut c_void, u_msg: u32, dw1: usize, dw2: usize) -> u32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            p_unk_outer: *mut c_void,
+            dw_cls_context: u32,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_reg_sz(sub_key: &str, value_name: &str) -> Option<String> {
+        let sub_w = to_wide(sub_key);
+        let val_w = to_wide(value_name);
+        let mut bytes: u32 = 0;
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                sub_w.as_ptr(),
+                val_w.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut bytes,
+            )
+        };
+        if rc != 0 || bytes < 2 || bytes > 4096 {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+        let rc2 = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                sub_w.as_ptr(),
+                val_w.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr() as *mut c_void,
+                &mut bytes,
+            )
+        };
+        if rc2 != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let text = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if text.is_empty() { None } else { Some(text) }
+    }
+
+    fn query_endpoint_id(idx: usize) -> Option<String> {
+        let mut size_bytes: u32 = 0;
+        let rc1 = unsafe {
+            waveOutMessage(
+                idx as *mut c_void,
+                DRV_QUERYFUNCTIONINSTANCEIDSIZE,
+                (&mut size_bytes as *mut u32) as usize,
+                0,
+            )
+        };
+        if rc1 != 0 || size_bytes < 4 || size_bytes > 2048 {
+            return None;
+        }
+        let mut buf = vec![0u16; (size_bytes as usize + 1) / 2 + 1];
+        let rc2 = unsafe {
+            waveOutMessage(
+                idx as *mut c_void,
+                DRV_QUERYFUNCTIONINSTANCEID,
+                buf.as_mut_ptr() as usize,
+                size_bytes as usize,
+            )
+        };
+        if rc2 != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let id = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if id.is_empty() { None } else { Some(id) }
+    }
+
+    fn build_device_info(endpoint_id: String, is_default: bool) -> AudioDeviceInfo {
+        let guid = endpoint_id
+            .rsplit('.')
+            .next()
+            .filter(|g| g.starts_with('{') && g.ends_with('}'));
+
+        let name = if let Some(g) = guid {
+            let props_key = format!(
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\{}\Properties",
+                g
+            );
+            let p2 = read_reg_sz(&props_key, "{a45c254e-df1c-4efd-8020-67d146a850e0},2");
+            let p6 = read_reg_sz(&props_key, "{b3f8fa53-0004-438e-9003-51a46e139bfc},6");
+            let p14 = read_reg_sz(&props_key, "{a45c254e-df1c-4efd-8020-67d146a850e0},14");
+            match (p2, p6, p14) {
+                (Some(role), Some(dev), _) => {
+                    if dev.to_lowercase().contains(&role.to_lowercase()) {
+                        dev
+                    } else {
+                        format!("{} · {}", role, dev)
+                    }
+                }
+                (_, Some(dev), _) => dev,
+                (_, _, Some(full)) => full,
+                (Some(role), None, None) => role,
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
+
+        let lower = name.to_lowercase();
+        let kind = if lower.contains("headphone")
+            || lower.contains("headset")
+            || lower.contains("airpod")
+            || lower.contains("earpod")
+            || lower.contains("buds")
+            || lower.contains("耳機")
+            || lower.contains("耳机")
+            || lower.contains("頭戴")
+            || lower.contains("ヘッドホン")
+        {
+            "headphones"
+        } else if lower.contains("hdmi")
+            || lower.contains("display")
+            || lower.contains("monitor")
+            || lower.contains("nvidia")
+            || lower.contains("amd high definition")
+            || lower.contains("螢幕")
+            || lower.contains("显示器")
+        {
+            "display"
+        } else {
+            "speaker"
+        };
+
+        AudioDeviceInfo {
+            id: endpoint_id,
+            name,
+            kind: kind.to_string(),
+            is_default,
+        }
+    }
+
+    pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
+        let count = unsafe { waveOutGetNumDevs() } as usize;
+        let mut seen = HashSet::new();
+        let mut list = Vec::with_capacity(count);
+        for idx in 0..count {
+            if let Some(ep_id) = query_endpoint_id(idx) {
+                if seen.insert(ep_id.clone()) {
+                    list.push(build_device_info(ep_id, idx == 0));
+                }
+            }
+        }
+        list
+    }
+
+    pub fn get_default_output_device() -> AudioDeviceInfo {
+        if let Some(ep_id) = query_endpoint_id(0) {
+            return build_device_info(ep_id, true);
+        }
+        AudioDeviceInfo {
+            id: String::new(),
+            name: String::new(),
+            kind: "speaker".to_string(),
+            is_default: true,
+        }
+    }
+
+    pub fn set_default_output_device(device_id: &str) -> Result<(), String> {
+        if device_id.trim().is_empty() {
+            return Err("Empty audio device ID".to_string());
+        }
+        let wide_id = to_wide(device_id.trim());
+        unsafe {
+            let hr_init = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+            let need_uninit = hr_init == 0 || hr_init == 1; // S_OK or S_FALSE
+
+            let mut obj: *mut c_void = std::ptr::null_mut();
+            let hr_create = CoCreateInstance(
+                &CLSID_POLICY_CONFIG_CLIENT,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_POLICY_CONFIG,
+                &mut obj,
+            );
+            if hr_create < 0 || obj.is_null() {
+                if need_uninit {
+                    CoUninitialize();
+                }
+                return Err(format!("CoCreateInstance failed: 0x{:08X}", hr_create as u32));
+            }
+
+            let vtbl = *(obj as *const *const *const c_void);
+            let release_fn: extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            let set_default_fn: extern "system" fn(*mut c_void, *const u16, i32) -> i32 =
+                std::mem::transmute(*vtbl.add(13));
+
+            let mut last_hr = 0i32;
+            for role in [0i32, 1i32, 2i32] {
+                let hr = set_default_fn(obj, wide_id.as_ptr(), role);
+                if hr < 0 {
+                    last_hr = hr;
+                }
+            }
+            release_fn(obj);
+            if need_uninit {
+                CoUninitialize();
+            }
+
+            if last_hr < 0 {
+                Err(format!("SetDefaultEndpoint failed: 0x{:08X}", last_hr as u32))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn get_audio_output_device() -> AudioDeviceInfo {
+    #[cfg(target_os = "windows")]
+    {
+        win_audio::get_default_output_device()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        AudioDeviceInfo {
+            id: String::new(),
+            name: String::new(),
+            kind: "speaker".to_string(),
+            is_default: true,
+        }
+    }
+}
+
+#[tauri::command]
+fn list_audio_output_devices() -> Vec<AudioDeviceInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        win_audio::list_output_devices()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+#[tauri::command]
+fn set_audio_output_device(id: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        win_audio::set_default_output_device(&id)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = id;
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn ensure_valid_webview2_runtime() {
     if std::env::var_os("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER").is_some() {
@@ -747,6 +1078,9 @@ fn main() {
             get_app_version,
             check_for_update,
             install_update,
+            get_audio_output_device,
+            list_audio_output_devices,
+            set_audio_output_device,
         ])
         .setup(|app| {
             // 1. Main custom UI window (loads fast local HTML/CSS/JS)
