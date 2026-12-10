@@ -1743,6 +1743,11 @@ body.cinema-capsule-hidden .playbar-capsule::before {
   gap: 8px;
 }
 
+.avatar-input-wrap .btn-secondary {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .file-pick-btn {
   display: inline-flex;
   align-items: center;
@@ -2176,7 +2181,9 @@ body.theme-light .immersive-overlay {
 }
 
 body.page-hidden .ambient-img,
-body.page-hidden .ambient-orb {
+body.page-hidden .ambient-orb,
+body.window-unfocused .ambient-img,
+body.window-unfocused .ambient-orb {
   animation-play-state: paused !important;
 }
 

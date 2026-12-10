@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "engine-remote",
-  "description": "Allow hidden Apple Music MusicKit engine to emit events back to the app",
-  "windows": ["engine"],
+  "description": "Allow Apple Music MusicKit engine and temporary login window to emit events back to the app",
+  "windows": ["engine", "login"],
   "local": false,
   "remote": {
     "urls": [

@@ -1,21 +1,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod am_agent;
+mod am_api;
+mod amp_compat;
+mod bplist;
 mod discord_rpc;
+mod native_engine;
 
 use discord_rpc::{DiscordActivityPayload, DiscordRpcState};
+use native_engine::{EngineMode, EngineModeState, EngineStatusInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     window::Color,
-    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State, Theme,
-    WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, Listener, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State,
+    Theme, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_updater::UpdaterExt;
 
@@ -517,8 +523,130 @@ fn set_tray_labels(
     Ok(())
 }
 
+const WEBVIEW_BROWSER_ARGS: &str = "--enable-gpu-rasterization --ignore-gpu-blocklist";
+
+fn spawn_web_engine_window(app: &AppHandle) -> Result<(), String> {
+    if app.get_webview_window("engine").is_some() {
+        return Ok(());
+    }
+    let engine_url: tauri::Url = "https://music.apple.com"
+        .parse()
+        .map_err(|e| format!("無效網址: {e}"))?;
+    let engine_win = WebviewWindowBuilder::new(app, "engine", WebviewUrl::External(engine_url))
+        .title("Nyx · Apple Music 帳號登入")
+        .inner_size(1024.0, 720.0)
+        .visible(false)
+        .skip_taskbar(true)
+        .theme(Some(Theme::Dark))
+        .additional_browser_args(WEBVIEW_BROWSER_ARGS)
+        .center()
+        .initialization_script(ENGINE_BRIDGE_JS)
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let engine_ref = engine_win.clone();
+    engine_win.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = engine_ref.hide();
+        }
+    });
+    Ok(())
+}
+
+fn open_temp_login_window(app: &AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("login") {
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    let login_url: tauri::Url = "https://music.apple.com"
+        .parse()
+        .map_err(|e| format!("無效網址: {e}"))?;
+    let login_win = WebviewWindowBuilder::new(app, "login", WebviewUrl::External(login_url))
+        .title("Nyx · 登入 Apple Music（登入完成後將自動關閉視窗）")
+        .inner_size(1024.0, 740.0)
+        .visible(true)
+        .theme(Some(Theme::Dark))
+        .background_color(opaque_bg_color(false))
+        .additional_browser_args(WEBVIEW_BROWSER_ARGS)
+        .center()
+        .initialization_script(native_engine::LOGIN_CAPTURE_JS)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let _ = login_win.set_focus();
+    Ok(())
+}
+
 #[tauri::command]
-fn reload_engine(app: AppHandle) -> Result<(), String> {
+fn get_engine_status(app: AppHandle) -> EngineStatusInfo {
+    native_engine::get_engine_status(&app)
+}
+
+#[tauri::command]
+async fn set_engine_mode(app: AppHandle, mode: String) -> Result<EngineStatusInfo, String> {
+    let target = match mode.trim().to_ascii_lowercase().as_str() {
+        "web" => EngineMode::Web,
+        _ => EngineMode::Native,
+    };
+    let current = app.state::<EngineModeState>().get();
+    app.state::<EngineModeState>().set(target);
+    native_engine::save_engine_mode(&app, target);
+
+    if target == EngineMode::Native {
+        if let Some(engine) = app.get_webview_window("engine") {
+            let _ = engine.eval("window.__AM_ENGINE_BRIDGE__ && window.__AM_ENGINE_BRIDGE__.pause();");
+            let _ = engine.destroy();
+        }
+        let app_bg = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = am_api::ensure_dev_token(false).await;
+            native_engine::emit_native_state(&app_bg);
+        });
+        native_engine::emit_native_state(&app);
+    } else if current != EngineMode::Web || app.get_webview_window("engine").is_none() {
+        let _ = tokio::task::spawn_blocking(am_agent::disconnect).await;
+        if let Some(login) = app.get_webview_window("login") {
+            let _ = login.destroy();
+        }
+        spawn_web_engine_window(&app)?;
+    }
+
+    Ok(native_engine::get_engine_status(&app))
+}
+
+#[tauri::command]
+async fn save_native_user_token(app: AppHandle, raw_token: String) -> Result<EngineStatusInfo, String> {
+    am_api::set_and_verify_credentials(&raw_token, None, None, None, None).await?;
+    if app.state::<EngineModeState>().get() == EngineMode::Native {
+        native_engine::emit_native_state(&app);
+    }
+    Ok(native_engine::get_engine_status(&app))
+}
+
+#[tauri::command]
+async fn test_native_agent(app: AppHandle) -> Result<EngineStatusInfo, String> {
+    tokio::task::spawn_blocking(am_agent::connect)
+        .await
+        .map_err(|e| e.to_string())??;
+    if app.state::<EngineModeState>().get() == EngineMode::Native {
+        native_engine::emit_native_state(&app);
+    }
+    Ok(native_engine::get_engine_status(&app))
+}
+
+#[tauri::command]
+async fn reload_engine(app: AppHandle) -> Result<(), String> {
+    if app.state::<EngineModeState>().get() == EngineMode::Native {
+        let _ = tokio::task::spawn_blocking(|| {
+            am_agent::disconnect();
+            let _ = am_agent::connect();
+        })
+        .await;
+        let _ = am_api::ensure_dev_token(true).await;
+        native_engine::emit_native_state(&app);
+        return Ok(());
+    }
     let engine = app
         .get_webview_window("engine")
         .ok_or_else(|| "找不到引擎視窗".to_string())?;
@@ -535,6 +663,10 @@ fn set_always_on_top(app: AppHandle, always_on_top: bool) -> Result<(), String> 
 
 #[tauri::command]
 fn engine_rpc(app: AppHandle, id: String, method: String, params: Value) -> Result<(), String> {
+    if app.state::<EngineModeState>().get() == EngineMode::Native {
+        native_engine::dispatch_native_rpc(app, id, method, params);
+        return Ok(());
+    }
     let engine = app
         .get_webview_window("engine")
         .ok_or_else(|| "引擎視窗尚未就緒".to_string())?;
@@ -553,7 +685,17 @@ fn engine_rpc(app: AppHandle, id: String, method: String, params: Value) -> Resu
 }
 
 #[tauri::command]
-fn set_engine_visible(app: AppHandle, visible: bool) -> Result<(), String> {
+async fn set_engine_visible(app: AppHandle, visible: bool) -> Result<(), String> {
+    if app.state::<EngineModeState>().get() == EngineMode::Native {
+        if visible {
+            return open_temp_login_window(&app);
+        } else {
+            if let Some(login) = app.get_webview_window("login") {
+                let _ = login.destroy();
+            }
+            return Ok(());
+        }
+    }
     let engine = app
         .get_webview_window("engine")
         .ok_or_else(|| "找不到引擎視窗".to_string())?;
@@ -568,7 +710,9 @@ fn set_engine_visible(app: AppHandle, visible: bool) -> Result<(), String> {
 
 #[tauri::command]
 fn open_official_lossless(app: AppHandle) -> Result<(), String> {
-    if let Some(engine) = app.get_webview_window("engine") {
+    if app.state::<EngineModeState>().get() == EngineMode::Native {
+        am_agent::disconnect();
+    } else if let Some(engine) = app.get_webview_window("engine") {
         let _ = engine.eval("window.__AM_ENGINE_BRIDGE__ && window.__AM_ENGINE_BRIDGE__.pause();");
     }
     Command::new("explorer.exe")
@@ -1055,19 +1199,29 @@ fn ensure_valid_webview2_runtime() {
 
 fn main() {
     #[cfg(target_os = "windows")]
-    ensure_valid_webview2_runtime();
+    {
+        // Initialize DCOM security BEFORE WebView2/COM initializes so MSIX AppContainer
+        // `AMPLibraryAgent.exe` can deliver reverse `IPlaybackEventDelegate` callbacks.
+        let _ = am_agent::init_process_com_security();
+        ensure_valid_webview2_runtime();
+    }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(WindowBoundsState(Mutex::new(None)))
         .manage(CloseToTrayState(AtomicBool::new(true)))
         .manage(MiniModeState(Mutex::new(MiniState::default())))
+        .manage(EngineModeState(RwLock::new(EngineMode::Native)))
         .manage(DiscordRpcState::spawn())
         .invoke_handler(tauri::generate_handler![
             engine_rpc,
             set_engine_visible,
             reload_engine,
             open_official_lossless,
+            get_engine_status,
+            set_engine_mode,
+            save_native_user_token,
+            test_native_agent,
             set_mini_mode,
             set_mini_backdrop,
             set_always_on_top,
@@ -1083,9 +1237,65 @@ fn main() {
             set_audio_output_device,
         ])
         .setup(|app| {
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                am_api::init_storage_dir(data_dir);
+            }
+            let initial_mode = native_engine::load_engine_mode(app.handle());
+            app.state::<EngineModeState>().set(initial_mode);
+
+            // Push live AMPLibraryAgent playback events straight to the UI window
+            let cb_app = app.handle().clone();
+            am_agent::set_state_callback(Arc::new(move || {
+                if cb_app.state::<EngineModeState>().get() == EngineMode::Native {
+                    native_engine::emit_native_state(&cb_app);
+                }
+            }));
+
+            // Listen for temporary login window token capture -> verify, save, and immediately destroy WebView
+            let login_app = app.handle().clone();
+            app.listen("native-login-captured", move |event| {
+                let raw = event.payload().to_string();
+                let app_h = login_app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                        return;
+                    };
+                    let ut = val.get("userToken").and_then(Value::as_str).unwrap_or("");
+                    let dt = val.get("developerToken").and_then(Value::as_str);
+                    let sf = val.get("storefront").and_then(Value::as_str);
+                    let nm = val.get("userName").and_then(Value::as_str);
+                    let av = val.get("userAvatar").and_then(Value::as_str);
+                    if am_api::set_and_verify_credentials(ut, dt, sf, nm, av)
+                        .await
+                        .is_ok()
+                    {
+                        if let Some(login_win) = app_h.get_webview_window("login") {
+                            let _ = login_win.destroy();
+                        }
+                        if app_h.state::<EngineModeState>().get() == EngineMode::Native {
+                            native_engine::emit_native_state(&app_h);
+                        }
+                        let _ = app_h.emit_to("main", "native-login-done", serde_json::json!({ "ok": true }));
+                    }
+                });
+            });
+
+            // Lightweight playhead sync ticker (only emits while actively playing in Native mode)
+            let tick_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(1200));
+                loop {
+                    interval.tick().await;
+                    if tick_app.state::<EngineModeState>().get() == EngineMode::Native {
+                        if am_agent::get_snapshot().playing {
+                            native_engine::emit_native_state(&tick_app);
+                        }
+                    }
+                }
+            });
+
             // 1. Main custom UI window (loads fast local HTML/CSS/JS)
-            // Note: all WebView2 windows in the same user-data-dir must share identical browser args.
-            let browser_args = "--enable-gpu-rasterization --ignore-gpu-blocklist";
+            let browser_args = WEBVIEW_BROWSER_ARGS;
 
             let main_win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("Nyx")
@@ -1137,22 +1347,41 @@ fn main() {
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "tray_show" => show_and_focus_main(app),
                     "tray_play_pause" => {
-                        if let Some(engine) = app.get_webview_window("engine") {
+                        if app.state::<EngineModeState>().get() == EngineMode::Native {
+                            let app_h = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = tokio::task::spawn_blocking(|| am_agent::control("toggle", None)).await;
+                                native_engine::emit_native_state(&app_h);
+                            });
+                        } else if let Some(engine) = app.get_webview_window("engine") {
                             let _ = engine.eval("window.__AM_ENGINE_BRIDGE__ && window.__AM_ENGINE_BRIDGE__.handleRpc({ id: 'tray', method: 'togglePlay', params: {} });");
                         }
                     }
                     "tray_prev" => {
-                        if let Some(engine) = app.get_webview_window("engine") {
+                        if app.state::<EngineModeState>().get() == EngineMode::Native {
+                            let app_h = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = tokio::task::spawn_blocking(|| am_agent::control("prev", None)).await;
+                                native_engine::emit_native_state(&app_h);
+                            });
+                        } else if let Some(engine) = app.get_webview_window("engine") {
                             let _ = engine.eval("window.__AM_ENGINE_BRIDGE__ && window.__AM_ENGINE_BRIDGE__.handleRpc({ id: 'tray', method: 'previous', params: {} });");
                         }
                     }
                     "tray_next" => {
-                        if let Some(engine) = app.get_webview_window("engine") {
+                        if app.state::<EngineModeState>().get() == EngineMode::Native {
+                            let app_h = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = tokio::task::spawn_blocking(|| am_agent::control("next", None)).await;
+                                native_engine::emit_native_state(&app_h);
+                            });
+                        } else if let Some(engine) = app.get_webview_window("engine") {
                             let _ = engine.eval("window.__AM_ENGINE_BRIDGE__ && window.__AM_ENGINE_BRIDGE__.handleRpc({ id: 'tray', method: 'next', params: {} });");
                         }
                     }
                     "tray_quit" => {
                         persist_current_window_bounds(app);
+                        am_agent::disconnect();
                         app.state::<DiscordRpcState>().shutdown();
                         app.exit(0);
                     }
@@ -1187,6 +1416,7 @@ fn main() {
                         api.prevent_close();
                         let _ = main_win_evt.hide();
                     } else {
+                        am_agent::disconnect();
                         app_handle.state::<DiscordRpcState>().shutdown();
                         app_handle.exit(0);
                     }
@@ -1273,31 +1503,18 @@ fn main() {
                 _ => {}
             });
 
-            // 2. Hidden Apple Music Web MusicKit engine window
-            let engine_url: tauri::Url = "https://music.apple.com"
-                .parse()
-                .expect("valid Apple Music URL");
-
-            let engine_win =
-                WebviewWindowBuilder::new(app, "engine", WebviewUrl::External(engine_url))
-                    .title("Nyx · Apple Music 帳號登入")
-                    .inner_size(1024.0, 720.0)
-                    .visible(false)
-                    .skip_taskbar(true)
-                    .theme(Some(Theme::Dark))
-                    .additional_browser_args(browser_args)
-                    .center()
-                    .initialization_script(ENGINE_BRIDGE_JS)
-                    .build()?;
-
-            // Hide instead of closing if user closes login window manually
-            let engine_ref = engine_win.clone();
-            engine_win.on_window_event(move |event| {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = engine_ref.hide();
-                }
-            });
+            // 2. Playback backend boot:
+            // - Native mode (default): zero hidden Apple Music WebView2 / Widevine!
+            // - Web mode (optional fallback): spawn hidden MusicKit WebView2 window.
+            if initial_mode == EngineMode::Web {
+                spawn_web_engine_window(app.handle())?;
+            } else {
+                let boot_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = am_api::ensure_dev_token(false).await;
+                    native_engine::emit_native_state(&boot_app);
+                });
+            }
 
             Ok(())
         })

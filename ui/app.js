@@ -415,8 +415,15 @@ const el = {
   searchInput: document.getElementById("global-search"),
   authDot: document.getElementById("auth-dot"),
   authLabel: document.getElementById("auth-label"),
+  authDesc: document.getElementById("auth-desc"),
   btnReloadEngine: document.getElementById("btn-reload-engine"),
   btnLogout: document.getElementById("btn-logout"),
+  nativeStatusRow: document.getElementById("native-status-row"),
+  nativeStatusDesc: document.getElementById("native-status-desc"),
+  btnTestNative: document.getElementById("btn-test-native"),
+  nativeTokenRow: document.getElementById("native-token-row"),
+  setUserToken: document.getElementById("set-userToken"),
+  btnSaveToken: document.getElementById("btn-save-token"),
   sidebarPlaylists: document.getElementById("sidebar-playlists"),
   homeContent: document.getElementById("home-content"),
   chartsContent: document.getElementById("charts-content"),
@@ -4869,6 +4876,19 @@ listen("engine-state", (event) => {
     el.authLabel.textContent = st.authorized ? t("set.auth.connected") : t("set.auth.signInPrompt");
     if (el.btnLogout) el.btnLogout.classList.toggle("hidden", !st.authorized);
   }
+  if (st.engineMode === "native") {
+    renderEngineStatusUi({
+      mode: "native",
+      nativeInstalled: true,
+      nativeConnected: Boolean(st.nativeConnected),
+      nativeVersion: st.agentVersion || lastEngineStatus?.nativeVersion || null,
+      authorized: Boolean(st.authorized),
+      storefront: st.storefront || "tw",
+      sampleRate: st.sampleRate || null,
+      bitDepth: st.bitDepth || null,
+      audioFormat: st.audioFormat || null,
+    });
+  }
   renderUserPill();
 
   if (!homeLiveLoaded || (st.authorized && !homeLoadedAuthed)) {
@@ -5488,11 +5508,137 @@ if (el.btnBannerDismiss) {
   });
 }
 
+let lastEngineStatus = null;
+
+function formatNativeQuality(st) {
+  if (!st) return "";
+  const parts = [];
+  if (st.audioFormat) parts.push(String(st.audioFormat).toUpperCase());
+  if (st.bitDepth && st.sampleRate) {
+    const khz = Number(st.sampleRate) >= 1000 ? `${(Number(st.sampleRate) / 1000).toFixed(1).replace(/\.0$/, "")} kHz` : `${st.sampleRate} Hz`;
+    parts.push(`${st.bitDepth}-bit / ${khz}`);
+  } else if (st.sampleRate) {
+    const khz = Number(st.sampleRate) >= 1000 ? `${(Number(st.sampleRate) / 1000).toFixed(1).replace(/\.0$/, "")} kHz` : `${st.sampleRate} Hz`;
+    parts.push(khz);
+  }
+  return parts.join(" · ");
+}
+
+function renderEngineStatusUi(info) {
+  if (!info) return;
+  lastEngineStatus = { ...(lastEngineStatus || {}), ...info };
+  const isNative = lastEngineStatus.mode !== "web";
+  document.querySelectorAll(".engine-choice").forEach((btn) => {
+    const active = btn.dataset.engineMode === (isNative ? "native" : "web");
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+  if (el.authDesc) {
+    el.authDesc.textContent = isNative ? t("set.auth.descNative") : t("set.auth.desc");
+  }
+  if (el.nativeStatusRow) el.nativeStatusRow.classList.toggle("hidden", !isNative);
+  if (el.nativeTokenRow) el.nativeTokenRow.classList.toggle("hidden", !isNative);
+
+  if (el.nativeStatusDesc && isNative) {
+    const ver = lastEngineStatus.nativeVersion ? ` · v${lastEngineStatus.nativeVersion}` : "";
+    const qual = formatNativeQuality(lastEngineStatus);
+    const qualSuffix = qual ? ` · ${qual}` : "";
+    if (lastEngineStatus.nativeConnected) {
+      el.nativeStatusDesc.textContent = `${t("set.nativeStatusReady")}${ver}${qualSuffix}`;
+    } else if (lastEngineStatus.nativeInstalled) {
+      el.nativeStatusDesc.textContent = `${t("set.nativeStatusStandby")}${ver}`;
+    } else {
+      el.nativeStatusDesc.textContent = t("set.nativeStatusMissing");
+    }
+  }
+}
+
+async function refreshEngineStatus() {
+  try {
+    const info = await invoke("get_engine_status");
+    renderEngineStatusUi(info);
+  } catch (_) {}
+}
+
+document.querySelectorAll(".engine-choice").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const mode = btn.dataset.engineMode === "web" ? "web" : "native";
+    if (lastEngineStatus && lastEngineStatus.mode === mode) return;
+    try {
+      const info = await invoke("set_engine_mode", { mode });
+      renderEngineStatusUi(info);
+      showToast(mode === "native" ? t("toast.engineSwitchedNative") : t("toast.engineSwitchedWeb"));
+      homeLiveLoaded = false;
+      homeLoadedAuthed = false;
+      libraryLiveLoaded = false;
+      if (mode === "native") {
+        rpc("getState").catch(() => {});
+      }
+    } catch (err) {
+      showErrorToast(err && err.message ? err.message : String(err));
+    }
+  });
+});
+
+if (el.btnTestNative) {
+  el.btnTestNative.addEventListener("click", async () => {
+    el.btnTestNative.disabled = true;
+    try {
+      const info = await invoke("test_native_agent");
+      renderEngineStatusUi(info);
+      showToast(t("toast.nativeConnected"));
+    } catch (err) {
+      showErrorToast(err && err.message ? err.message : String(err));
+      refreshEngineStatus();
+    } finally {
+      el.btnTestNative.disabled = false;
+    }
+  });
+}
+
+if (el.btnSaveToken && el.setUserToken) {
+  el.btnSaveToken.addEventListener("click", async () => {
+    const rawToken = el.setUserToken.value.trim();
+    if (!rawToken) return;
+    el.btnSaveToken.disabled = true;
+    try {
+      const info = await invoke("save_native_user_token", { rawToken });
+      el.setUserToken.value = "";
+      renderEngineStatusUi(info);
+      showToast(t("toast.tokenSaved"));
+      homeLiveLoaded = false;
+      homeLoadedAuthed = false;
+      libraryLiveLoaded = false;
+      await loadHomeAndCharts(true);
+      await loadLibrary(true);
+    } catch (err) {
+      showErrorToast(err && err.message ? err.message : String(err));
+    } finally {
+      el.btnSaveToken.disabled = false;
+    }
+  });
+}
+
+listen("native-login-done", () => {
+  awaitingLogin = false;
+  refreshEngineStatus();
+  homeLiveLoaded = false;
+  homeLoadedAuthed = false;
+  libraryLiveLoaded = false;
+  loadHomeAndCharts(true);
+  loadLibrary(true);
+});
+
+// Pause continuous ambient CSS drift when the Nyx window loses focus to save GPU power
+window.addEventListener("blur", () => document.body.classList.add("window-unfocused"));
+window.addEventListener("focus", () => document.body.classList.remove("window-unfocused"));
+
 applySettings();
 hydrateBootCaches();
 renderUserPill();
 renderPlaybackFrame();
 ensureTickLoop();
+refreshEngineStatus();
 invoke("get_app_version")
   .then((ver) => {
     if (ver) {
@@ -5501,6 +5647,9 @@ invoke("get_app_version")
     }
   })
   .catch(() => {});
+setTimeout(() => {
+  rpc("getState").catch(() => {});
+}, 250);
 setTimeout(() => {
   if (settings.autoCheckUpdate) {
     runUpdateCheck(true);

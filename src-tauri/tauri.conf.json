@@ -20,7 +20,10 @@
     "icon": [
       "icons/icon.ico",
       "icons/icon.png"
-    ]
+    ],
+    "resources": {
+      "c_proxy/amp_proxy.dll": "amp_proxy.dll"
+    }
   },
   "plugins": {
     "updater": {

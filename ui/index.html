@@ -354,13 +354,43 @@
                       <span id="auth-dot" class="auth-dot"></span>
                       <div>
                         <div id="auth-label" class="setting-name" data-i18n="set.auth.connecting">連線引擎中…</div>
-                        <div class="setting-desc" data-i18n="set.auth.desc">透過隱藏的 Apple Music 網頁引擎維持帳號授權與曲庫同步</div>
+                        <div id="auth-desc" class="setting-desc" data-i18n="set.auth.descNative">登入時暫開視窗自動擷取授權後立即關閉，平時背景零網頁進程</div>
                       </div>
                     </div>
                     <div class="auth-btn-group">
                       <button id="btn-auth" class="btn-secondary" data-i18n="set.auth.btn">開啟登入 / 帳號視窗</button>
                       <button id="btn-reload-engine" class="btn-secondary" data-i18n="set.auth.reload">重新載入引擎</button>
                       <button id="btn-logout" class="btn-secondary btn-danger hidden" data-i18n="set.auth.logout">登出帳號</button>
+                    </div>
+                  </div>
+
+                  <div class="setting-row">
+                    <div>
+                      <div class="setting-name" data-i18n="set.engineMode">播放後端引擎</div>
+                      <div class="setting-desc" data-i18n="set.engineModeDesc">原生模式直連微軟商店版 Apple Music 服務（支援無損且省 ~220 MB 記憶體）</div>
+                    </div>
+                    <div class="theme-choices" role="group" aria-label="播放後端引擎">
+                      <button type="button" class="theme-choice engine-choice active" data-engine-mode="native" aria-pressed="true" data-i18n="set.engineMode.native">原生無損</button>
+                      <button type="button" class="theme-choice engine-choice" data-engine-mode="web" aria-pressed="false" data-i18n="set.engineMode.web">網頁相容</button>
+                    </div>
+                  </div>
+
+                  <div id="native-status-row" class="setting-row">
+                    <div>
+                      <div class="setting-name" data-i18n="set.nativeStatus">原生服務狀態</div>
+                      <div id="native-status-desc" class="setting-desc" data-i18n="set.nativeStatusChecking">正在偵測本機 Apple Music 服務…</div>
+                    </div>
+                    <button id="btn-test-native" type="button" class="btn-secondary" data-i18n="set.nativeTestBtn">測試連線</button>
+                  </div>
+
+                  <div id="native-token-row" class="setting-row">
+                    <div>
+                      <label for="set-userToken" class="setting-name" data-i18n="set.userToken">手動匯入授權 Token</label>
+                      <div class="setting-desc" data-i18n="set.userTokenDesc">可選：直接貼上瀏覽器的 media-user-token 或完整 Cookie 字串</div>
+                    </div>
+                    <div class="avatar-input-wrap">
+                      <input id="set-userToken" type="password" class="setting-text-input" placeholder="貼上 media-user-token…" data-i18n-placeholder="set.userTokenPlaceholder" autocomplete="off" />
+                      <button id="btn-save-token" type="button" class="btn-secondary" data-i18n="set.userTokenSave">驗證儲存</button>
                     </div>
                   </div>
 
