@@ -1,6 +1,7 @@
 # Build artifacts
 src-tauri/target/
 src-tauri/gen/schemas/
+nyx-gpui/target/
 
 # Signing keys & updater signatures (never commit!)
 *.key

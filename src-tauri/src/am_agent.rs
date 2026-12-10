@@ -328,6 +328,38 @@ mod win_com {
     use std::ptr::null_mut;
 
     const AMP_PROXY_DLL_BYTES: &[u8] = include_bytes!("../c_proxy/amp_proxy.dll");
+    const AMP_COM_MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="Nyx.AmpProxy" version="1.0.0.0" processorArchitecture="amd64" />
+  <file name="amp_proxy.dll">
+    <comClass clsid="{F707A913-E0CE-4FD4-BCE3-425DD153285B}" threadingModel="Both" />
+  </file>
+  <comInterfaceExternalProxyStub name="IAMPLibrary" iid="{F707A913-E0CE-4FD4-BCE3-425DD153285B}" proxyStubClsid32="{F707A913-E0CE-4FD4-BCE3-425DD153285B}" />
+  <comInterfaceExternalProxyStub name="IAMPMusicLibrary" iid="{68E7097C-F969-4006-AAC3-95115F0ED1C4}" proxyStubClsid32="{F707A913-E0CE-4FD4-BCE3-425DD153285B}" />
+  <comInterfaceExternalProxyStub name="IPlaybackEventDelegate" iid="{F0E209BE-7FB1-5E1E-9879-B622AE7CCA41}" proxyStubClsid32="{F707A913-E0CE-4FD4-BCE3-425DD153285B}" />
+  <comInterfaceExternalProxyStub name="IPlaybackEventWithCallbackDelegate" iid="{C153DB3C-A412-5A70-A8F9-55EF31878EE3}" proxyStubClsid32="{F707A913-E0CE-4FD4-BCE3-425DD153285B}" />
+  <comInterfaceExternalProxyStub name="IStoreServicesUIEventDelegate" iid="{5B4F4F5D-5672-51F2-82DA-CD4C1BBFB42A}" proxyStubClsid32="{F707A913-E0CE-4FD4-BCE3-425DD153285B}" />
+  <comInterfaceExternalProxyStub name="IActvityStateEventDelegate" iid="{0A180672-967F-5B4E-9D67-8146D1200522}" proxyStubClsid32="{F707A913-E0CE-4FD4-BCE3-425DD153285B}" />
+  <comInterfaceExternalProxyStub name="IBusyChangedEventDelegate" iid="{6F89C3B3-0C25-50C5-BECA-3D5086210E34}" proxyStubClsid32="{F707A913-E0CE-4FD4-BCE3-425DD153285B}" />
+  <comInterfaceExternalProxyStub name="ICloudLibraryEventDelegate" iid="{C4C9DE7B-DE44-59DB-9805-54686C6DC298}" proxyStubClsid32="{F707A913-E0CE-4FD4-BCE3-425DD153285B}" />
+  <comInterfaceExternalProxyStub name="IDeviceEventDelegate" iid="{897B3128-5D81-4BD0-8A53-7BB9EED8346A}" proxyStubClsid32="{F707A913-E0CE-4FD4-BCE3-425DD153285B}" />
+  <comInterfaceExternalProxyStub name="IFetchInvalidationEventDelegate" iid="{E9AE66D5-042E-5058-BEAA-1355425C739A}" proxyStubClsid32="{F707A913-E0CE-4FD4-BCE3-425DD153285B}" />
+  <comInterfaceExternalProxyStub name="ILibraryEventDelegate" iid="{7923015C-75C0-5732-86CC-AB09C471A674}" proxyStubClsid32="{F707A913-E0CE-4FD4-BCE3-425DD153285B}" />
+  <comInterfaceExternalProxyStub name="ILibraryRevisionChangedEventDelegate" iid="{E4712EB5-60A2-513D-B6E9-71C0ED973E52}" proxyStubClsid32="{F707A913-E0CE-4FD4-BCE3-425DD153285B}" />
+</assembly>"#;
+
+    #[repr(C)]
+    struct ActCtxW {
+        cb_size: u32,
+        dw_flags: u32,
+        lp_source: *const u16,
+        w_processor_architecture: u16,
+        w_lang_id: u16,
+        lp_assembly_directory: *const u16,
+        lp_resource_name: *const u16,
+        lp_application_name: *const u16,
+        h_module: HANDLE,
+    }
 
     type HRESULT = i32;
     type ULONG = u32;
@@ -499,6 +531,8 @@ mod win_com {
         fn Process32NextW(h_snapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> i32;
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> HANDLE;
         fn TerminateProcess(h_process: HANDLE, u_exit_code: u32) -> i32;
+        fn CreateActCtxW(p_act_ctx: *const ActCtxW) -> HANDLE;
+        fn ActivateActCtx(h_act_ctx: HANDLE, lp_cookie: *mut usize) -> i32;
     }
 
     #[link(name = "user32")]
@@ -587,6 +621,34 @@ mod win_com {
             };
             if !needs_write || fs::write(dll_path, AMP_PROXY_DLL_BYTES).is_ok() {
                 if dll_path.exists() {
+                    if let Some(dir) = dll_path.parent() {
+                        let manifest_path = dir.join("nyx_amp_com.manifest");
+                        let _ = fs::write(&manifest_path, AMP_COM_MANIFEST_XML);
+                        unsafe {
+                            let mut src_w: Vec<u16> =
+                                manifest_path.to_string_lossy().encode_utf16().collect();
+                            src_w.push(0);
+                            let mut dir_w: Vec<u16> =
+                                dir.to_string_lossy().encode_utf16().collect();
+                            dir_w.push(0);
+                            let act = ActCtxW {
+                                cb_size: size_of::<ActCtxW>() as u32,
+                                dw_flags: 0x004, // ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID
+                                lp_source: src_w.as_ptr(),
+                                w_processor_architecture: 0,
+                                w_lang_id: 0,
+                                lp_assembly_directory: dir_w.as_ptr(),
+                                lp_resource_name: std::ptr::null(),
+                                lp_application_name: std::ptr::null(),
+                                h_module: null_mut(),
+                            };
+                            let h = CreateActCtxW(&act);
+                            if !h.is_null() && (h as isize) != -1 {
+                                let mut cookie: usize = 0;
+                                let _ = ActivateActCtx(h, &mut cookie);
+                            }
+                        }
+                    }
                     return Ok(dll_path.clone());
                 }
             }
