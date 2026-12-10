@@ -73,7 +73,7 @@ const DEFAULT_SETTINGS = {
   fontWeight: "400",
   fluidGlow: true,
   artworkAccent: true,
-  customAccent: "#fa2d48",
+  customAccent: "#4f46e5",
   cardMotion: true,
   karaokeLyrics: true,
   lyricsBlur: true,
@@ -242,24 +242,60 @@ let lastAppliedLang = "";
 let lastDiscordSettingKey = "";
 let lastAppliedCloseToTray = null;
 
+function nyxRelLum(r, g, b) {
+  const lin = (c) => {
+    const x = c / 255;
+    return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+function nyxContrast(rgbA, rgbB) {
+  const l1 = nyxRelLum(rgbA[0], rgbA[1], rgbA[2]);
+  const l2 = nyxRelLum(rgbB[0], rgbB[1], rgbB[2]);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function tuneRgbForContrast(rgb, targetBg, minRatio, lighten) {
+  let r = rgb.r;
+  let g = rgb.g;
+  let b = rgb.b;
+  for (let i = 0; i < 24; i++) {
+    if (nyxContrast([r, g, b], targetBg) >= minRatio) break;
+    if (lighten) {
+      r = Math.min(255, Math.round(r + (255 - r) * 0.14));
+      g = Math.min(255, Math.round(g + (255 - g) * 0.14));
+      b = Math.min(255, Math.round(b + (255 - b) * 0.14));
+    } else {
+      r = Math.max(0, Math.round(r * 0.86));
+      g = Math.max(0, Math.round(g * 0.86));
+      b = Math.max(0, Math.round(b * 0.86));
+    }
+  }
+  return { r, g, b };
+}
+
 function applyAccentColor() {
   const isLight = settings.theme === "light";
   const boosted = settings.artworkAccent ? boostAccentColor(latestArtworkBgColor) : null;
+  let baseRgb = null;
   if (boosted) {
-    const { nr, ng, nb } = boosted;
-    document.documentElement.style.setProperty("--accent", `rgb(${nr}, ${ng}, ${nb})`);
-    document.documentElement.style.setProperty("--accent-soft", `rgba(${nr}, ${ng}, ${nb}, ${isLight ? 0.14 : 0.22})`);
-    document.documentElement.style.setProperty("--accent-glow", `rgba(${nr}, ${ng}, ${nb}, ${isLight ? 0.28 : 0.38})`);
+    baseRgb = { r: boosted.nr, g: boosted.ng, b: boosted.nb };
   } else {
-    const fallbackHex = isLight ? "#e6253f" : "#fa2d48";
+    const fallbackHex = isLight ? "#4338ca" : "#818cf8";
     const chosenHex = !settings.artworkAccent && settings.customAccent ? settings.customAccent : fallbackHex;
-    const rgb = hexToRgb(chosenHex) || hexToRgb(fallbackHex);
-    if (rgb) {
-      document.documentElement.style.setProperty("--accent", `rgb(${rgb.r}, ${rgb.g}, ${rgb.b})`);
-      document.documentElement.style.setProperty("--accent-soft", `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${isLight ? 0.14 : 0.22})`);
-      document.documentElement.style.setProperty("--accent-glow", `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${isLight ? 0.28 : 0.38})`);
-    }
+    baseRgb = hexToRgb(chosenHex) || hexToRgb(fallbackHex);
   }
+  if (!baseRgb) return;
+  const solid = tuneRgbForContrast(baseRgb, [255, 255, 255], 4.6, false);
+  const ink = isLight
+    ? tuneRgbForContrast(baseRgb, [238, 241, 248], 5.0, false)
+    : tuneRgbForContrast(baseRgb, [30, 32, 44], 4.8, true);
+  document.documentElement.style.setProperty("--accent", `rgb(${ink.r}, ${ink.g}, ${ink.b})`);
+  document.documentElement.style.setProperty("--accent-ink", `rgb(${ink.r}, ${ink.g}, ${ink.b})`);
+  document.documentElement.style.setProperty("--accent-solid", `rgb(${solid.r}, ${solid.g}, ${solid.b})`);
+  document.documentElement.style.setProperty("--accent-soft", `rgba(${solid.r}, ${solid.g}, ${solid.b}, ${isLight ? 0.14 : 0.22})`);
+  document.documentElement.style.setProperty("--accent-glow", `rgba(${solid.r}, ${solid.g}, ${solid.b}, ${isLight ? 0.28 : 0.38})`);
 }
 
 function getMiniThemeMode() {
@@ -287,7 +323,15 @@ function applySettings() {
   const isMiniGaussian = miniModeTheme === "gaussian";
   const isMiniCapsule = getMiniShape() === "capsule";
   const alignCenter = settings.lyricsAlign === "center";
+  const themeChanged = Boolean(lastAppliedTheme) && lastAppliedTheme !== theme;
+  if (themeChanged) {
+    document.documentElement.classList.add("theme-switching");
+  }
   document.body.classList.toggle("theme-light", theme === "light");
+  if (themeChanged) {
+    void document.documentElement.offsetHeight;
+    requestAnimationFrame(() => document.documentElement.classList.remove("theme-switching"));
+  }
   document.body.classList.toggle("anim-fast", animPreset === "fast");
   document.body.classList.toggle("anim-hybrid", animPreset === "hybrid");
   document.body.classList.toggle("anim-full", animPreset === "full");
@@ -464,22 +508,28 @@ function syncSettingsControls() {
 
   const activeTheme = settings.theme === "light" ? "light" : "dark";
   document.querySelectorAll(".theme-choice[data-theme]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.theme === activeTheme);
+    const isAct = btn.dataset.theme === activeTheme;
+    btn.classList.toggle("active", isAct);
+    btn.setAttribute("aria-pressed", String(isAct));
   });
 
   const activeAnim = getAnimPreset();
   document.querySelectorAll(".anim-choice[data-anim]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.anim === activeAnim);
+    const isAct = btn.dataset.anim === activeAnim;
+    btn.classList.toggle("active", isAct);
+    btn.setAttribute("aria-pressed", String(isAct));
   });
 
   const activeAlign = settings.lyricsAlign === "center" ? "center" : "left";
   document.querySelectorAll(".align-choice[data-lyrics-align]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.lyricsAlign === activeAlign);
+    const isAct = btn.dataset.lyricsAlign === activeAlign;
+    btn.classList.toggle("active", isAct);
+    btn.setAttribute("aria-pressed", String(isAct));
   });
 
   const customAccentRow = document.getElementById("custom-accent-row");
   if (customAccentRow) customAccentRow.classList.toggle("hidden", Boolean(settings.artworkAccent));
-  const customAccentHex = String(settings.customAccent || "#fa2d48").toLowerCase();
+  const customAccentHex = String(settings.customAccent || "#4f46e5").toLowerCase();
   const customAccentInput = document.getElementById("set-customAccent");
   if (customAccentInput && document.activeElement !== customAccentInput) customAccentInput.value = customAccentHex;
   document.querySelectorAll(".accent-swatch[data-color]").forEach((btn) => {
@@ -551,7 +601,11 @@ function syncSettingsControls() {
   if (lyrVal) lyrVal.textContent = String(settings.lyricsSize);
 
   el.btnMiniPin.classList.toggle("active", Boolean(settings.miniOnTop));
-  if (el.btnMiniLyrics) el.btnMiniLyrics.classList.toggle("active", Boolean(settings.miniLyrics));
+  el.btnMiniPin.setAttribute("aria-pressed", String(Boolean(settings.miniOnTop)));
+  if (el.btnMiniLyrics) {
+    el.btnMiniLyrics.classList.toggle("active", Boolean(settings.miniLyrics));
+    el.btnMiniLyrics.setAttribute("aria-pressed", String(Boolean(settings.miniLyrics)));
+  }
 }
 
 document.getElementById("set-displayName").addEventListener("input", (e) => {
@@ -735,12 +789,23 @@ document.getElementById("btn-clear-cache").addEventListener("click", () => {
 });
 
 document.getElementById("btn-reset-settings").addEventListener("click", () => {
+  const prevSettings = { ...settings };
   settings = { ...DEFAULT_SETTINGS };
   saveSettings();
   applySettings();
   renderLyricLines();
   syncDiscordPresence(true);
-  showToast(t("toast.settingsReset"));
+  showToast(t("toast.settingsReset"), false, {
+    label: t("toast.undo"),
+    onClick: () => {
+      settings = { ...prevSettings };
+      saveSettings();
+      applySettings();
+      renderLyricLines();
+      syncDiscordPresence(true);
+      showToast(t("toast.settingsRestored"));
+    },
+  });
 });
 
 // App State
@@ -793,38 +858,104 @@ function showToast(message, isError = false, action = null) {
   if (!toastContainerEl || !message) return;
   const toast = document.createElement("div");
   const hasAction = Boolean(action && action.label && typeof action.onClick === "function");
-  toast.className = `toast ${isError ? "toast-error" : ""} ${hasAction ? "toast-interactive" : ""}`.trim();
+  const persistent = Boolean(isError || hasAction);
+  toast.className = `toast ${isError ? "toast-error" : ""} ${persistent ? "toast-interactive" : ""}`.trim();
+  toast.setAttribute("role", isError ? "alert" : "status");
+  toast.setAttribute("aria-live", isError ? "assertive" : "polite");
+
+  const dismissToast = () => {
+    toast.classList.remove("show");
+    setTimeout(() => toast.remove(), 220);
+  };
+
+  const span = document.createElement("span");
+  span.textContent = message;
+  toast.appendChild(span);
+
   if (hasAction) {
-    const span = document.createElement("span");
-    span.textContent = message;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "toast-action-btn";
     btn.textContent = action.label;
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
-      toast.classList.remove("show");
-      setTimeout(() => toast.remove(), 180);
+      dismissToast();
       action.onClick();
     });
-    toast.append(span, btn);
-  } else {
-    toast.textContent = message;
+    toast.appendChild(btn);
   }
+
+  if (persistent) {
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "toast-close-btn";
+    closeBtn.textContent = "×";
+    closeBtn.setAttribute("aria-label", t("toast.dismiss"));
+    closeBtn.title = t("toast.dismiss");
+    closeBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      dismissToast();
+    });
+    toast.appendChild(closeBtn);
+  }
+
   toastContainerEl.appendChild(toast);
   requestAnimationFrame(() => toast.classList.add("show"));
-  setTimeout(() => {
-    toast.classList.remove("show");
-    setTimeout(() => toast.remove(), 260);
-  }, hasAction ? 6500 : 2600);
+  if (!persistent) {
+    setTimeout(dismissToast, 2600);
+  }
+}
+
+function confirmDestructiveAction({ title, body, confirmLabel }) {
+  const dlg = document.getElementById("confirm-dialog");
+  const titleEl = document.getElementById("confirm-dialog-title");
+  const bodyEl = document.getElementById("confirm-dialog-body");
+  const cancelBtn = document.getElementById("btn-confirm-cancel");
+  const okBtn = document.getElementById("btn-confirm-ok");
+  if (!dlg || typeof dlg.showModal !== "function") {
+    return Promise.resolve(true);
+  }
+  const prevFocus = document.activeElement;
+  if (titleEl) titleEl.textContent = title;
+  if (bodyEl) bodyEl.textContent = body;
+  if (okBtn) okBtn.textContent = confirmLabel;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      cancelBtn.removeEventListener("click", onCancel);
+      okBtn.removeEventListener("click", onOk);
+      dlg.removeEventListener("cancel", onCancel);
+      if (dlg.open) dlg.close();
+      if (prevFocus && typeof prevFocus.focus === "function") {
+        try { prevFocus.focus(); } catch (_) {}
+      }
+      resolve(val);
+    };
+    const onCancel = (e) => {
+      if (e) e.preventDefault();
+      finish(false);
+    };
+    const onOk = () => finish(true);
+    cancelBtn.addEventListener("click", onCancel);
+    okBtn.addEventListener("click", onOk);
+    dlg.addEventListener("cancel", onCancel);
+    dlg.showModal();
+    cancelBtn.focus();
+  });
 }
 
 // Continuity Motion Engine (Apple critically-damped spring + 1:1 FLIP Artwork Morph + Fluid Pills)
 const NYX_SPRING = "cubic-bezier(0.32, 0.72, 0, 1)";
 const NYX_PILL_SPRING = "cubic-bezier(0.28, 1.12, 0.36, 1)";
 
+function prefersReducedMotion() {
+  return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+}
+
 function nyxDur(ms) {
-  if (!ms || ms <= 0) return 0;
+  if (!ms || ms <= 0 || prefersReducedMotion()) return 0;
   const preset = getAnimPreset();
   const scale = preset === "fast" ? 0.62 : preset === "full" ? 1.28 : 1.0;
   const scaled = Math.round(ms * scale);
@@ -899,13 +1030,44 @@ function nyxFlyArtwork(fromRect, fromRadius, toEl, artSrc, durationMs = 420, eas
   document.body.appendChild(flyer);
 
   let currentTarget = toEl;
-  currentTarget.style.visibility = "hidden";
+  const zeroShadow = "0px 0px 0px 0px rgba(0, 0, 0, 0)";
+  const useBehindTargetShadow = currentTarget.tagName !== "IMG";
+  let targetShadowAnim = null;
+
+  const hideTarget = (node, shadowStr, durMs) => {
+    if (!node) return;
+    if (node.tagName !== "IMG") {
+      node.classList.add("nyx-fly-target-hidden");
+      if (shadowStr && shadowStr !== "none" && durMs > 0) {
+        if (targetShadowAnim) {
+          try { targetShadowAnim.cancel(); } catch (_) {}
+        }
+        const delayMs = Math.round(durMs * 0.25);
+        targetShadowAnim = node.animate(
+          [{ boxShadow: zeroShadow }, { boxShadow: shadowStr }],
+          { duration: Math.max(1, durMs - delayMs), delay: delayMs, easing, fill: "backwards" }
+        );
+      }
+    } else {
+      node.style.visibility = "hidden";
+    }
+  };
+
+  const showTarget = (node) => {
+    if (targetShadowAnim) {
+      try { targetShadowAnim.cancel(); } catch (_) {}
+      targetShadowAnim = null;
+    }
+    if (!node) return;
+    node.classList.remove("nyx-fly-target-hidden");
+    node.style.visibility = "";
+  };
 
   const invScale = 1 / Math.max(0.05, smallScale);
   const startRadius = isCircle ? "50%" : `${(expanding ? fromR * invScale : fromR).toFixed(1)}px`;
   const endRadius = isCircle ? "50%" : `${(expanding ? toR : toR * invScale).toFixed(1)}px`;
   const startShadow = normalizeFlyShadow(fromShadow, expanding ? invScale : 1);
-  const endShadow = normalizeFlyShadow(toShadowRaw, expanding ? 1 : invScale);
+  const endShadow = useBehindTargetShadow ? zeroShadow : normalizeFlyShadow(toShadowRaw, expanding ? 1 : invScale);
   const startTransform = expanding
     ? `translate3d(${(fromRect.left - toRect.left).toFixed(2)}px, ${(fromRect.top - toRect.top).toFixed(2)}px, 0) scale(${scaleX.toFixed(5)}, ${scaleY.toFixed(5)})`
     : "translate3d(0, 0, 0) scale(1, 1)";
@@ -914,14 +1076,19 @@ function nyxFlyArtwork(fromRect, fromRadius, toEl, artSrc, durationMs = 420, eas
     : `translate3d(${(toRect.left - fromRect.left).toFixed(2)}px, ${(toRect.top - fromRect.top).toFixed(2)}px, 0) scale(${scaleX.toFixed(5)}, ${scaleY.toFixed(5)})`;
 
   const totalDur = nyxDur(durationMs);
+  hideTarget(currentTarget, toShadowRaw, totalDur);
   const startedAt = performance.now();
-  let anim = flyer.animate(
-    [
-      { transform: startTransform, borderRadius: startRadius, boxShadow: startShadow },
-      { transform: endTransform, borderRadius: endRadius, boxShadow: endShadow },
-    ],
-    { duration: totalDur, easing, fill: "forwards" }
-  );
+  const keyframes = useBehindTargetShadow
+    ? [
+        { transform: startTransform, borderRadius: startRadius, boxShadow: startShadow, offset: 0 },
+        { boxShadow: zeroShadow, offset: 0.65 },
+        { transform: endTransform, borderRadius: endRadius, boxShadow: zeroShadow, offset: 1 },
+      ]
+    : [
+        { transform: startTransform, borderRadius: startRadius, boxShadow: startShadow },
+        { transform: endTransform, borderRadius: endRadius, boxShadow: endShadow },
+      ];
+  let anim = flyer.animate(keyframes, { duration: totalDur, easing, fill: "forwards" });
 
   let cleaned = false;
   let safetyTimer = 0;
@@ -932,7 +1099,7 @@ function nyxFlyArtwork(fromRect, fromRadius, toEl, artSrc, durationMs = 420, eas
       clearTimeout(safetyTimer);
       safetyTimer = 0;
     }
-    if (currentTarget) currentTarget.style.visibility = "";
+    showTarget(currentTarget);
     flyer.remove();
     activeFlyers.delete(handle);
     if (activeDetailFlyer === handle) activeDetailFlyer = null;
@@ -957,10 +1124,12 @@ function nyxFlyArtwork(fromRect, fromRadius, toEl, artSrc, durationMs = 420, eas
     isActive: () => !cleaned,
     retarget: (nextEl) => {
       if (cleaned || !nextEl) return;
-      if (currentTarget) currentTarget.style.visibility = "";
+      showTarget(currentTarget);
       currentTarget = nextEl;
-      currentTarget.style.visibility = "hidden";
       const nextRect = nextEl.getBoundingClientRect();
+      const nextCS = getComputedStyle(nextEl);
+      const remMs = Math.max(120, Math.round(totalDur - (performance.now() - startedAt)));
+      hideTarget(currentTarget, nextCS.boxShadow || "none", remMs);
       if (
         nextRect.width > 0 &&
         nextRect.height > 0 &&
@@ -971,8 +1140,6 @@ function nyxFlyArtwork(fromRect, fromRadius, toEl, artSrc, durationMs = 420, eas
       ) {
         const curRect = flyer.getBoundingClientRect();
         const curCS = getComputedStyle(flyer);
-        const nextCS = getComputedStyle(nextEl);
-        const remMs = Math.max(120, Math.round(totalDur - (performance.now() - startedAt)));
         toRect = nextRect;
         anim.onfinish = null;
         anim.oncancel = null;
@@ -988,6 +1155,7 @@ function nyxFlyArtwork(fromRect, fromRadius, toEl, artSrc, durationMs = 420, eas
         const rInv = 1 / Math.max(0.05, Math.min(rSx, rSy));
         const rStartRad = isCircle ? "50%" : `${(parseRadiusPx(curCS.borderRadius, curRect.width) * rInv).toFixed(1)}px`;
         const rEndRad = isCircle ? "50%" : `${parseRadiusPx(nextCS.borderRadius, nextRect.width).toFixed(1)}px`;
+        const rEndShadow = nextEl.tagName !== "IMG" ? zeroShadow : normalizeFlyShadow(nextCS.boxShadow, 1);
         anim = flyer.animate(
           [
             {
@@ -998,7 +1166,7 @@ function nyxFlyArtwork(fromRect, fromRadius, toEl, artSrc, durationMs = 420, eas
             {
               transform: "translate3d(0, 0, 0) scale(1, 1)",
               borderRadius: rEndRad,
-              boxShadow: normalizeFlyShadow(nextCS.boxShadow, 1),
+              boxShadow: rEndShadow,
             },
           ],
           { duration: remMs, easing, fill: "forwards" }
@@ -1118,9 +1286,29 @@ function closeActionMenu(instant = false) {
   setTimeout(finish, closeDur + 100);
 }
 
+let lastPlaylistModalTrigger = null;
+let lastImmersiveTrigger = null;
+let lastCinemaTrigger = null;
+
+function syncOverlayInert() {
+  const shell = document.querySelector(".app-shell");
+  const plOpen = Boolean(playlistModalEl && !playlistModalEl.classList.contains("hidden"));
+  const cinOpen = Boolean(cinemaOpen);
+  const immOpen = Boolean(immersiveOpen && !cinOpen);
+  if (shell) shell.inert = plOpen || cinOpen;
+  if (el.cinemaOverlay) el.cinemaOverlay.inert = plOpen;
+  if (el.stage) el.stage.inert = immOpen;
+}
+
 function closePlaylistModal() {
   if (playlistModalEl) playlistModalEl.classList.add("hidden");
   pendingPlaylistTrack = null;
+  syncOverlayInert();
+  const restore = lastPlaylistModalTrigger;
+  lastPlaylistModalTrigger = null;
+  if (restore && document.contains(restore) && typeof restore.focus === "function") {
+    try { restore.focus(); } catch (_) {}
+  }
 }
 
 async function playStationCard(stationId, stationName = "") {
@@ -1265,14 +1453,6 @@ function openItemActionMenu(item, clientX, clientY, isCollection = false, anchor
   const ox = Math.max(10, Math.min(rect.width - 10, ax - x));
   const oy = Math.max(10, Math.min(rect.height - 10, ay - y));
   actionMenuEl.style.transformOrigin = `${ox.toFixed(0)}px ${oy.toFixed(0)}px`;
-  const openAnim = actionMenuEl.animate(
-    [
-      { opacity: 0.001, transform: "scale(0.8)", filter: "blur(4px)" },
-      { opacity: 1, transform: "scale(1)", filter: "blur(0px)" },
-    ],
-    { duration: nyxDur(240), easing: NYX_SPRING }
-  );
-  openAnim.onfinish = () => openAnim.cancel();
 
   actionMenuEl.querySelectorAll(".action-item").forEach((btn) => {
     btn.addEventListener("click", (e) => {
@@ -1289,12 +1469,15 @@ async function openPlaylistModal(track) {
     showToast(t("toast.signInRequired"), true);
     return;
   }
+  lastPlaylistModalTrigger = document.activeElement;
   pendingPlaylistTrack = track;
   if (plModalSongEl) {
     plModalSongEl.textContent = `${track.title || t("common.songFallback")}${track.artist ? ` · ${track.artist}` : ""}`;
   }
   if (plNewNameEl) plNewNameEl.value = "";
   playlistModalEl.classList.remove("hidden");
+  syncOverlayInert();
+  if (plNewNameEl) plNewNameEl.focus();
 
   if (!libraryPlaylists.length) {
     plModalListEl.innerHTML = `<div class="sidebar-muted">${escapeHtml(t("plModal.loading"))}</div>`;
@@ -1431,6 +1614,22 @@ function seekByDelta(deltaSec) {
   rpc("seek", { sec: target }).catch(console.error);
 }
 
+function isInteractiveControlForSpace(node) {
+  if (!node || !node.tagName) return false;
+  const tag = String(node.tagName).toUpperCase();
+  if (tag === "BUTTON" || tag === "A" || tag === "SUMMARY" || tag === "SELECT" || tag === "TEXTAREA") return true;
+  if (tag === "INPUT") return true;
+  return Boolean(node.closest && node.closest("[role='button'], [role='tab'], [role='menuitem'], [role='checkbox'], [role='switch']"));
+}
+
+function isRangeOrMenuControl(node) {
+  if (!node || !node.tagName) return false;
+  const tag = String(node.tagName).toUpperCase();
+  if (tag === "SELECT") return true;
+  if (tag === "INPUT" && String(node.type || "").toLowerCase() === "range") return true;
+  return Boolean(node.closest && node.closest("[role='menu'], [role='tablist']"));
+}
+
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     const devMenuWasOpen = audioDeviceMenuEl && !audioDeviceMenuEl.classList.contains("hidden");
@@ -1475,12 +1674,14 @@ document.addEventListener("keydown", (e) => {
   }
 
   if (e.code === "Space" && !e.ctrlKey && !e.metaKey) {
+    if (isInteractiveControlForSpace(document.activeElement)) return;
     e.preventDefault();
     rpc("togglePlay").catch(console.error);
     return;
   }
 
   if (e.key === "ArrowLeft") {
+    if (isRangeOrMenuControl(document.activeElement)) return;
     e.preventDefault();
     if (e.ctrlKey || e.metaKey) {
       rpc("previous").catch(console.error);
@@ -1491,6 +1692,7 @@ document.addEventListener("keydown", (e) => {
   }
 
   if (e.key === "ArrowRight") {
+    if (isRangeOrMenuControl(document.activeElement)) return;
     e.preventDefault();
     if (e.ctrlKey || e.metaKey) {
       rpc("next").catch(console.error);
@@ -1501,12 +1703,14 @@ document.addEventListener("keydown", (e) => {
   }
 
   if (e.key === "ArrowUp" && (e.ctrlKey || e.metaKey || isMiniMode || immersiveOpen || cinemaOpen)) {
+    if (isRangeOrMenuControl(document.activeElement)) return;
     e.preventDefault();
     adjustVolumeBy(5, isMiniMode);
     return;
   }
 
   if (e.key === "ArrowDown" && (e.ctrlKey || e.metaKey || isMiniMode || immersiveOpen || cinemaOpen)) {
+    if (isRangeOrMenuControl(document.activeElement)) return;
     e.preventDefault();
     adjustVolumeBy(-5, isMiniMode);
     return;
@@ -1642,6 +1846,12 @@ document.getElementById("btn-auth").addEventListener("click", () => {
 
 if (el.btnLogout) {
   el.btnLogout.addEventListener("click", async () => {
+    const confirmed = await confirmDestructiveAction({
+      title: t("confirm.logoutTitle"),
+      body: t("confirm.logoutBody"),
+      confirmLabel: t("confirm.logoutConfirm"),
+    });
+    if (!confirmed) return;
     el.btnLogout.disabled = true;
     try {
       await rpc("signOut");
@@ -1765,7 +1975,13 @@ function switchView(viewName, pushHistory = true, forcePushDetail = false, skipE
   currentView = viewName;
   el.btnBack.disabled = viewHistory.length === 0;
   document.querySelectorAll(".nav-item").forEach((n) => {
-    n.classList.toggle("active", n.dataset.view === viewName);
+    const isAct = n.dataset.view === viewName;
+    n.classList.toggle("active", isAct);
+    if (isAct) {
+      n.setAttribute("aria-current", "page");
+    } else {
+      n.removeAttribute("aria-current");
+    }
   });
   document.querySelectorAll(".view").forEach((v) => {
     v.classList.remove("active", "no-enter-anim");
@@ -1777,11 +1993,19 @@ function switchView(viewName, pushHistory = true, forcePushDetail = false, skipE
   }
   setStageScrollInstant(restoreScrollTop);
   if (viewName !== "detail") detailLoadSeq++;
-  if (cinemaOpen && typeof toggleCinema === "function") toggleCinema(false, true);
+  if (
+    (cinemaOpen ||
+      (el.cinemaOverlay && el.cinemaOverlay.classList.contains("open")) ||
+      document.body.classList.contains("cinema-open")) &&
+    typeof toggleCinema === "function"
+  ) {
+    toggleCinema(false, true);
+  }
   if (typeof resetImmersiveTransitionState === "function") resetImmersiveTransitionState();
   el.immersive.classList.remove("open", "morphing", "closing");
   document.body.classList.remove("immersive-open");
   immersiveOpen = false;
+  syncOverlayInert();
   if (viewName === "search" && !lastSearchTerm && el.searchContent && !el.searchContent.innerHTML.trim()) {
     el.searchContent.innerHTML = `<div class="skeleton-hint">${escapeHtml(t("search.idleHint"))}</div>`;
   }
@@ -1897,6 +2121,7 @@ function toggleImmersive(forceState) {
   resetImmersiveTransitionState();
 
   if (next) {
+    lastImmersiveTrigger = document.activeElement;
     if (!cinemaOpen && immRightEl && immBodyEl && immRightEl.parentElement !== immBodyEl) {
       immBodyEl.appendChild(immRightEl);
     }
@@ -1907,6 +2132,9 @@ function toggleImmersive(forceState) {
 
     el.immersive.classList.add("open", "morphing");
     document.body.classList.add("immersive-open");
+    syncOverlayInert();
+    if (el.btnLyrics) el.btnLyrics.setAttribute("aria-pressed", "true");
+    void el.immersive.offsetHeight;
     renderPlaybackFrame();
     updateLyricScrollTarget(true);
     updateTitlebarScrollTitle();
@@ -1935,11 +2163,11 @@ function toggleImmersive(forceState) {
       void el.immersive.offsetHeight;
     };
 
-    // Single unified GPU opacity + gentle slide layer (no clip-path + nested child WAAPI layers that can drop tiles on idle wake-up)
+    // Single unified GPU opacity + pure translation layer (no scale() that causes Chromium text re-rasterization flash on settle)
     const sheetAnim = el.immersive.animate(
       [
-        { opacity: 0.001, transform: "translate3d(0, 22px, 0) scale(0.988)" },
-        { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+        { opacity: 0.001, transform: "translate3d(0, 16px, 0)" },
+        { opacity: 0.999, transform: "translate3d(0, 0, 0)" },
       ],
       { duration: totalDur, easing: NYX_SPRING }
     );
@@ -1973,6 +2201,12 @@ function toggleImmersive(forceState) {
       if (immCover) immCover.style.visibility = "";
       el.immersive.classList.remove("open", "morphing", "closing");
       document.body.classList.remove("immersive-open");
+      syncOverlayInert();
+      if (el.btnLyrics) el.btnLyrics.setAttribute("aria-pressed", "false");
+      if (!cinemaOpen && lastImmersiveTrigger && document.contains(lastImmersiveTrigger) && typeof lastImmersiveTrigger.focus === "function") {
+        try { lastImmersiveTrigger.focus({ preventScroll: true }); } catch (_) {}
+      }
+      lastImmersiveTrigger = null;
       [el.immersive, immTopbar, ...immMetaNodes, immRight].forEach((node) => {
         if (node) node.getAnimations().forEach((a) => a.cancel());
       });
@@ -1981,8 +2215,8 @@ function toggleImmersive(forceState) {
 
     const sheetAnim = el.immersive.animate(
       [
-        { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
-        { opacity: 0, transform: "translate3d(0, 20px, 0) scale(0.988)" },
+        { opacity: 0.999, transform: "translate3d(0, 0, 0)" },
+        { opacity: 0, transform: "translate3d(0, 16px, 0)" },
       ],
       { duration: totalDur, easing: NYX_SPRING, fill: "forwards" }
     );
@@ -2263,7 +2497,13 @@ async function refreshCinemaAudioDevice() {
 }
 
 window.addEventListener("focus", () => {
-  if (cinemaOpen) refreshCinemaAudioDevice();
+  if (cinemaOpen) {
+    refreshCinemaAudioDevice();
+  } else if (!cinemaMorphTimer) {
+    document.body.classList.remove("cinema-open", "cinema-morphing", "cinema-capsule-hidden", "cinema-hide-dock-sources", "cinema-hide-imm-sources");
+    if (el.cinemaOverlay) el.cinemaOverlay.classList.remove("open", "morphing", "closing");
+    syncOverlayInert();
+  }
 });
 
 function getTextVisualRect(node) {
@@ -2305,16 +2545,8 @@ function flipElementFromRect(node, fromRect, {
   let restoreOrigin = false;
 
   if (scaleMode === "text") {
-    const boxRect = measureTo.getBoundingClientRect();
-    const ox = toRect.left - boxRect.left;
-    const oy = (toRect.top + toRect.height / 2) - boxRect.top;
-    dx = refFrom.left - toRect.left;
-    dy = (refFrom.top + refFrom.height / 2) - (toRect.top + toRect.height / 2);
-    if (fromFontSize > 0 && toFontSize > 0) {
-      scale = Math.max(0.68, Math.min(1.48, fromFontSize / toFontSize));
-    }
-    node.style.transformOrigin = `${ox.toFixed(1)}px ${oy.toFixed(1)}px`;
-    restoreOrigin = true;
+    dx = Math.round(refFrom.left - toRect.left);
+    dy = Math.round((refFrom.top + refFrom.height / 2) - (toRect.top + toRect.height / 2));
   } else if (scaleMode === "lyric-slot") {
     dx = refFrom.left - toRect.left;
     dy = (refFrom.top + refFrom.height * 0.44) - (toRect.top + toRect.height * 0.44);
@@ -2408,7 +2640,7 @@ function resetCinemaTransitionState() {
   resetCinemaRightCollapseState();
   const r = getCinemaMorphRefs();
   cancelAllArtworkFlyers();
-  document.body.classList.remove("cinema-morphing", "cinema-capsule-hidden");
+  document.body.classList.remove("cinema-morphing", "cinema-capsule-hidden", "cinema-hide-dock-sources", "cinema-hide-imm-sources");
   if (el.cinemaOverlay) {
     el.cinemaOverlay.classList.remove("morphing", "closing");
   }
@@ -2506,6 +2738,7 @@ function toggleCinema(forceState, instant = false) {
   resetCinemaTransitionState();
 
   if (next) {
+    lastCinemaTrigger = document.activeElement;
     el.cinemaOverlay.classList.remove("open");
     cinemaOpenedFromImmersive = Boolean(immersiveOpen);
     refreshCinemaAudioDevice();
@@ -2544,6 +2777,9 @@ function toggleCinema(forceState, instant = false) {
     }
     el.cinemaOverlay.classList.add("open", "morphing");
     document.body.classList.add("cinema-open");
+    syncOverlayInert();
+    void el.cinemaOverlay.offsetHeight;
+    try { el.cinemaOverlay.focus({ preventScroll: true }); } catch (_) {}
 
     lastRenderedCurText = "";
     lastRenderedTotText = "";
@@ -2563,7 +2799,7 @@ function toggleCinema(forceState, instant = false) {
     cinemaMorphTimer = setTimeout(() => {
       cinemaMorphTimer = 0;
       if (tok !== cinemaAnimToken) return;
-      document.body.classList.remove("cinema-morphing", "cinema-capsule-hidden");
+      document.body.classList.remove("cinema-morphing", "cinema-capsule-hidden", "cinema-hide-dock-sources", "cinema-hide-imm-sources");
       el.cinemaOverlay.classList.remove("morphing", "closing");
       [
         r.sidebar,
@@ -2576,46 +2812,36 @@ function toggleCinema(forceState, instant = false) {
         r.cinemaBackdrop,
         r.cinemaTopbar,
         r.btnCinemaAddPl,
+        el.cinemaTitle,
+        el.cinemaArtist,
         el.cinemaAlbum,
+        el.btnCinemaLove,
+        r.btnCinemaMore,
+        r.cinemaScrubber,
+        r.cinemaVolumeRow,
         r.cinemaVolMaxIco,
         r.btnCinemaDevice,
         r.btnCinemaTabQueue,
+        r.btnCinemaTabLyrics,
+        el.btnCinemaShuffle,
+        r.btnCinemaPrev,
+        r.btnCinemaPlay,
+        r.btnCinemaNext,
+        el.btnCinemaRepeat,
         immRightEl,
       ].forEach((node) => {
         if (node) node.getAnimations().forEach((a) => a.cancel());
       });
-      [
-        r.immCover,
-        el.immTitle,
-        el.immArtist,
-        r.dockTransport,
-        r.dockScrubber,
-        r.volumeBox,
-        el.btnDockLove,
-        r.btnDockMore,
-        r.btnLyrics,
-      ].forEach((node) => {
-        if (node) node.style.visibility = "";
-      });
       void el.cinemaOverlay.offsetHeight;
     }, nyxDur(openDur + 40));
 
-    // Hide ONLY the shared source nodes that physically fly across (so zero ghost duplicates)
-    [
-      cinemaOpenedFromImmersive ? r.immCover : null,
-      cinemaOpenedFromImmersive ? el.immTitle : null,
-      cinemaOpenedFromImmersive ? el.immArtist : null,
-      r.dockTransport,
-      r.dockScrubber,
-      r.volumeBox,
-      el.btnDockLove,
-      r.btnDockMore,
-      r.btnLyrics,
-    ].forEach((node) => {
-      if (node) node.style.visibility = "hidden";
-    });
+    // Hide ONLY the shared source nodes via pure CSS opacity (never inline visibility:hidden which triggers Blink's stale visibility cache with WAAPI!)
+    document.body.classList.add("cinema-hide-dock-sources");
+    if (cinemaOpenedFromImmersive) {
+      document.body.classList.add("cinema-hide-imm-sources");
+    }
 
-    // Smoothly fade OUT non-shared Immersive / Dock elements instead of popping them away
+    // Smoothly fade OUT non-shared Immersive / Dock elements (sidebar & titlebar transition via pure CSS!)
     [el.immAlbum, r.immActions, r.dockLeft].forEach((node) => {
       if (!node) return;
       node.animate([{ opacity: 1 }, { opacity: 0 }], {
@@ -2624,25 +2850,15 @@ function toggleCinema(forceState, instant = false) {
         fill: "forwards",
       });
     });
-    if (r.sidebar) {
-      r.sidebar.animate(
-        [
-          { transform: "translate3d(0, 0, 0)", opacity: 1 },
-          { transform: "translate3d(-28px, 0, 0)", opacity: 0 },
-        ],
-        { duration: nyxDur(340), easing: NYX_CINEMA_EASE, fill: "forwards" }
-      );
-    }
-    [r.titlebar, r.immTopbar].forEach((node) => {
-      if (!node) return;
-      node.animate(
+    if (r.immTopbar) {
+      r.immTopbar.animate(
         [
           { transform: "translate3d(0, 0, 0)", opacity: 1 },
           { transform: "translate3d(0, -10px, 0)", opacity: 0 },
         ],
         { duration: nyxDur(250), easing: "ease-out", fill: "forwards" }
       );
-    });
+    }
     if (r.pageFrame) {
       r.pageFrame.animate([{ opacity: 1 }, { opacity: 0 }], {
         duration: nyxDur(300),
@@ -2698,7 +2914,7 @@ function toggleCinema(forceState, instant = false) {
     flipElementFromRect(el.btnCinemaLove, snap.loveRect, { duration: openDur, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
     flipElementFromRect(r.btnCinemaMore, snap.moreRect, { duration: openDur, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
 
-    // 5. Shared Progress Scrubber & 5 Transport Buttons (silky fluid curve, tiny gentle offset)
+    // 5. Shared Progress Scrubber & 5 Transport Buttons (silky fluid curve, pure transform FLIP)
     flipElementFromRect(r.cinemaScrubber, snap.sliderRect, {
       duration: 480,
       delay: 0,
@@ -2706,7 +2922,6 @@ function toggleCinema(forceState, instant = false) {
       scaleMode: "center",
       anchorNode: el.cinemaProgressSlider,
       fromAnchorRect: snap.sliderRect,
-      opacityFrom: 0.78,
     });
     flipElementFromRect(el.btnCinemaShuffle, snap.shuffleRect, { duration: openDur, delay: 18, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
     flipElementFromRect(r.btnCinemaPrev, snap.prevRect, { duration: openDur, delay: 18, easing: NYX_CINEMA_EASE, scaleMode: "uniform" });
@@ -2721,7 +2936,6 @@ function toggleCinema(forceState, instant = false) {
       easing: NYX_CINEMA_EASE,
       scaleMode: "uniform",
       scaleOverride: 0.88,
-      opacityFrom: 0.78,
     });
     flipElementFromRect(r.btnCinemaTabLyrics, snap.lyricsBtnRect, {
       duration: openDur,
@@ -2730,23 +2944,16 @@ function toggleCinema(forceState, instant = false) {
       scaleMode: "uniform",
     });
 
-    // 7. Cinema-ONLY elements gently FADE IN (start at 0.001 so Chromium GPU always rasterizes layer on frame 0!)
+    // 7. Cinema-ONLY elements gently FADE IN (never nest WAAPI inside cinemaScrubber/cinemaVolumeRow!)
     [
-      { node: r.cinemaTopbar, y: -6, delay: 150, dur: 320 },
-      { node: r.btnCinemaAddPl, y: 0, delay: 160, dur: 280 },
-      { node: el.cinemaAlbum, y: 0, delay: 170, dur: 280 },
-      { node: r.cinemaVolMaxIco, y: 0, delay: 180, dur: 260 },
-      { node: r.btnCinemaDevice, y: 6, delay: 160, dur: 300 },
-      { node: r.btnCinemaTabQueue, y: 0, delay: 180, dur: 280 },
-    ].forEach(({ node, y, delay, dur }) => {
+      { node: r.btnCinemaAddPl, dur: 260 },
+      { node: r.btnCinemaDevice, dur: 280 },
+      { node: r.btnCinemaTabQueue, dur: 260 },
+    ].forEach(({ node, dur }) => {
       if (!node) return;
-      const fromKf = y ? { opacity: 0.001, transform: `translate3d(0, ${y}px, 0)` } : { opacity: 0.001 };
-      const toKf = y ? { opacity: 1, transform: "translate3d(0, 0, 0)" } : { opacity: 1 };
-      node.animate([fromKf, toKf], {
+      node.animate([{ opacity: 0.001 }, { opacity: 1 }], {
         duration: nyxDur(dur),
-        delay: nyxDur(delay),
         easing: "ease-out",
-        fill: "backwards",
       });
     });
   } else {
@@ -2756,7 +2963,13 @@ function toggleCinema(forceState, instant = false) {
         immBodyEl.appendChild(immRightEl);
       }
       el.cinemaOverlay.classList.remove("open", "morphing", "closing");
-      document.body.classList.remove("cinema-open", "cinema-morphing", "cinema-capsule-hidden");
+      document.body.classList.remove("cinema-open", "cinema-morphing", "cinema-capsule-hidden", "cinema-hide-dock-sources", "cinema-hide-imm-sources");
+      syncOverlayInert();
+      const restore = lastCinemaTrigger;
+      lastCinemaTrigger = null;
+      if (restore && document.contains(restore) && typeof restore.focus === "function") {
+        try { restore.focus({ preventScroll: true }); } catch (_) {}
+      }
       if (immersiveOpen) {
         updateLyricScrollTarget(true);
         refreshAllSegmentedPills(false);
@@ -2804,13 +3017,21 @@ function toggleCinema(forceState, instant = false) {
     el.cinemaOverlay.classList.add("morphing", "closing");
     document.body.classList.remove("cinema-open");
     document.body.classList.add("cinema-morphing", "cinema-capsule-hidden");
+    syncOverlayInert();
+    void el.cinemaOverlay.offsetHeight;
 
     const closeDur = 460;
     cinemaMorphTimer = setTimeout(() => {
       cinemaMorphTimer = 0;
       if (tok !== cinemaAnimToken) return;
       el.cinemaOverlay.classList.remove("open", "morphing", "closing");
-      document.body.classList.remove("cinema-morphing", "cinema-capsule-hidden");
+      document.body.classList.remove("cinema-morphing", "cinema-capsule-hidden", "cinema-hide-dock-sources", "cinema-hide-imm-sources");
+      syncOverlayInert();
+      const restore = lastCinemaTrigger;
+      lastCinemaTrigger = null;
+      if (restore && document.contains(restore) && typeof restore.focus === "function") {
+        try { restore.focus({ preventScroll: true }); } catch (_) {}
+      }
       [
         r.cinemaBackdrop,
         r.cinemaTopbar,
@@ -2820,44 +3041,30 @@ function toggleCinema(forceState, instant = false) {
         r.sidebar,
         r.titlebar,
         r.immTopbar,
+        el.immTitle,
+        el.immArtist,
         el.immAlbum,
         r.immActions,
         r.dockLeft,
+        r.dockScrubber,
+        r.volumeBox,
+        el.btnDockLove,
+        r.btnDockMore,
+        r.btnLyrics,
+        el.btnShuffle,
+        r.btnPrev,
+        r.btnPlay,
+        r.btnNext,
+        el.btnRepeat,
         immRightEl,
       ].forEach((node) => {
         if (node) node.getAnimations().forEach((a) => a.cancel());
       });
-      [
-        r.cinemaCover,
-        el.cinemaTitle,
-        el.cinemaArtist,
-        el.btnCinemaLove,
-        r.btnCinemaMore,
-        r.cinemaScrubber,
-        r.cinemaTransport,
-        r.cinemaVolumeRow,
-        r.btnCinemaTabLyrics,
-      ].forEach((node) => {
-        if (node) node.style.visibility = "";
-      });
       if (el.immersive) void el.immersive.offsetHeight;
     }, nyxDur(closeDur + 40));
 
-    // Hide Cinema's shared elements immediately while Cinema-only elements fade smoothly out
-    [
-      r.cinemaCover,
-      el.cinemaTitle,
-      el.cinemaArtist,
-      el.btnCinemaLove,
-      r.btnCinemaMore,
-      r.cinemaScrubber,
-      r.cinemaTransport,
-      r.cinemaVolumeRow,
-      r.btnCinemaTabLyrics,
-    ].forEach((node) => {
-      if (node) node.style.visibility = "hidden";
-    });
-    [r.cinemaBackdrop, r.cinemaTopbar, r.btnCinemaAddPl, r.btnCinemaDevice, r.btnCinemaTabQueue].forEach((node) => {
+    // Shared Cinema elements are hidden cleanly by CSS `.cinema-overlay.closing` (opacity: 0, no visibility:hidden!).
+    [r.cinemaBackdrop, r.btnCinemaAddPl, r.btnCinemaDevice, r.btnCinemaTabQueue].forEach((node) => {
       if (!node) return;
       node.animate([{ opacity: 1 }, { opacity: 0 }], {
         duration: nyxDur(190),
@@ -2953,7 +3160,6 @@ function toggleCinema(forceState, instant = false) {
       scaleMode: "center",
       anchorNode: el.progressSlider,
       fromAnchorRect: snap.sliderRect,
-      opacityFrom: 0.78,
     });
     flipElementFromRect(r.volumeBox, snap.volRect, {
       duration: 440,
@@ -2961,7 +3167,6 @@ function toggleCinema(forceState, instant = false) {
       easing: NYX_CINEMA_EASE,
       scaleMode: "uniform",
       scaleOverride: 1.1,
-      opacityFrom: 0.78,
     });
     flipElementFromRect(r.btnLyrics, snap.lyricsBtnRect, {
       duration: closeDur,
@@ -2970,32 +3175,20 @@ function toggleCinema(forceState, instant = false) {
       scaleMode: "uniform",
     });
 
-    // 5. Chrome & non-shared Dock elements gently fade/slide back in
-    if (r.sidebar) {
-      r.sidebar.animate(
-        [
-          { transform: "translate3d(-28px, 0, 0)", opacity: 0.001 },
-          { transform: "translate3d(0, 0, 0)", opacity: 1 },
-        ],
-        { duration: nyxDur(380), easing: NYX_CINEMA_EASE, fill: "backwards" }
-      );
-    }
-    [r.titlebar, toImm ? r.immTopbar : null].forEach((node) => {
-      if (!node) return;
-      node.animate(
+    // 5. Chrome & non-shared Dock elements gently fade/slide back in (sidebar & titlebar transition via pure CSS!)
+    if (toImm && r.immTopbar) {
+      r.immTopbar.animate(
         [
           { transform: "translate3d(0, -10px, 0)", opacity: 0.001 },
           { transform: "translate3d(0, 0, 0)", opacity: 1 },
         ],
-        { duration: nyxDur(320), delay: nyxDur(80), easing: "ease-out", fill: "backwards" }
+        { duration: nyxDur(300), easing: "ease-out" }
       );
-    });
+    }
     if (r.dockLeft) {
       r.dockLeft.animate([{ opacity: 0.001 }, { opacity: 1 }], {
         duration: nyxDur(260),
-        delay: nyxDur(150),
         easing: "ease-out",
-        fill: "backwards",
       });
     }
   }
@@ -3087,6 +3280,8 @@ function syncDockLoveUi(pop = false) {
     if (!btn) continue;
     btn.classList.toggle("loved", isLoved);
     btn.title = titleStr;
+    btn.setAttribute("aria-label", titleStr);
+    btn.setAttribute("aria-pressed", String(isLoved));
     if (pop) {
       btn.classList.remove("heart-pop");
       void btn.offsetWidth;
@@ -3248,7 +3443,9 @@ function getActiveImmPaneKey() {
 function syncCinemaPaneButtons() {
   const activeKey = getActiveImmPaneKey();
   cinemaPaneBtns.forEach((btn) => {
-    btn.classList.toggle("active", !cinemaRightCollapsed && btn.dataset.cinemaTab === activeKey);
+    const isAct = !cinemaRightCollapsed && btn.dataset.cinemaTab === activeKey;
+    btn.classList.toggle("active", isAct);
+    btn.setAttribute("aria-pressed", String(isAct));
   });
 }
 
@@ -3260,7 +3457,11 @@ function switchImmersivePane(targetKey, animate = true) {
     return;
   }
   const dir = nextIdx > prevIdx ? 1 : -1;
-  immTabsList.forEach((t, idx) => t.classList.toggle("active", idx === nextIdx));
+  immTabsList.forEach((t, idx) => {
+    const isAct = idx === nextIdx;
+    t.classList.toggle("active", isAct);
+    t.setAttribute("aria-selected", String(isAct));
+  });
   if (immTabsPill) immTabsPill.sync(animate);
   syncCinemaPaneButtons();
   document.querySelectorAll(".imm-pane").forEach((p) => p.classList.remove("active"));
@@ -3316,7 +3517,9 @@ function applyLibAlbumsLayout(mode, animateFlip = false) {
 
   if (libAlbumsSegEl) {
     libAlbumsSegEl.querySelectorAll(".nyx-seg-btn").forEach((b) => {
-      b.classList.toggle("active", b.dataset.layout === nextMode);
+      const isAct = b.dataset.layout === nextMode;
+      b.classList.toggle("active", isAct);
+      b.setAttribute("aria-pressed", String(isAct));
     });
     if (libAlbumsSegPill) libAlbumsSegPill.sync(animateFlip);
   }
@@ -3615,13 +3818,15 @@ function renderCards(items) {
         : "";
       const fabHtml = isArtist
         ? ""
-        : `<button class="card-play-fab" title="${playTitle}" data-play-id="${escapeHtml(item.id)}" data-play-type="${escapeHtml(item.type)}" data-play-name="${escapeHtml(item.name)}">
-          <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
+        : `<button type="button" class="card-play-fab" title="${playTitle}" aria-label="${playTitle} ${escapeHtml(item.name)}" data-play-id="${escapeHtml(item.id)}" data-play-type="${escapeHtml(item.type)}" data-play-name="${escapeHtml(item.name)}">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
         </button>`;
       return `
     <div class="media-card${isArtist ? " media-card-artist" : ""}${isStation ? " media-card-station" : ""}" style="--stagger-i: ${Math.min(idx, 14)}" data-id="${escapeHtml(item.id)}" data-type="${escapeHtml(item.type)}" data-name="${escapeHtml(item.name)}">
       <div class="card-art-wrap">
-        ${artHtml}
+        <button type="button" class="card-art-btn" aria-label="${escapeHtml(item.name)}">
+          ${artHtml}
+        </button>
         ${badgeHtml}
         ${fabHtml}
       </div>
@@ -3667,18 +3872,18 @@ function renderSongRows(songs) {
     .map(
       (s, idx) => `
     <div class="track-row ${isTrackRowCurrent(s.id, s.catalogId) ? "playing" : ""}" style="--stagger-i: ${Math.min(idx, 16)}" data-song-id="${escapeHtml(s.id)}" data-catalog-id="${escapeHtml(s.catalogId || "")}" data-song-type="${escapeHtml(s.kind)}" data-title="${escapeHtml(s.title)}" data-artist="${escapeHtml(s.artist)}" data-idx="${idx}">
-      <div class="track-art-wrap">
+      <button type="button" class="track-art-wrap" aria-label="${escapeHtml(t("card.playTitle"))} ${escapeHtml(s.title)}">
         <img class="track-row-art" src="${escapeHtml(s.artworkSmall || s.artwork)}" loading="lazy" alt="" />
         ${TRACK_ART_OVERLAY_HTML}
-      </div>
+      </button>
       <div class="track-row-main">
         <div class="track-row-title">${escapeHtml(s.title)}</div>
         <div class="track-row-artist">${s.artist ? `<button type="button" class="artist-link" title="${goArtistTitle}">${escapeHtml(s.artist)}</button>` : ""}</div>
       </div>
       <div class="track-row-album">${escapeHtml(s.album)}</div>
       <div class="track-row-dur">${formatTimeSec((s.durationMs || 0) / 1000)}</div>
-      <button type="button" class="track-row-more" title="${moreTitle}">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+      <button type="button" class="track-row-more" title="${moreTitle}" aria-label="${moreTitle}">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
       </button>
     </div>`
     )
@@ -4688,10 +4893,20 @@ listen("engine-state", (event) => {
   el.miniIconPause.classList.toggle("hidden", !playing);
   if (el.cinemaIconPlay) el.cinemaIconPlay.classList.toggle("hidden", playing);
   if (el.cinemaIconPause) el.cinemaIconPause.classList.toggle("hidden", !playing);
-  el.btnShuffle.classList.toggle("active", Boolean(st.shuffleMode));
-  el.btnRepeat.classList.toggle("active", Boolean(st.repeatMode));
-  if (el.btnCinemaShuffle) el.btnCinemaShuffle.classList.toggle("active", Boolean(st.shuffleMode));
-  if (el.btnCinemaRepeat) el.btnCinemaRepeat.classList.toggle("active", Boolean(st.repeatMode));
+  const shufOn = Boolean(st.shuffleMode);
+  const repOn = Boolean(st.repeatMode);
+  el.btnShuffle.classList.toggle("active", shufOn);
+  el.btnShuffle.setAttribute("aria-pressed", String(shufOn));
+  el.btnRepeat.classList.toggle("active", repOn);
+  el.btnRepeat.setAttribute("aria-pressed", String(repOn));
+  if (el.btnCinemaShuffle) {
+    el.btnCinemaShuffle.classList.toggle("active", shufOn);
+    el.btnCinemaShuffle.setAttribute("aria-pressed", String(shufOn));
+  }
+  if (el.btnCinemaRepeat) {
+    el.btnCinemaRepeat.classList.toggle("active", repOn);
+    el.btnCinemaRepeat.setAttribute("aria-pressed", String(repOn));
+  }
 
   const nowPerf = performance.now();
   const incomingPos = Number(st.positionSec || 0);
@@ -4786,10 +5001,10 @@ listen("engine-state", (event) => {
         .map(
           (q) => `
         <div class="track-row ${q.isCurrent ? "playing" : ""}" data-song-id="${escapeHtml(q.id)}" data-catalog-id="${escapeHtml(q.catalogId || "")}" data-song-type="${escapeHtml(q.kind || "songs")}" data-title="${escapeHtml(q.title)}" data-artist="${escapeHtml(q.artist)}" data-q-idx="${q.queueIndex}">
-          <div class="track-art-wrap">
+          <button type="button" class="track-art-wrap" aria-label="${escapeHtml(t("card.playTitle"))} ${escapeHtml(q.title)}">
             <img class="track-row-art" src="${escapeHtml(q.artworkSmall || q.artwork)}" alt="" />
             ${TRACK_ART_OVERLAY_HTML}
-          </div>
+          </button>
           <div class="track-row-main">
             <div class="track-row-title">${escapeHtml(q.title)}</div>
             <div class="track-row-artist">${q.artist ? `<button type="button" class="artist-link" title="${goArtistTitle}">${escapeHtml(q.artist)}</button>` : ""}</div>
@@ -5127,7 +5342,14 @@ function ensureTickLoop() {
 
 document.addEventListener("visibilitychange", () => {
   document.body.classList.toggle("page-hidden", document.hidden);
-  if (!document.hidden) renderPlaybackFrame();
+  if (!document.hidden) {
+    if (!cinemaOpen && !cinemaMorphTimer) {
+      document.body.classList.remove("cinema-open", "cinema-morphing", "cinema-capsule-hidden", "cinema-hide-dock-sources", "cinema-hide-imm-sources");
+      if (el.cinemaOverlay) el.cinemaOverlay.classList.remove("open", "morphing", "closing");
+      syncOverlayInert();
+    }
+    renderPlaybackFrame();
+  }
   ensureTickLoop();
 });
 
