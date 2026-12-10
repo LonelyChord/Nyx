@@ -275,19 +275,23 @@ fn build_ambient_variants(src: &Path, dst_dark: &Path, dst_light: &Path) -> bool
         let b = px[2] as f32;
         let luma = 0.299 * r + 0.587 * g + 0.114 * b;
 
-        // Dark variant: saturate(2.15) + brightness(0.70)
-        let dr = ((luma + (r - luma) * 2.15) * 0.70).clamp(0.0, 255.0) as u8;
-        let dg = ((luma + (g - luma) * 2.15) * 0.70).clamp(0.0, 255.0) as u8;
-        let db = ((luma + (b - luma) * 2.15) * 0.70).clamp(0.0, 255.0) as u8;
+        // Dark variant: moody obsidian-rich saturate(1.92) + brightness(0.46) + subtle contrast(1.12)
+        // Keeps even bright yellow/white covers deep & luxurious instead of washed-out mustard!
+        let sr = (luma + (r - luma) * 1.92).clamp(0.0, 255.0);
+        let sg = (luma + (g - luma) * 1.92).clamp(0.0, 255.0);
+        let sb = (luma + (b - luma) * 1.92).clamp(0.0, 255.0);
+        let dr = (((sr - 128.0) * 1.12 + 128.0) * 0.46).clamp(0.0, 255.0) as u8;
+        let dg = (((sg - 128.0) * 1.12 + 128.0) * 0.46).clamp(0.0, 255.0) as u8;
+        let db = (((sb - 128.0) * 1.12 + 128.0) * 0.46).clamp(0.0, 255.0) as u8;
         dark_img.put_pixel(x, y, Rgb([dr, dg, db]));
 
-        // Light variant: saturate(1.78) + brightness(1.16) + 52% #f6f8fe pastel wash
-        let lr0 = ((luma + (r - luma) * 1.78) * 1.16).clamp(0.0, 255.0);
-        let lg0 = ((luma + (g - luma) * 1.78) * 1.16).clamp(0.0, 255.0);
-        let lb0 = ((luma + (b - luma) * 1.78) * 1.16).clamp(0.0, 255.0);
-        let lr = (lr0 * 0.46 + 246.0 * 0.54).clamp(0.0, 255.0) as u8;
-        let lg = (lg0 * 0.46 + 248.0 * 0.54).clamp(0.0, 255.0) as u8;
-        let lb = (lb0 * 0.46 + 254.0 * 0.54).clamp(0.0, 255.0) as u8;
+        // Light variant: airy luminous saturate(1.75) + brightness(1.16) + 56% #f6f8fe pastel wash
+        let lr0 = ((luma + (r - luma) * 1.75) * 1.16).clamp(0.0, 255.0);
+        let lg0 = ((luma + (g - luma) * 1.75) * 1.16).clamp(0.0, 255.0);
+        let lb0 = ((luma + (b - luma) * 1.75) * 1.16).clamp(0.0, 255.0);
+        let lr = (lr0 * 0.44 + 246.0 * 0.56).clamp(0.0, 255.0) as u8;
+        let lg = (lg0 * 0.44 + 248.0 * 0.56).clamp(0.0, 255.0) as u8;
+        let lb = (lb0 * 0.44 + 254.0 * 0.56).clamp(0.0, 255.0) as u8;
         light_img.put_pixel(x, y, Rgb([lr, lg, lb]));
     }
 
@@ -345,8 +349,8 @@ pub fn get_or_build_ambient(url: &str, is_light: bool, rt: &tokio::runtime::Hand
     }
 
     let hash = fnv1a64(&norm);
-    let dark_path = cache_dir().join(format!("{hash:016x}_amb_d2.jpg"));
-    let light_path = cache_dir().join(format!("{hash:016x}_amb_l2.jpg"));
+    let dark_path = cache_dir().join(format!("{hash:016x}_amb_d3.jpg"));
+    let light_path = cache_dir().join(format!("{hash:016x}_amb_l3.jpg"));
     if dark_path.exists()
         && light_path.exists()
         && fs::metadata(&dark_path).is_ok_and(|m| m.len() > 128)

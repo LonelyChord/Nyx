@@ -90,7 +90,6 @@ struct ThemeColors {
     slider_fill: u32,
     slider_track: u32,
     play_btn_bg: u32,
-    play_btn_fg: u32,
     shadow_color: u32,
     nav_active_bg: u32,
     nav_active_fg: u32,
@@ -135,7 +134,6 @@ fn build_theme(is_light: bool, accent_ink: u32, accent_solid: u32, orb2_rgb: u32
             slider_fill: 0x141720de,
             slider_track: 0x0f172a2a,
             play_btn_bg: 0x141720,
-            play_btn_fg: 0xffffff,
             shadow_color: 0x0f172a1a,
             nav_active_bg: 0xffffffe6,
             nav_active_fg: accent_ink,
@@ -143,21 +141,21 @@ fn build_theme(is_light: bool, accent_ink: u32, accent_solid: u32, orb2_rgb: u32
     } else {
         ThemeColors {
             is_light: false,
-            bg_base: 0x0c0d12,
-            shell_tint: 0x0b0c1244,
-            glass_top: 0x1a1c266e,
-            glass_bot: 0x10111898,
+            bg_base: 0x0c0c0e,
+            shell_tint: 0x0c0c0e52,
+            glass_top: 0xffffff13,
+            glass_bot: 0x1212147c,
             glass_border: 0xffffff22,
-            glass_rim: 0xffffff3a,
-            capsule_top: 0x1e202cd6,
-            capsule_bot: 0x12141de6,
+            glass_rim: 0xffffff38,
+            capsule_top: 0xffffff1c,
+            capsule_bot: 0x141416a6,
             capsule_border: 0xffffff2c,
-            capsule_rim: 0xffffff42,
-            imm_top: 0x0d0e1664,
-            imm_bot: 0x0b0c1388,
-            tab_track_bg: 0xffffff17,
-            tab_active_bg: 0xffffff2e,
-            surface_card: 0xffffff0d,
+            capsule_rim: 0xffffff3e,
+            imm_top: 0x0e0e106a,
+            imm_bot: 0x0b0b0d86,
+            tab_track_bg: 0xffffff16,
+            tab_active_bg: 0xffffff2c,
+            surface_card: 0xffffff0e,
             surface_card_hover: 0xffffff1c,
             surface_input: 0xffffff12,
             accent: accent_ink,
@@ -167,15 +165,14 @@ fn build_theme(is_light: bool, accent_ink: u32, accent_solid: u32, orb2_rgb: u32
             orb2_glow,
             text_primary: 0xffffff,
             text_secondary: 0xffffffb8,
-            text_muted: 0xffffff88,
-            border_subtle: 0xffffff17,
-            border_bright: 0xffffff2c,
-            hover_wash: 0xffffff13,
+            text_muted: 0xffffff84,
+            border_subtle: 0xffffff16,
+            border_bright: 0xffffff2a,
+            hover_wash: 0xffffff12,
             slider_fill: 0xffffffe4,
             slider_track: 0xffffff34,
             play_btn_bg: 0xffffff,
-            play_btn_fg: 0x0e1018,
-            shadow_color: 0x00000072,
+            shadow_color: 0x00000070,
             nav_active_bg: accent_soft,
             nav_active_fg: 0xffffff,
         }
@@ -459,6 +456,7 @@ pub struct NyxAppView {
     loved_song_id: String,
     is_loved: bool,
     pre_mute_volume: f64,
+    show_remaining_time: bool,
 
     // 60fps Spring Physics & Visual Effects State
     last_frame_at: Instant,
@@ -550,6 +548,7 @@ impl NyxAppView {
             loved_song_id: String::new(),
             is_loved: false,
             pre_mute_volume: 0.7,
+            show_remaining_time: true,
             last_frame_at: now,
             imm_anim: 0.0,
             cinema_anim: 0.0,
@@ -2341,21 +2340,16 @@ impl NyxAppView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .when_some(qual, |el, q| {
+                    .when_some(qual, |el, _q| {
                         el.child(
                             div()
-                                .px(px(9.0))
-                                .py(px(3.0))
-                                .rounded(px(999.0))
-                                .bg(rgba(t.accent_soft))
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .rounded(px(8.0))
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(t.accent))
-                                .child(icon_svg("icons/waveform.svg", 13.0, t.accent))
-                                .child(q),
+                                .justify_center()
+                                .child(icon_svg("icons/waveform.svg", 15.0, t.accent)),
                         )
                     })
                     .child(
@@ -4063,10 +4057,11 @@ impl NyxAppView {
         let base_alpha_sung: f32 = if is_bg { 196.0 } else { 255.0 };
 
         div()
+            .font_family("Segoe UI Variable Display")
             .flex()
             .flex_wrap()
             .items_baseline()
-            .line_height(relative(1.28))
+            .line_height(relative(1.26))
             .children(words.iter().map(|w| {
                 let st = w.start.unwrap_or(0);
                 let en = w.end.unwrap_or(st + 320).max(st + 60);
@@ -4074,23 +4069,20 @@ impl NyxAppView {
                 let chars: Vec<char> = w.text.chars().collect();
                 let n = chars.len().max(1);
 
-                // Word container keeps word together while sweeping feathered light per character
                 div()
                     .flex()
                     .items_baseline()
                     .children(chars.into_iter().enumerate().map(|(ci, ch)| {
                         let c_center = (ci as f32 + 0.5) / (n as f32);
-                        // Smooth feathered wave width = 0.42 across character boundary
                         let c_illum = ((raw_prog - c_center) / 0.42 + 0.5).clamp(0.0, 1.0);
                         let alpha = lerp_f32(base_alpha_pending, base_alpha_sung, c_illum)
                             .round()
                             .clamp(70.0, 255.0) as u8;
 
-                        // Gentle wave lift (-2.4px) right at the glowing wave crest
                         let wave_dist = (raw_prog - c_center).abs();
                         let lift_pb = if !is_bg && raw_prog >= -0.08 && raw_prog <= 1.25 && wave_dist < 0.45 {
                             let crest = ((1.0 - wave_dist / 0.45) * std::f32::consts::FRAC_PI_2).sin();
-                            crest * 2.4
+                            crest * 2.6
                         } else {
                             0.0
                         };
@@ -4101,7 +4093,7 @@ impl NyxAppView {
                             .font_weight(if is_bg {
                                 FontWeight::SEMIBOLD
                             } else {
-                                FontWeight::BOLD
+                                FontWeight::EXTRA_BOLD
                             })
                             .text_color(rgba(with_alpha(t.text_primary, alpha)))
                             .child(ch.to_string())
@@ -4126,32 +4118,110 @@ impl NyxAppView {
         let chars: Vec<char> = text.chars().collect();
         let n = chars.len().max(1);
 
-        // Soft feathered illumination wave (0.64 -> 1.00) so the line reads immediately yet flows alive!
-        let min_a: f32 = lerp_f32(140.0, if t.is_light { 162.0 } else { 155.0 }, focus);
+        let min_a: f32 = lerp_f32(138.0, if t.is_light { 160.0 } else { 150.0 }, focus);
         let max_a: f32 = 255.0;
 
         div()
+            .font_family("Segoe UI Variable Display")
             .flex()
             .flex_wrap()
             .items_baseline()
-            .line_height(relative(1.28))
+            .line_height(relative(1.26))
             .children(chars.into_iter().enumerate().map(|(ci, ch)| {
                 let c_center = (ci as f32 + 0.5) / (n as f32);
                 let c_illum = ((prog - c_center) / 0.24 + 0.5).clamp(0.0, 1.0);
                 let alpha = lerp_f32(min_a, max_a, c_illum).round().clamp(110.0, 255.0) as u8;
                 let wave_dist = (prog - c_center).abs();
                 let lift_pb = if wave_dist < 0.16 && prog > 0.0 && prog < 1.05 {
-                    ((1.0 - wave_dist / 0.16) * std::f32::consts::FRAC_PI_2).sin() * 1.6
+                    ((1.0 - wave_dist / 0.16) * std::f32::consts::FRAC_PI_2).sin() * 1.8
                 } else {
                     0.0
                 };
                 div()
                     .pb(px(lift_pb))
                     .text_size(px(font_px))
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::EXTRA_BOLD)
                     .text_color(rgba(with_alpha(t.text_primary, alpha)))
                     .child(ch.to_string())
             }))
+    }
+
+    /// Real-time GPU 4-tap subpixel bokeh micro-blur for inactive lyrics, replicating CSS
+    /// `filter: blur(1.4px)` smoothly pulling into razor-sharp focus as `blur_px -> 0.0`.
+    fn render_bokeh_line_text(
+        &self,
+        t: ThemeColors,
+        text: String,
+        font_px: f32,
+        blur_px: f32,
+    ) -> Div {
+        if blur_px <= 0.12 {
+            return div()
+                .font_family("Segoe UI Variable Display")
+                .text_size(px(font_px))
+                .line_height(relative(1.26))
+                .font_weight(FontWeight::EXTRA_BOLD)
+                .text_color(rgb(t.text_primary))
+                .child(text);
+        }
+
+        let b = blur_px.clamp(0.2, 1.8);
+        let tap_c = rgba(with_alpha(t.text_primary, 0x42));
+        let core_c = rgba(with_alpha(t.text_primary, 0x62));
+
+        div()
+            .relative()
+            .font_family("Segoe UI Variable Display")
+            .text_size(px(font_px))
+            .line_height(relative(1.26))
+            .font_weight(FontWeight::EXTRA_BOLD)
+            // Layout sizing anchor
+            .child(div().opacity(0.0).child(text.clone()))
+            // 4-tap subpixel soft Gaussian bokeh passes
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-b))
+                    .left(px(0.0))
+                    .right_0()
+                    .text_color(tap_c)
+                    .child(text.clone()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(b))
+                    .left(px(0.0))
+                    .right_0()
+                    .text_color(tap_c)
+                    .child(text.clone()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(-b))
+                    .right(px(b))
+                    .text_color(tap_c)
+                    .child(text.clone()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(b))
+                    .right(px(-b))
+                    .text_color(tap_c)
+                    .child(text.clone()),
+            )
+            // Soft core pass
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .text_color(core_c)
+                    .child(text),
+            )
     }
 
     /// Immersive Lyrics & Queue Overlay matching `preview-lyrics.jpg` + Cinema full-width expand!
@@ -4236,16 +4306,40 @@ impl NyxAppView {
                             // Smoothly spring-morphed font size per line (NEVER snaps!)
                             let line_font = lerp_f32(inactive_font, active_font, focus);
 
-                            // Mainline readable frosted depth hierarchy (matches preview-lyrics.jpg)
+                            // Mainline readable frosted depth hierarchy + soft bokeh blur radius
                             let base_op: f32 = match dist {
                                 0 => 1.0,
-                                1 => if t.is_light { 0.48 } else { 0.56 },
-                                2 => if t.is_light { 0.34 } else { 0.38 },
-                                3 => if t.is_light { 0.25 } else { 0.28 },
-                                4 => if t.is_light { 0.18 } else { 0.21 },
-                                _ => if t.is_light { 0.14 } else { 0.16 },
+                                1 => if t.is_light { 0.56 } else { 0.64 },
+                                2 => if t.is_light { 0.42 } else { 0.48 },
+                                3 => if t.is_light { 0.34 } else { 0.38 },
+                                _ => if t.is_light { 0.26 } else { 0.30 },
                             };
-                            let line_opacity = lerp_f32(base_op, 1.0, focus);
+                            let target_blur: f32 = match dist {
+                                0 => 0.0,
+                                1 => 0.65,
+                                _ => 1.25,
+                            };
+                            let line_blur = lerp_f32(target_blur, 0.0, focus);
+
+                            // Per-line smooth viewport edge dissolve (eliminates hard top/bottom horizontal slicing!)
+                            let vp = self.lyrics_scroll_handle.bounds();
+                            let edge_fade = if vp.size.height > px(60.0) {
+                                if let Some(ib) = self.lyrics_scroll_handle.bounds_for_item(i) {
+                                    let off_y: f32 = self.lyrics_scroll_handle.offset().y.into();
+                                    let y_top: f32 = f32::from(ib.top()) + off_y;
+                                    let y_bot: f32 = f32::from(ib.bottom()) + off_y;
+                                    let vp_top: f32 = vp.top().into();
+                                    let vp_bot: f32 = vp.bottom().into();
+                                    let top_f = ((y_top - vp_top - 4.0) / 54.0).clamp(0.0, 1.0);
+                                    let bot_f = ((vp_bot - y_bot - 6.0) / 72.0).clamp(0.0, 1.0);
+                                    top_f * bot_f
+                                } else {
+                                    1.0
+                                }
+                            } else {
+                                1.0
+                            };
+                            let line_opacity = lerp_f32(base_op, 1.0, focus) * edge_fade;
 
                             // Infer line end time for smooth flowing line-synced sweep
                             let line_start_ms = line.start.unwrap_or(0);
@@ -4282,12 +4376,7 @@ impl NyxAppView {
                                     focus,
                                 )
                             } else {
-                                div()
-                                    .text_size(px(line_font))
-                                    .line_height(relative(1.28))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(t.text_primary))
-                                    .child(line_text)
+                                self.render_bokeh_line_text(t, line_text, line_font, line_blur)
                             };
 
                             let bg_el = if !bg_text.is_empty() {
@@ -4834,11 +4923,15 @@ impl NyxAppView {
                             .h(px(1.0))
                             .bg(rgba(t.capsule_rim)),
                     )
-                    // Left: Artwork + Title/Artist + Love
+                    // Left: Subtle Frosted Pill around Artwork + Title/Artist (matches mainline Image 1)
                     .child(
                         div()
-                            .w(px(252.0))
+                            .w(px(232.0))
                             .min_w_0()
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .rounded(px(12.0))
+                            .bg(rgba(t.surface_card))
                             .flex()
                             .items_center()
                             .gap(px(10.0))
@@ -4854,7 +4947,7 @@ impl NyxAppView {
                                         }
                                         cx.notify();
                                     }))
-                                    .child(self.artwork_elem(t, art, 46.0, 10.0)),
+                                    .child(self.artwork_elem(t, art, 44.0, 9.0)),
                             )
                             .child(
                                 div()
@@ -4905,38 +4998,7 @@ impl NyxAppView {
                                             }))
                                             .child(artist),
                                     ),
-                            )
-                            .when(np.is_some(), |el| {
-                                el.child(
-                                    div()
-                                        .id("dock-love-btn")
-                                        .w(px(28.0))
-                                        .h(px(28.0))
-                                        .rounded(px(999.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(rgba(t.hover_wash)))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_love_current();
-                                            cx.notify();
-                                        }))
-                                        .child(icon_svg_rgba(
-                                            if self.is_loved {
-                                                "icons/heart-filled.svg"
-                                            } else {
-                                                "icons/heart.svg"
-                                            },
-                                            15.0,
-                                            if self.is_loved {
-                                                with_alpha(HEART_PINK, 0xff)
-                                            } else {
-                                                t.text_secondary
-                                            },
-                                        )),
-                                )
-                            }),
+                            ),
                     )
                     // Center: Transport + Continuous Smooth Scrubber
                     .child(
@@ -5003,18 +5065,11 @@ impl NyxAppView {
                                             .w(px(36.0))
                                             .h(px(36.0))
                                             .rounded(px(999.0))
-                                            .bg(rgb(t.play_btn_bg))
-                                            .shadow(vec![BoxShadow {
-                                                color: rgba(t.shadow_color).into(),
-                                                offset: point(px(0.0), px(4.0)),
-                                                blur_radius: px(12.0),
-                                                spread_radius: px(0.0),
-                                            }])
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .cursor_pointer()
-                                            .hover(move |s| s.bg(rgb(t.accent_solid)))
+                                            .hover(move |s| s.bg(rgba(t.hover_wash)))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.send_control("toggle", None);
                                                 cx.notify();
@@ -5025,8 +5080,8 @@ impl NyxAppView {
                                                 } else {
                                                     "icons/play.svg"
                                                 },
-                                                16.0,
-                                                t.play_btn_fg,
+                                                23.0,
+                                                t.text_primary,
                                             )),
                                     )
                                     .child(
@@ -5159,21 +5214,64 @@ impl NyxAppView {
                                     )
                                     .child(
                                         div()
-                                            .w(px(36.0))
+                                            .id("btn-time-mode")
+                                            .w(px(40.0))
                                             .flex()
                                             .justify_end()
+                                            .cursor_pointer()
                                             .text_size(px(11.0))
                                             .text_color(rgba(t.text_secondary))
-                                            .child(format_time(dur)),
+                                            .hover(move |s| s.text_color(rgb(t.text_primary)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_remaining_time =
+                                                    !this.show_remaining_time;
+                                                cx.notify();
+                                            }))
+                                            .child(if self.show_remaining_time && dur > 0.0 {
+                                                format!("-{}", format_time((dur - pos).max(0.0)))
+                                            } else {
+                                                format_time(dur)
+                                            }),
                                     ),
                             ),
                     )
-                    // Right: Lyrics + Queue + Volume
+                    // Right: Love Heart + Lyrics + Queue + Volume (matches mainline Image 1)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
+                            .when(np.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .id("dock-love-btn")
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .rounded(px(999.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(rgba(t.hover_wash)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_love_current();
+                                            cx.notify();
+                                        }))
+                                        .child(icon_svg_rgba(
+                                            if self.is_loved {
+                                                "icons/heart-filled.svg"
+                                            } else {
+                                                "icons/heart.svg"
+                                            },
+                                            15.0,
+                                            if self.is_loved {
+                                                with_alpha(HEART_PINK, 0xff)
+                                            } else {
+                                                t.text_secondary
+                                            },
+                                        )),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("dock-lyrics-btn")
@@ -5407,6 +5505,7 @@ impl Render for NyxAppView {
         div()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .font_family("Segoe UI Variable Text")
             .relative()
             .size_full()
             .text_color(rgb(t.text_primary))
