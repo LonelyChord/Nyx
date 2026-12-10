@@ -14,6 +14,8 @@ pub struct GpuiSettings {
     #[serde(default = "default_true")]
     pub ambient_glow: bool,
     #[serde(default = "default_true")]
+    pub fluid_motion: bool,
+    #[serde(default = "default_true")]
     pub karaoke_words: bool,
     #[serde(default = "default_true")]
     pub discord_rpc: bool,
@@ -35,6 +37,7 @@ impl Default for GpuiSettings {
             light_theme: false,
             dynamic_accent: true,
             ambient_glow: true,
+            fluid_motion: true,
             karaoke_words: true,
             discord_rpc: true,
             lyrics_size: 28.0,

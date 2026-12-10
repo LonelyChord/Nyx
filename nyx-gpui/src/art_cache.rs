@@ -1,5 +1,7 @@
-// Fast async disk-backed artwork cache + dominant accent color extractor for GPUI.
+// Fast async disk-backed artwork cache + dual-tone palette extractor + Gaussian-blurred
+// luminous ambient wallpaper generator for Nyx GPUI.
 
+use image::{imageops, Rgb, RgbImage};
 use once_cell::sync::Lazy;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -20,7 +22,10 @@ static ART_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
 
 static ART_SEM: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(6));
 static CACHE_MAP: Lazy<Mutex<HashMap<String, PathBuf>>> = Lazy::new(|| Mutex::new(HashMap::new()));
-static COLOR_MAP: Lazy<Mutex<HashMap<String, (u8, u8, u8)>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+static AMBIENT_MAP: Lazy<Mutex<HashMap<String, PathBuf>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+static AMBIENT_IN_FLIGHT: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
+static PALETTE_MAP: Lazy<Mutex<HashMap<String, ((u8, u8, u8), (u8, u8, u8))>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 static IN_FLIGHT: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
 static ART_EPOCH: AtomicU64 = AtomicU64::new(1);
 
@@ -55,59 +60,133 @@ fn normalize_url_for_native(url: &str) -> String {
     }
 }
 
-/// Extracts a pleasant vibrant dominant RGB color from an image file on disk.
-fn extract_vibrant_rgb(path: &Path) -> Option<(u8, u8, u8)> {
+/// Extracts two harmonious vibrant RGB colors (primary dominant + secondary contrast) from an image.
+fn extract_dual_palette(path: &Path) -> Option<((u8, u8, u8), (u8, u8, u8))> {
     let img = image::open(path).ok()?;
-    let small = img.thumbnail(32, 32).to_rgb8();
-    let mut r_acc: f64 = 0.0;
-    let mut g_acc: f64 = 0.0;
-    let mut b_acc: f64 = 0.0;
-    let mut w_acc: f64 = 0.0;
+    let small = img.thumbnail(36, 36).to_rgb8();
+    let (w, h) = small.dimensions();
 
-    for px in small.pixels() {
-        let r = px[0] as f64;
-        let g = px[1] as f64;
-        let b = px[2] as f64;
-        let max_c = r.max(g).max(b);
-        let min_c = r.min(g).min(b);
-        let sat = if max_c > 1.0 { (max_c - min_c) / max_c } else { 0.0 };
-        let luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
-        // Skip near-black and near-white pixels when picking accent hue
-        if luma < 0.10 || luma > 0.92 {
-            continue;
+    // Primary: saturated vibrant average across full cover
+    let mut r1 = 0.0f64;
+    let mut g1 = 0.0f64;
+    let mut b1 = 0.0f64;
+    let mut w1 = 0.0f64;
+
+    // Secondary: bias toward lower-right / complementary colorful pixels
+    let mut r2 = 0.0f64;
+    let mut g2 = 0.0f64;
+    let mut b2 = 0.0f64;
+    let mut w2 = 0.0f64;
+
+    for y in 0..h {
+        for x in 0..w {
+            let px = small.get_pixel(x, y);
+            let r = px[0] as f64;
+            let g = px[1] as f64;
+            let b = px[2] as f64;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let sat = if max_c > 1.0 {
+                (max_c - min_c) / max_c
+            } else {
+                0.0
+            };
+            let luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+            if luma < 0.08 || luma > 0.94 {
+                continue;
+            }
+            let weight = 0.20 + sat * sat * 5.0;
+            r1 += r * weight;
+            g1 += g * weight;
+            b1 += b * weight;
+            w1 += weight;
+
+            if x + y > (w + h) / 2 {
+                let w_sec = 0.15 + sat * sat * 6.0;
+                r2 += r * w_sec;
+                g2 += g * w_sec;
+                b2 += b * w_sec;
+                w2 += w_sec;
+            }
         }
-        let weight = 0.25 + sat * sat * 4.0;
-        r_acc += r * weight;
-        g_acc += g * weight;
-        b_acc += b * weight;
-        w_acc += weight;
     }
 
-    if w_acc < 1.0 {
+    if w1 < 1.0 {
         return None;
     }
-    let r = (r_acc / w_acc).clamp(0.0, 255.0) as u8;
-    let g = (g_acc / w_acc).clamp(0.0, 255.0) as u8;
-    let b = (b_acc / w_acc).clamp(0.0, 255.0) as u8;
-    Some((r, g, b))
+    let p1 = (
+        (r1 / w1).clamp(0.0, 255.0) as u8,
+        (g1 / w1).clamp(0.0, 255.0) as u8,
+        (b1 / w1).clamp(0.0, 255.0) as u8,
+    );
+    let p2 = if w2 >= 1.0 {
+        (
+            (r2 / w2).clamp(0.0, 255.0) as u8,
+            (g2 / w2).clamp(0.0, 255.0) as u8,
+            (b2 / w2).clamp(0.0, 255.0) as u8,
+        )
+    } else {
+        // Gentle complementary shift
+        (
+            ((p1.0 as u16 + 40).min(255)) as u8,
+            p1.1,
+            ((p1.2 as u16 + 65).min(255)) as u8,
+        )
+    };
+    Some((p1, p2))
 }
 
-/// Tunes an RGB accent color so it stays legible and attractive on Dark or Light backgrounds.
+/// Builds a heavily Gaussian-blurred, saturation-boosted luminous ambient wallpaper (~64x64)
+/// that GPUI upscales smoothly across the full window to replicate mainline Nyx's frosted aurora.
+fn build_blurred_ambient(src: &Path, dst: &Path) -> bool {
+    let Ok(img) = image::open(src) else {
+        return false;
+    };
+    let small = img.resize_exact(64, 64, imageops::FilterType::Triangle).to_rgb8();
+    let mut boosted = RgbImage::new(64, 64);
+    for (x, y, px) in small.enumerate_pixels() {
+        let r = px[0] as f32;
+        let g = px[1] as f32;
+        let b = px[2] as f32;
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        // Boost saturation 1.48x so frosted glass surfaces refract rich luminous color
+        let sat = 1.48;
+        let nr = (luma + (r - luma) * sat).clamp(0.0, 255.0) as u8;
+        let ng = (luma + (g - luma) * sat).clamp(0.0, 255.0) as u8;
+        let nb = (luma + (b - luma) * sat).clamp(0.0, 255.0) as u8;
+        boosted.put_pixel(x, y, Rgb([nr, ng, nb]));
+    }
+    let blurred = imageops::blur(&boosted, 8.5);
+    let tmp = dst.with_extension("amb.tmp");
+    if blurred.save_with_format(&tmp, image::ImageFormat::Jpeg).is_ok() {
+        let _ = fs::rename(&tmp, dst);
+        true
+    } else {
+        false
+    }
+}
+
+/// Tunes an RGB accent color so it stays vibrant and legible on Dark or Light glass surfaces.
 pub fn tune_accent_for_theme((r, g, b): (u8, u8, u8), is_light: bool) -> (u32, u32, u32) {
     let mut rf = r as f64 / 255.0;
     let mut gf = g as f64 / 255.0;
     let mut bf = b as f64 / 255.0;
+    // Slight saturation push so accents never look muddy
+    let avg = (rf + gf + bf) / 3.0;
+    rf = (avg + (rf - avg) * 1.25).clamp(0.0, 1.0);
+    gf = (avg + (gf - avg) * 1.25).clamp(0.0, 1.0);
+    bf = (avg + (bf - avg) * 1.25).clamp(0.0, 1.0);
+
     let luma = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
 
     if is_light {
-        if luma > 0.48 {
-            let scale = 0.44 / luma.max(0.01);
+        if luma > 0.46 {
+            let scale = 0.42 / luma.max(0.01);
             rf *= scale;
             gf *= scale;
             bf *= scale;
         }
     } else if luma < 0.56 {
-        // Lift dark/muted covers so dark-mode accent text & badges stay vibrant and legible
         let lift = (0.60 - luma).clamp(0.0, 0.58);
         rf = (rf + lift * (1.0 - rf)).min(1.0);
         gf = (gf + lift * (1.0 - gf)).min(1.0);
@@ -119,29 +198,77 @@ pub fn tune_accent_for_theme((r, g, b): (u8, u8, u8), is_light: bool) -> (u32, u
     let b8 = (bf * 255.0).round().clamp(0.0, 255.0) as u32;
 
     let accent_rgb = (r8 << 16) | (g8 << 8) | b8;
-    let soft_rgba = (accent_rgb << 8) | if is_light { 0x22 } else { 0x30 };
-    let glow_rgba = (accent_rgb << 8) | if is_light { 0x16 } else { 0x28 };
+    let soft_rgba = (accent_rgb << 8) | if is_light { 0x24 } else { 0x38 };
+    let glow_rgba = (accent_rgb << 8) | if is_light { 0x42 } else { 0x6b };
     (accent_rgb, soft_rgba, glow_rgba)
 }
 
-pub fn get_dominant_color(url: &str) -> Option<(u8, u8, u8)> {
+pub fn get_palette(url: &str) -> Option<((u8, u8, u8), (u8, u8, u8))> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
     }
     let norm = normalize_url_for_native(trimmed);
-    if let Ok(map) = COLOR_MAP.lock() {
-        if let Some(&rgb) = map.get(&norm) {
-            return Some(rgb);
+    if let Ok(map) = PALETTE_MAP.lock() {
+        if let Some(&pal) = map.get(&norm) {
+            return Some(pal);
         }
     }
-    // Extract lazily if cached on disk
     let path = CACHE_MAP.lock().ok()?.get(&norm)?.clone();
-    if let Some(rgb) = extract_vibrant_rgb(&path) {
-        if let Ok(mut map) = COLOR_MAP.lock() {
-            map.insert(norm, rgb);
+    if let Some(pal) = extract_dual_palette(&path) {
+        if let Ok(mut map) = PALETTE_MAP.lock() {
+            map.insert(norm, pal);
         }
-        return Some(rgb);
+        return Some(pal);
+    }
+    None
+}
+
+/// Returns a Gaussian-blurred ambient wallpaper path for `url`, generating it asynchronously if needed.
+pub fn get_or_build_ambient(url: &str, rt: &tokio::runtime::Handle) -> Option<PathBuf> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || !trimmed.starts_with("http") {
+        return None;
+    }
+    let norm = normalize_url_for_native(trimmed);
+    if let Ok(map) = AMBIENT_MAP.lock() {
+        if let Some(p) = map.get(&norm) {
+            return Some(p.clone());
+        }
+    }
+
+    let hash = fnv1a64(&norm);
+    let amb_path = cache_dir().join(format!("{hash:016x}_amb.jpg"));
+    if amb_path.exists() && fs::metadata(&amb_path).is_ok_and(|m| m.len() > 128) {
+        if let Ok(mut map) = AMBIENT_MAP.lock() {
+            map.insert(norm, amb_path.clone());
+        }
+        return Some(amb_path);
+    }
+
+    // Ensure original artwork is fetched first
+    let src_path = get_or_fetch(&norm, rt)?;
+    let should_build = {
+        let mut set = AMBIENT_IN_FLIGHT.lock().ok()?;
+        set.insert(norm.clone())
+    };
+    if should_build {
+        let norm_owned = norm.clone();
+        let amb_owned = amb_path.clone();
+        rt.spawn(async move {
+            let ok = tokio::task::spawn_blocking(move || build_blurred_ambient(&src_path, &amb_owned))
+                .await
+                .unwrap_or(false);
+            if ok {
+                if let Ok(mut map) = AMBIENT_MAP.lock() {
+                    map.insert(norm_owned.clone(), amb_path);
+                }
+                ART_EPOCH.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Ok(mut set) = AMBIENT_IN_FLIGHT.lock() {
+                set.remove(&norm_owned);
+            }
+        });
     }
     None
 }
