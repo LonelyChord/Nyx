@@ -12,6 +12,10 @@ use crate::am_api::{self, LyricLine, TimedWord};
 use crate::amp_compat;
 use crate::art_cache;
 use crate::discord_rpc::{self, DiscordActivityPayload, DiscordRpcState};
+use crate::motion::{
+    bounds_probe, keyed_bounds_probe, lerp_bounds, new_rect_map, new_rect_slot, nyx_spring,
+    AnimTrack, ArtworkFlight, EaseKind, FlightTarget, RectMap, RectSlot,
+};
 use crate::settings::{self, GpuiSettings};
 use crate::win_audio::{self, AudioDeviceInfo};
 use gpui::prelude::FluentBuilder;
@@ -215,6 +219,14 @@ enum InputTarget {
 enum ImmersiveTab {
     Lyrics,
     Queue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SliderKind {
+    DockSeek,
+    DockVol,
+    CinemaSeek,
+    CinemaVol,
 }
 
 #[derive(Clone, Debug)]
@@ -457,10 +469,30 @@ pub struct NyxAppView {
     pre_mute_volume: f64,
     show_remaining_time: bool,
 
-    // 60fps Spring Physics & Visual Effects State
+    // 240Hz Continuity Motion Engine & Shared-Element FLIP State
     last_frame_at: Instant,
+    imm_track: AnimTrack,
+    cinema_track: AnimTrack,
+    cinema_right_collapsed: bool,
+    cinema_collapse_track: AnimTrack,
+    imm_tab_pill_track: AnimTrack,
     imm_anim: f32,
     cinema_anim: f32,
+    cinema_collapse_anim: f32,
+    imm_tab_pill_anim: f32,
+    artwork_flight: Option<ArtworkFlight>,
+    rect_dock_cover: RectSlot,
+    rect_imm_cover: RectSlot,
+    rect_cin_cover: RectSlot,
+    rect_detail_hero: RectSlot,
+    rect_imm_right: RectSlot,
+    rect_cin_right: RectSlot,
+    rect_dock_seek: RectSlot,
+    rect_dock_vol: RectSlot,
+    rect_cin_seek: RectSlot,
+    rect_cin_vol: RectSlot,
+    card_rects: RectMap,
+    dragging_slider: Option<SliderKind>,
     view_anim_start: Instant,
     fluid_phase: f32,
     accent_ink_cur: [f32; 3],
@@ -555,8 +587,28 @@ impl NyxAppView {
             pre_mute_volume: 0.7,
             show_remaining_time: true,
             last_frame_at: now,
+            imm_track: AnimTrack::settled(0.0, now),
+            cinema_track: AnimTrack::settled(0.0, now),
+            cinema_right_collapsed: false,
+            cinema_collapse_track: AnimTrack::settled(0.0, now),
+            imm_tab_pill_track: AnimTrack::settled(0.0, now),
             imm_anim: 0.0,
             cinema_anim: 0.0,
+            cinema_collapse_anim: 0.0,
+            imm_tab_pill_anim: 0.0,
+            artwork_flight: None,
+            rect_dock_cover: new_rect_slot(),
+            rect_imm_cover: new_rect_slot(),
+            rect_cin_cover: new_rect_slot(),
+            rect_detail_hero: new_rect_slot(),
+            rect_imm_right: new_rect_slot(),
+            rect_cin_right: new_rect_slot(),
+            rect_dock_seek: new_rect_slot(),
+            rect_dock_vol: new_rect_slot(),
+            rect_cin_seek: new_rect_slot(),
+            rect_cin_vol: new_rect_slot(),
+            card_rects: new_rect_map(),
+            dragging_slider: None,
             view_anim_start: now,
             fluid_phase: 0.0,
             accent_ink_cur: rgb_u32_to_f32(def_ink),
@@ -674,28 +726,29 @@ impl NyxAppView {
 
         let mut keep_animating = false;
 
-        // 1. Immersive open/close spring
-        let imm_target = if self.immersive_open { 1.0 } else { 0.0 };
-        if (self.imm_anim - imm_target).abs() > 0.003 {
-            let step = 1.0 - (-12.0 * dt).exp();
-            self.imm_anim = lerp_f32(self.imm_anim, imm_target, step);
+        // 1. Continuity Apple-spring tracks (frame-rate independent up to 240Hz+)
+        self.imm_anim = self.imm_track.sample(now);
+        if self.imm_track.is_active(now) {
             keep_animating = true;
-        } else {
-            self.imm_anim = imm_target;
         }
-
-        // 2. Cinema sidebar collapse spring
-        let cin_target = if self.immersive_open && self.cinema_mode {
-            1.0
-        } else {
-            0.0
-        };
-        if (self.cinema_anim - cin_target).abs() > 0.003 {
-            let step = 1.0 - (-11.5 * dt).exp();
-            self.cinema_anim = lerp_f32(self.cinema_anim, cin_target, step);
+        self.cinema_anim = self.cinema_track.sample(now);
+        if self.cinema_track.is_active(now) {
             keep_animating = true;
-        } else {
-            self.cinema_anim = cin_target;
+        }
+        self.cinema_collapse_anim = self.cinema_collapse_track.sample(now);
+        if self.cinema_collapse_track.is_active(now) {
+            keep_animating = true;
+        }
+        self.imm_tab_pill_anim = self.imm_tab_pill_track.sample(now);
+        if self.imm_tab_pill_track.is_active(now) {
+            keep_animating = true;
+        }
+        if let Some(ref flight) = self.artwork_flight {
+            if flight.track.is_active(now) {
+                keep_animating = true;
+            } else {
+                self.artwork_flight = None;
+            }
         }
 
         // 3. View enter transition (360ms)
@@ -840,6 +893,205 @@ impl NyxAppView {
         )
     }
 
+    fn current_art_url(&self) -> String {
+        self.snap
+            .now_playing
+            .as_ref()
+            .map(|tr| {
+                if !tr.artwork.is_empty() {
+                    tr.artwork.clone()
+                } else {
+                    tr.artwork_small.clone()
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    fn current_flight_rect(&self, now: Instant) -> Option<(Bounds<Pixels>, f32)> {
+        let f = self.artwork_flight.as_ref()?;
+        let to_rect = match f.target {
+            FlightTarget::ImmersiveCover => self.rect_imm_cover.get(),
+            FlightTarget::DockCover => self.rect_dock_cover.get(),
+            FlightTarget::CinemaCover => self.rect_cin_cover.get(),
+            FlightTarget::DetailHero => self.rect_detail_hero.get(),
+        }?;
+        let t = f.track.sample(now);
+        Some((lerp_bounds(f.from_rect, to_rect, t), lerp_f32(f.from_radius, f.to_radius, t)))
+    }
+
+    fn set_immersive(&mut self, open: bool) {
+        let now = Instant::now();
+        if open == self.immersive_open && !self.cinema_mode {
+            return;
+        }
+        let art_url = self.current_art_url();
+        if open {
+            if !art_url.is_empty() {
+                if let Some((from_rect, from_r)) = self
+                    .current_flight_rect(now)
+                    .or_else(|| self.rect_dock_cover.get().map(|r| (r, 9.0)))
+                {
+                    let mut track = AnimTrack::settled(0.0, now);
+                    track.set_target(1.0, 0.40, EaseKind::NyxSpring, now);
+                    self.artwork_flight = Some(ArtworkFlight {
+                        from_rect,
+                        from_radius: from_r,
+                        to_radius: 18.0,
+                        artwork_url: art_url,
+                        target: FlightTarget::ImmersiveCover,
+                        track,
+                    });
+                }
+            }
+            self.immersive_open = true;
+            self.cinema_mode = false;
+            self.cinema_track.set_target(0.0, 0.32, EaseKind::NyxSpring, now);
+            self.imm_track.set_target(1.0, 0.38, EaseKind::NyxSpring, now);
+        } else {
+            if !art_url.is_empty() {
+                let src_slot = if self.cinema_mode {
+                    self.rect_cin_cover.get().map(|r| (r, 16.0))
+                } else {
+                    self.rect_imm_cover.get().map(|r| (r, 18.0))
+                };
+                if let Some((from_rect, from_r)) = self.current_flight_rect(now).or(src_slot) {
+                    let mut track = AnimTrack::settled(0.0, now);
+                    track.set_target(1.0, 0.32, EaseKind::NyxSpring, now);
+                    self.artwork_flight = Some(ArtworkFlight {
+                        from_rect,
+                        from_radius: from_r,
+                        to_radius: 9.0,
+                        artwork_url: art_url,
+                        target: FlightTarget::DockCover,
+                        track,
+                    });
+                }
+            }
+            self.immersive_open = false;
+            self.cinema_mode = false;
+            self.cinema_track.set_target(0.0, 0.30, EaseKind::NyxSpring, now);
+            self.imm_track.set_target(0.0, 0.30, EaseKind::NyxSpring, now);
+        }
+    }
+
+    fn set_cinema(&mut self, open: bool) {
+        let now = Instant::now();
+        if open == self.cinema_mode {
+            return;
+        }
+        let art_url = self.current_art_url();
+        if open {
+            self.audio_device = win_audio::get_default_output_device();
+            self.cinema_right_collapsed = false;
+            self.cinema_collapse_track = AnimTrack::settled(0.0, now);
+            self.cinema_collapse_anim = 0.0;
+            if !art_url.is_empty() {
+                let src = if self.immersive_open {
+                    self.rect_imm_cover.get().map(|r| (r, 18.0))
+                } else {
+                    self.rect_dock_cover.get().map(|r| (r, 9.0))
+                };
+                if let Some((from_rect, from_r)) = self.current_flight_rect(now).or(src) {
+                    let mut track = AnimTrack::settled(0.0, now);
+                    track.set_target(1.0, 0.50, EaseKind::NyxSpring, now);
+                    self.artwork_flight = Some(ArtworkFlight {
+                        from_rect,
+                        from_radius: from_r,
+                        to_radius: 16.0,
+                        artwork_url: art_url,
+                        target: FlightTarget::CinemaCover,
+                        track,
+                    });
+                }
+            }
+            self.immersive_open = true;
+            self.imm_track.set_target(1.0, 0.30, EaseKind::NyxSpring, now);
+            self.cinema_mode = true;
+            self.cinema_track.set_target(1.0, 0.50, EaseKind::NyxSpring, now);
+        } else {
+            if !art_url.is_empty() {
+                if let Some((from_rect, from_r)) = self
+                    .current_flight_rect(now)
+                    .or_else(|| self.rect_cin_cover.get().map(|r| (r, 16.0)))
+                {
+                    let mut track = AnimTrack::settled(0.0, now);
+                    track.set_target(1.0, 0.44, EaseKind::NyxSpring, now);
+                    self.artwork_flight = Some(ArtworkFlight {
+                        from_rect,
+                        from_radius: from_r,
+                        to_radius: 18.0,
+                        artwork_url: art_url,
+                        target: FlightTarget::ImmersiveCover,
+                        track,
+                    });
+                }
+            }
+            self.cinema_mode = false;
+            self.cinema_track.set_target(0.0, 0.44, EaseKind::NyxSpring, now);
+        }
+    }
+
+    fn set_immersive_tab(&mut self, tab: ImmersiveTab) {
+        let now = Instant::now();
+        self.immersive_tab = tab;
+        let target = match tab {
+            ImmersiveTab::Lyrics => 0.0,
+            ImmersiveTab::Queue => 1.0,
+        };
+        self.imm_tab_pill_track
+            .set_target(target, 0.32, EaseKind::PillSpring, now);
+    }
+
+    fn toggle_cinema_tab(&mut self, tab: ImmersiveTab) {
+        let now = Instant::now();
+        if !self.cinema_right_collapsed && self.immersive_tab == tab {
+            self.cinema_right_collapsed = true;
+            self.cinema_collapse_track
+                .set_target(1.0, 0.46, EaseKind::NyxSpring, now);
+        } else {
+            self.set_immersive_tab(tab);
+            if self.cinema_right_collapsed {
+                self.cinema_right_collapsed = false;
+                self.cinema_collapse_track
+                    .set_target(0.0, 0.46, EaseKind::NyxSpring, now);
+            }
+        }
+    }
+
+    fn apply_slider_position(&mut self, kind: SliderKind, mouse_x: Pixels) {
+        let slot = match kind {
+            SliderKind::DockSeek => &self.rect_dock_seek,
+            SliderKind::DockVol => &self.rect_dock_vol,
+            SliderKind::CinemaSeek => &self.rect_cin_seek,
+            SliderKind::CinemaVol => &self.rect_cin_vol,
+        };
+        let Some(b) = slot.get() else {
+            return;
+        };
+        let bx: f32 = b.origin.x.into();
+        let bw: f32 = b.size.width.into();
+        let mx: f32 = mouse_x.into();
+        if bw <= 1.0 {
+            return;
+        }
+        let frac = ((mx - bx) / bw).clamp(0.0, 1.0) as f64;
+        match kind {
+            SliderKind::DockSeek | SliderKind::CinemaSeek => {
+                let d = self.snap.duration_sec;
+                if d > 0.0 {
+                    self.manual_lyrics_scroll_until = None;
+                    self.snap.position_sec = d * frac;
+                    self.snap_synced_at = Instant::now();
+                    self.send_control("seek", Some(d * frac));
+                }
+            }
+            SliderKind::DockVol | SliderKind::CinemaVol => {
+                self.snap.volume = frac;
+                self.send_control("volume", Some(frac));
+            }
+        }
+    }
+
     fn navigate_to(&mut self, target: ActiveView) {
         if self.active_view != target {
             self.nav_history.push(self.active_view.clone());
@@ -850,15 +1102,19 @@ impl NyxAppView {
             self.view_anim_start = Instant::now();
             self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
         }
-        self.immersive_open = false;
-        self.cinema_mode = false;
+        if self.immersive_open || self.cinema_mode {
+            self.set_immersive(false);
+        }
         self.input_target = InputTarget::None;
     }
 
     fn navigate_back(&mut self) {
+        if self.cinema_mode {
+            self.set_cinema(false);
+            return;
+        }
         if self.immersive_open {
-            self.immersive_open = false;
-            self.cinema_mode = false;
+            self.set_immersive(false);
             return;
         }
         if let Some(prev) = self.nav_history.pop() {
@@ -993,8 +1249,12 @@ impl NyxAppView {
                     self.loading_text = None;
                 }
                 UiMsg::DetailLoaded(detail) => {
+                    let already_viewing_same = self.active_view == ActiveView::Detail
+                        && self.detail.as_ref().is_some_and(|d| d.id == detail.id);
                     self.detail = Some(detail);
-                    self.navigate_to(ActiveView::Detail);
+                    if !already_viewing_same {
+                        self.navigate_to(ActiveView::Detail);
+                    }
                     self.loading_text = None;
                 }
                 UiMsg::ArtistLoaded(artist) => {
@@ -1193,9 +1453,43 @@ impl NyxAppView {
         });
     }
 
+    fn open_collection_from_card(&mut self, card: CollectionCard, card_key: String) {
+        let is_station = card.col_type == "stations" || card.id.starts_with("ra.");
+        if !is_station {
+            let now = Instant::now();
+            if let Some(from_rect) = self.card_rects.borrow().get(&card_key).copied() {
+                if !card.artwork.is_empty() {
+                    let mut track = AnimTrack::settled(0.0, now);
+                    track.set_target(1.0, 0.40, EaseKind::NyxSpring, now);
+                    self.artwork_flight = Some(ArtworkFlight {
+                        from_rect,
+                        from_radius: 10.0,
+                        to_radius: 16.0,
+                        artwork_url: card.artwork.clone(),
+                        target: FlightTarget::DetailHero,
+                        track,
+                    });
+                }
+            }
+            // Instant Continuity placeholder so Hero artwork & title appear on Frame 1!
+            self.detail = Some(CollectionDetail {
+                id: card.id.clone(),
+                col_type: card.col_type.clone(),
+                name: card.name.clone(),
+                subtitle: card.subtitle.clone(),
+                description: String::new(),
+                artwork: card.artwork.clone(),
+                tracks: Vec::new(),
+            });
+            self.navigate_to(ActiveView::Detail);
+        }
+        self.open_collection(card.col_type, card.id);
+    }
+
     fn open_collection(&mut self, col_type: String, id: String) {
-        self.immersive_open = false;
-        self.cinema_mode = false;
+        if self.immersive_open || self.cinema_mode {
+            self.set_immersive(false);
+        }
         if col_type == "stations" || id.starts_with("ra.") {
             self.show_toast("正在啟動專屬電台…", false);
             let tx = self.tx.clone();
@@ -1631,12 +1925,12 @@ impl NyxAppView {
 
         if key == "escape" {
             if self.cinema_mode {
-                self.cinema_mode = false;
+                self.set_cinema(false);
                 cx.notify();
                 return;
             }
             if self.immersive_open {
-                self.immersive_open = false;
+                self.set_immersive(false);
                 cx.notify();
                 return;
             }
@@ -1658,15 +1952,14 @@ impl NyxAppView {
                 return;
             }
             if key == "l" && !ctrl {
-                self.immersive_open = !self.immersive_open;
-                if !self.immersive_open {
-                    self.cinema_mode = false;
-                }
+                let next = !self.immersive_open;
+                self.set_immersive(next);
                 cx.notify();
                 return;
             }
             if key == "f" && !ctrl && self.immersive_open {
-                self.cinema_mode = !self.cinema_mode;
+                let next = !self.cinema_mode;
+                self.set_cinema(next);
                 cx.notify();
                 return;
             }
@@ -1880,38 +2173,40 @@ impl NyxAppView {
                             .child(img(p).size_full().object_fit(ObjectFit::Cover)),
                     )
                 })
-                // Pure Gaussian BoxShadow Orb 1 (zero hard circle edge)
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(-140.0 + orb1_dx))
-                        .top(px(-140.0 + orb1_dy))
-                        .w(px(220.0))
-                        .h(px(220.0))
-                        .rounded(px(999.0))
-                        .shadow(vec![BoxShadow {
-                            color: rgba(t.accent_glow).into(),
-                            offset: point(px(0.0), px(0.0)),
-                            blur_radius: px(260.0),
-                            spread_radius: px(130.0),
-                        }]),
-                )
-                // Pure Gaussian BoxShadow Orb 2
-                .child(
-                    div()
-                        .absolute()
-                        .right(px(-140.0 + orb2_dx))
-                        .bottom(px(-150.0 + orb2_dy))
-                        .w(px(240.0))
-                        .h(px(240.0))
-                        .rounded(px(999.0))
-                        .shadow(vec![BoxShadow {
-                            color: rgba(t.orb2_glow).into(),
-                            offset: point(px(0.0), px(0.0)),
-                            blur_radius: px(280.0),
-                            spread_radius: px(135.0),
-                        }]),
-                )
+                // Fallback Gaussian BoxShadow Orbs only when no pre-baked ambient wallpaper is active
+                // (avoids two 1M-pixel full-screen blur fragment passes per frame at 240Hz!)
+                .when(self.cur_ambient_path.is_none(), |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(-140.0 + orb1_dx))
+                            .top(px(-140.0 + orb1_dy))
+                            .w(px(220.0))
+                            .h(px(220.0))
+                            .rounded(px(999.0))
+                            .shadow(vec![BoxShadow {
+                                color: rgba(t.accent_glow).into(),
+                                offset: point(px(0.0), px(0.0)),
+                                blur_radius: px(220.0),
+                                spread_radius: px(110.0),
+                            }]),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(-140.0 + orb2_dx))
+                            .bottom(px(-150.0 + orb2_dy))
+                            .w(px(240.0))
+                            .h(px(240.0))
+                            .rounded(px(999.0))
+                            .shadow(vec![BoxShadow {
+                                color: rgba(t.orb2_glow).into(),
+                                offset: point(px(0.0), px(0.0)),
+                                blur_radius: px(230.0),
+                                spread_radius: px(115.0),
+                            }]),
+                    )
+                })
             })
             .child(
                 div().absolute().inset_0().bg(linear_gradient(
@@ -2472,9 +2767,10 @@ impl NyxAppView {
             .flex_wrap()
             .gap(px(18.0))
             .children(cards.iter().enumerate().map(|(i, c)| {
-                let id = c.id.clone();
+                let card_clone = c.clone();
+                let card_key = format!("{section_id}:{i}");
+                let card_key_click = card_key.clone();
                 let id_play = c.id.clone();
-                let ctype = c.col_type.clone();
                 let ctype_play = c.col_type.clone();
                 let is_station = c.col_type == "stations" || c.id.starts_with("ra.");
                 let name = c.name.clone();
@@ -2519,7 +2815,7 @@ impl NyxAppView {
                             }])
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_collection(ctype.clone(), id.clone());
+                        this.open_collection_from_card(card_clone.clone(), card_key_click.clone());
                         cx.notify();
                     }))
                     .child(
@@ -2527,6 +2823,7 @@ impl NyxAppView {
                             .relative()
                             .w(px(154.0))
                             .h(px(154.0))
+                            .child(keyed_bounds_probe(&self.card_rects, card_key))
                             .child(self.artwork_elem(t, &art, 154.0, 10.0))
                             .when(is_station, |el| {
                                 el.child(
@@ -2901,7 +3198,7 @@ impl NyxAppView {
     }
 
     fn render_main_stage(&self, t: ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
-        let view_t = spring_out(self.view_anim_start.elapsed().as_secs_f32() / 0.36);
+        let view_t = nyx_spring(self.view_anim_start.elapsed().as_secs_f32() / 0.36);
         let stage_op = (1.0 - self.imm_anim * 1.35).clamp(0.0, 1.0) * view_t;
         let enter_offset_y = (1.0 - view_t) * 14.0 - self.imm_anim * 10.0;
 
@@ -2920,18 +3217,22 @@ impl NyxAppView {
             .pb(px(124.0))
             .opacity(stage_op);
 
+        let suppress_top_loading =
+            self.active_view == ActiveView::Detail && self.detail.is_some();
         if let Some(ref loading) = self.loading_text {
-            content = content.child(
-                div()
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(11.0))
-                    .bg(rgba(t.accent_soft))
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(t.accent))
-                    .child(loading.clone()),
-            );
+            if !suppress_top_loading {
+                content = content.child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(11.0))
+                        .bg(rgba(t.accent_soft))
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(t.accent))
+                        .child(loading.clone()),
+                );
+            }
         }
 
         match self.active_view {
@@ -3231,6 +3532,11 @@ impl NyxAppView {
                         })
                         .unwrap_or_default();
 
+                    let hide_detail_hero = self
+                        .artwork_flight
+                        .as_ref()
+                        .is_some_and(|f| f.target == FlightTarget::DetailHero);
+
                     content = content
                         .child(
                             div()
@@ -3239,13 +3545,16 @@ impl NyxAppView {
                                 .gap(px(28.0))
                                 .child(
                                     div()
+                                        .relative()
                                         .rounded(px(16.0))
+                                        .opacity(if hide_detail_hero { 0.0 } else { 1.0 })
                                         .shadow(vec![BoxShadow {
                                             color: rgba(t.shadow_color).into(),
                                             offset: point(px(0.0), px(20.0)),
                                             blur_radius: px(46.0),
                                             spread_radius: px(0.0),
                                         }])
+                                        .child(bounds_probe(&self.rect_detail_hero))
                                         .child(self.artwork_elem(t, &d.artwork, 210.0, 16.0)),
                                 )
                                 .child(
@@ -3409,7 +3718,17 @@ impl NyxAppView {
                                         ),
                                 ),
                         )
-                        .child(self.render_track_rows(t, "detail-tracks", &d.tracks, cx));
+                        .child(if d.tracks.is_empty() && self.loading_text.is_some() {
+                            div()
+                                .py(px(24.0))
+                                .text_sm()
+                                .text_color(rgba(t.text_muted))
+                                .child("載入曲目清單中…")
+                                .into_any_element()
+                        } else {
+                            self.render_track_rows(t, "detail-tracks", &d.tracks, cx)
+                                .into_any_element()
+                        });
                 }
             }
             ActiveView::Artist => {
@@ -4375,8 +4694,8 @@ impl NyxAppView {
             }))
     }
 
-    /// Real-time GPU 8-tap Gaussian ring bokeh micro-blur for inactive lyrics, replicating CSS
-    /// `filter: blur(1.4px)` smoothly pulling into razor-sharp focus as `blur_px -> 0.0`.
+    /// 240Hz-optimized GPU 4-tap isotropic diagonal Gaussian bokeh micro-blur for inactive lyrics.
+    /// Delivers creamy out-of-focus depth-of-field while staying well under the 4.16ms/frame budget.
     fn render_bokeh_line_text(
         &self,
         t: ThemeColors,
@@ -4394,13 +4713,10 @@ impl NyxAppView {
                 .child(text);
         }
 
-        let b = blur_px.clamp(0.25, 2.2);
-        let d = b * 0.72;
-        // As blur increases, fade out sharp center and distribute weight smoothly across 8 ring taps
-        let ring_a = lerp_f32(0x28 as f32, 0x36 as f32, (b / 2.0).clamp(0.0, 1.0)) as u8;
-        let diag_a = lerp_f32(0x20 as f32, 0x2c as f32, (b / 2.0).clamp(0.0, 1.0)) as u8;
-        let core_a = lerp_f32(0x64 as f32, 0x16 as f32, ((b - 0.3) / 1.4).clamp(0.0, 1.0)) as u8;
-        let ring_c = rgba(with_alpha(t.text_primary, ring_a));
+        let b = blur_px.clamp(0.28, 2.2);
+        let d = b * 0.78;
+        let diag_a = lerp_f32(0x3a as f32, 0x4c as f32, (b / 2.0).clamp(0.0, 1.0)) as u8;
+        let core_a = lerp_f32(0x6c as f32, 0x10 as f32, ((b - 0.3) / 1.3).clamp(0.0, 1.0)) as u8;
         let diag_c = rgba(with_alpha(t.text_primary, diag_a));
         let core_c = rgba(with_alpha(t.text_primary, core_a));
 
@@ -4412,44 +4728,7 @@ impl NyxAppView {
             .font_weight(FontWeight::BOLD)
             // Layout sizing anchor
             .child(div().opacity(0.0).child(text.clone()))
-            // 4 cardinal taps
-            .child(
-                div()
-                    .absolute()
-                    .top(px(-b))
-                    .left(px(0.0))
-                    .right_0()
-                    .text_color(ring_c)
-                    .child(text.clone()),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(b))
-                    .left(px(0.0))
-                    .right_0()
-                    .text_color(ring_c)
-                    .child(text.clone()),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left(px(-b))
-                    .right(px(b))
-                    .text_color(ring_c)
-                    .child(text.clone()),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left(px(b))
-                    .right(px(-b))
-                    .text_color(ring_c)
-                    .child(text.clone()),
-            )
-            // 4 diagonal taps for creamy isotropic Gaussian bokeh
+            // 4 isotropic diagonal Gaussian taps
             .child(
                 div()
                     .absolute()
@@ -4486,14 +4765,16 @@ impl NyxAppView {
                     .text_color(diag_c)
                     .child(text.clone()),
             )
-            // Soft fading center pass
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .text_color(core_c)
-                    .child(text),
-            )
+            // Soft fading core pass (skipped completely when deeply defocused)
+            .when(core_a > 0x14, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .text_color(core_c)
+                        .child(text),
+                )
+            })
     }
 
     /// Shared Flowing Lyrics & Queue Panel used by both Immersive View (Image 5) and
@@ -4598,7 +4879,10 @@ impl NyxAppView {
 
                             // Mainline behavior: word-synced songs sweep syllable-by-syllable;
                             // line-synced songs render the active line as crisp pure-white bold!
-                            let main_el = if (is_active || focus > 0.25)
+                            // Viewport culling: off-screen lines skip multi-pass bokeh for locked 240Hz!
+                            let main_el = if edge_fade <= 0.005 {
+                                self.render_bokeh_line_text(t, line_text, line_font, 0.0)
+                            } else if (is_active || focus > 0.25)
                                 && self.settings.karaoke_words
                                 && line.words.as_ref().is_some_and(|w| !w.is_empty())
                             {
@@ -4799,9 +5083,16 @@ impl NyxAppView {
         let album = np.map(|tr| tr.album.clone()).unwrap_or_default();
         let art = np.map(|tr| tr.artwork.as_str()).unwrap_or("");
 
-        let cover_sz = lerp_f32(282.0, 328.0, imm_t);
-        let cover_slide_y = (1.0 - imm_t) * 24.0;
-        let right_slide_y = (1.0 - imm_t) * 18.0;
+        let cover_sz = 328.0;
+        let sheet_slide_y = (1.0 - imm_t) * 16.0;
+        let hide_imm_cover = self.artwork_flight.as_ref().is_some_and(|f| {
+            matches!(
+                f.target,
+                FlightTarget::ImmersiveCover | FlightTarget::DockCover | FlightTarget::CinemaCover
+            )
+        });
+        let pill_w: f32 = 84.0;
+        let pill_left = 4.0 + self.imm_tab_pill_anim * (pill_w + 4.0);
 
         div()
             .absolute()
@@ -4816,10 +5107,10 @@ impl NyxAppView {
             .flex()
             .flex_col()
             .px(px(36.0))
-            .pt(px(20.0))
+            .pt(px(20.0 + sheet_slide_y))
             .pb(px(102.0))
             .gap(px(18.0))
-            // Immersive Topbar: Segmented Pill left + Cinema & Collapse circular buttons right
+            // Immersive Topbar: Elastic Sliding Segmented Pill left + Cinema & Collapse right
             .child(
                 div()
                     .flex()
@@ -4827,43 +5118,51 @@ impl NyxAppView {
                     .justify_between()
                     .child(
                         div()
+                            .relative()
                             .flex()
                             .gap(px(4.0))
                             .p(px(4.0))
                             .rounded(px(999.0))
                             .bg(rgba(t.tab_track_bg))
+                            // Fluid Elastic Sliding Active Pill (Continuity Category 07)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(4.0))
+                                    .bottom(px(4.0))
+                                    .left(px(pill_left))
+                                    .w(px(pill_w))
+                                    .rounded(px(999.0))
+                                    .bg(rgba(t.tab_active_bg))
+                                    .when(t.is_light, |el| {
+                                        el.shadow(vec![BoxShadow {
+                                            color: rgba(0x0f172a18).into(),
+                                            offset: point(px(0.0), px(2.0)),
+                                            blur_radius: px(8.0),
+                                            spread_radius: px(0.0),
+                                        }])
+                                    }),
+                            )
                             .child(
                                 div()
                                     .id("imm-tab-lyrics")
-                                    .px(px(16.0))
+                                    .relative()
+                                    .w(px(pill_w))
                                     .py(px(6.0))
                                     .rounded(px(999.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .bg(if self.immersive_tab == ImmersiveTab::Lyrics {
-                                        rgba(t.tab_active_bg)
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .when(
-                                        self.immersive_tab == ImmersiveTab::Lyrics && t.is_light,
-                                        |el| {
-                                            el.shadow(vec![BoxShadow {
-                                                color: rgba(0x0f172a18).into(),
-                                                offset: point(px(0.0), px(2.0)),
-                                                blur_radius: px(8.0),
-                                                spread_radius: px(0.0),
-                                            }])
-                                        },
-                                    )
                                     .text_color(if self.immersive_tab == ImmersiveTab::Lyrics {
                                         rgb(t.text_primary)
                                     } else {
                                         rgba(t.text_secondary)
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.immersive_tab = ImmersiveTab::Lyrics;
+                                        this.set_immersive_tab(ImmersiveTab::Lyrics);
                                         cx.notify();
                                     }))
                                     .child("即時歌詞"),
@@ -4871,35 +5170,23 @@ impl NyxAppView {
                             .child(
                                 div()
                                     .id("imm-tab-queue")
-                                    .px(px(16.0))
+                                    .relative()
+                                    .w(px(pill_w))
                                     .py(px(6.0))
                                     .rounded(px(999.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .bg(if self.immersive_tab == ImmersiveTab::Queue {
-                                        rgba(t.tab_active_bg)
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .when(
-                                        self.immersive_tab == ImmersiveTab::Queue && t.is_light,
-                                        |el| {
-                                            el.shadow(vec![BoxShadow {
-                                                color: rgba(0x0f172a18).into(),
-                                                offset: point(px(0.0), px(2.0)),
-                                                blur_radius: px(8.0),
-                                                spread_radius: px(0.0),
-                                            }])
-                                        },
-                                    )
                                     .text_color(if self.immersive_tab == ImmersiveTab::Queue {
                                         rgb(t.text_primary)
                                     } else {
                                         rgba(t.text_secondary)
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.immersive_tab = ImmersiveTab::Queue;
+                                        this.set_immersive_tab(ImmersiveTab::Queue);
                                         cx.notify();
                                     }))
                                     .child("待播清單"),
@@ -4923,8 +5210,7 @@ impl NyxAppView {
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(rgba(t.hover_wash)))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.audio_device = win_audio::get_default_output_device();
-                                        this.cinema_mode = true;
+                                        this.set_cinema(true);
                                         cx.notify();
                                     }))
                                     .child(icon_svg("icons/expand.svg", 15.0, t.text_primary)),
@@ -4942,8 +5228,7 @@ impl NyxAppView {
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(rgba(t.hover_wash)))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.immersive_open = false;
-                                        this.cinema_mode = false;
+                                        this.set_immersive(false);
                                         cx.notify();
                                     }))
                                     .child(icon_svg("icons/down.svg", 16.0, t.text_primary)),
@@ -4961,14 +5246,15 @@ impl NyxAppView {
                     .child(
                         div()
                             .w(px(cover_sz + 6.0))
-                            .pt(px(cover_slide_y))
                             .flex_shrink_0()
                             .flex()
                             .flex_col()
                             .gap(px(6.0))
                             .child(
                                 div()
+                                    .relative()
                                     .rounded(px(18.0))
+                                    .opacity(if hide_imm_cover { 0.0 } else { 1.0 })
                                     .shadow(vec![
                                         BoxShadow {
                                             color: rgba(t.shadow_color).into(),
@@ -4987,6 +5273,7 @@ impl NyxAppView {
                                             spread_radius: px(2.0),
                                         },
                                     ])
+                                    .child(bounds_probe(&self.rect_imm_cover))
                                     .child(self.artwork_elem(t, art, cover_sz, 18.0)),
                             )
                             .child(
@@ -5099,8 +5386,8 @@ impl NyxAppView {
                             .relative()
                             .flex_1()
                             .h_full()
-                            .pt(px(right_slide_y))
                             .overflow_hidden()
+                            .child(bounds_probe(&self.rect_imm_right))
                             .child(self.render_lyrics_or_queue_panel(t, "imm", false, cx)),
                     ),
             )
@@ -5138,16 +5425,34 @@ impl NyxAppView {
             0.0
         };
         let deck_w: f32 = 396.0;
-        let seek_hits: usize = 64;
         let fill_w = (pct * deck_w).clamp(0.0, deck_w);
         let thumb_x = (fill_w - 6.0).clamp(0.0, deck_w - 12.0);
 
         let vol_w: f32 = 330.0;
-        let vol_hits: usize = 32;
         let vol_pct = self.snap.volume.clamp(0.0, 1.0) as f32;
         let vol_fill_w = (vol_pct * vol_w).clamp(0.0, vol_w);
         let vol_thumb_x = (vol_fill_w - 6.0).clamp(0.0, vol_w - 12.0);
         let is_muted = vol_pct <= 0.01;
+        let hide_cin_cover = self.artwork_flight.as_ref().is_some_and(|f| {
+            matches!(
+                f.target,
+                FlightTarget::CinemaCover | FlightTarget::ImmersiveCover | FlightTarget::DockCover
+            )
+        });
+        let coll = self.cinema_collapse_anim;
+        let right_op = ((1.0 - coll * 1.45).clamp(0.0, 1.0)) * cin_t;
+        let deck_rise_y = (1.0 - cin_t) * 68.0;
+        let (right_flip_dx, right_flip_dy) =
+            if let (Some(from_r), Some(to_r)) = (self.rect_imm_right.get(), self.rect_cin_right.get())
+            {
+                let fx: f32 = from_r.origin.x.into();
+                let fy: f32 = from_r.origin.y.into();
+                let tx: f32 = to_r.origin.x.into();
+                let ty: f32 = to_r.origin.y.into();
+                ((fx - tx) * (1.0 - cin_t), (fy - ty) * (1.0 - cin_t))
+            } else {
+                (0.0, (1.0 - cin_t) * 18.0)
+            };
 
         let dev_icon = if self.audio_device.kind == "headphones" {
             "icons/headphones.svg"
@@ -5209,7 +5514,7 @@ impl NyxAppView {
                                     .justify_center()
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cinema_mode = false;
+                                        this.set_cinema(false);
                                         cx.notify();
                                     }))
                                     .child(
@@ -5245,7 +5550,7 @@ impl NyxAppView {
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(rgba(t.hover_wash)))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cinema_mode = false;
+                                        this.set_cinema(false);
                                         cx.notify();
                                     }))
                                     .child(icon_svg_rgba(
@@ -5332,7 +5637,8 @@ impl NyxAppView {
                             .h_full()
                             .flex()
                             .items_center()
-                            .gap(px(64.0))
+                            .justify_center()
+                            .gap(px(lerp_f32(64.0, 0.0, coll)))
                             .overflow_hidden()
                             // Left Column: Large Artwork + Full Integrated Controls
                             .child(
@@ -5342,10 +5648,12 @@ impl NyxAppView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(13.0))
-                                    // Large Rounded Cover
+                                    // Large Rounded Cover (hidden while 1:1 FLIP flight is active!)
                                     .child(
                                         div()
+                                            .relative()
                                             .rounded(px(16.0))
+                                            .opacity(if hide_cin_cover { 0.0 } else { 1.0 })
                                             .shadow(vec![BoxShadow {
                                                 color: rgba(if t.is_light {
                                                     0x0f172a28
@@ -5357,12 +5665,13 @@ impl NyxAppView {
                                                 blur_radius: px(72.0),
                                                 spread_radius: px(0.0),
                                             }])
+                                            .child(bounds_probe(&self.rect_cin_cover))
                                             .child(self.artwork_elem(t, art, deck_w, 16.0)),
                                     )
-                                    // Meta Row: Title/Artist left + [+] [♡] [...] right
+                                    // Meta Row: Title/Artist left + [+] [♡] [...] right (glides smoothly from dock/imm)
                                     .child(
                                         div()
-                                            .pt(px(6.0))
+                                            .pt(px(6.0 + deck_rise_y * 0.45))
                                             .w_full()
                                             .flex()
                                             .items_center()
@@ -5492,7 +5801,7 @@ impl NyxAppView {
                                                             .hover(move |s| s.bg(rgba(t.hover_wash)))
                                                             .on_click(cx.listener(
                                                                 |this, _, _, cx| {
-                                                                    this.cinema_mode = false;
+                                                                    this.set_cinema(false);
                                                                     cx.notify();
                                                                 },
                                                             ))
@@ -5513,11 +5822,26 @@ impl NyxAppView {
                                             .gap(px(5.0))
                                             .child(
                                                 div()
+                                                    .id("cin-seek-bar")
                                                     .relative()
                                                     .w(px(deck_w))
-                                                    .h(px(14.0))
+                                                    .h(px(16.0))
                                                     .flex()
                                                     .items_center()
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                                            this.dragging_slider =
+                                                                Some(SliderKind::CinemaSeek);
+                                                            this.apply_slider_position(
+                                                                SliderKind::CinemaSeek,
+                                                                ev.position.x,
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(bounds_probe(&self.rect_cin_seek))
                                                     .child(
                                                         div()
                                                             .w_full()
@@ -5537,44 +5861,12 @@ impl NyxAppView {
                                                         div()
                                                             .absolute()
                                                             .left(px(thumb_x))
-                                                            .top(px(1.0))
+                                                            .top(px(2.0))
                                                             .w(px(12.0))
                                                             .h(px(12.0))
                                                             .rounded(px(999.0))
                                                             .bg(rgb(t.play_btn_bg))
                                                             .shadow_sm(),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .absolute()
-                                                            .inset_0()
-                                                            .flex()
-                                                            .children((0..seek_hits).map(|step| {
-                                                                let frac = (step as f64 + 0.5)
-                                                                    / (seek_hits as f64);
-                                                                div()
-                                                                    .id(("cin-seek", step))
-                                                                    .w(px(
-                                                                        deck_w / (seek_hits as f32)
-                                                                    ))
-                                                                    .h_full()
-                                                                    .cursor_pointer()
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            let d = this
-                                                                                .snap
-                                                                                .duration_sec;
-                                                                            if d > 0.0 {
-                                                                                this.manual_lyrics_scroll_until = None;
-                                                                                this.send_control(
-                                                                                    "seek",
-                                                                                    Some(d * frac),
-                                                                                );
-                                                                                cx.notify();
-                                                                            }
-                                                                        },
-                                                                    ))
-                                                            })),
                                                     ),
                                             )
                                             .child(
@@ -5831,11 +6123,26 @@ impl NyxAppView {
                                             )
                                             .child(
                                                 div()
+                                                    .id("cin-vol-bar")
                                                     .relative()
                                                     .w(px(vol_w))
-                                                    .h(px(14.0))
+                                                    .h(px(16.0))
                                                     .flex()
                                                     .items_center()
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                                            this.dragging_slider =
+                                                                Some(SliderKind::CinemaVol);
+                                                            this.apply_slider_position(
+                                                                SliderKind::CinemaVol,
+                                                                ev.position.x,
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(bounds_probe(&self.rect_cin_vol))
                                                     .child(
                                                         div()
                                                             .w_full()
@@ -5855,38 +6162,12 @@ impl NyxAppView {
                                                         div()
                                                             .absolute()
                                                             .left(px(vol_thumb_x))
-                                                            .top(px(1.0))
+                                                            .top(px(2.0))
                                                             .w(px(12.0))
                                                             .h(px(12.0))
                                                             .rounded(px(999.0))
                                                             .bg(rgb(t.play_btn_bg))
                                                             .shadow_sm(),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .absolute()
-                                                            .inset_0()
-                                                            .flex()
-                                                            .children((0..vol_hits).map(|step| {
-                                                                let target_v = (step as f64 + 1.0)
-                                                                    / (vol_hits as f64);
-                                                                div()
-                                                                    .id(("cin-vol", step))
-                                                                    .w(px(
-                                                                        vol_w / (vol_hits as f32)
-                                                                    ))
-                                                                    .h_full()
-                                                                    .cursor_pointer()
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            this.send_control(
-                                                                                "volume",
-                                                                                Some(target_v),
-                                                                            );
-                                                                            cx.notify();
-                                                                        },
-                                                                    ))
-                                                            })),
                                                     ),
                                             )
                                             .child(icon_svg_rgba(
@@ -5941,8 +6222,9 @@ impl NyxAppView {
                                                             .h(px(32.0))
                                                             .rounded(px(9.0))
                                                             .bg(
-                                                                if self.immersive_tab
-                                                                    == ImmersiveTab::Queue
+                                                                if !self.cinema_right_collapsed
+                                                                    && self.immersive_tab
+                                                                        == ImmersiveTab::Queue
                                                                 {
                                                                     rgba(t.tab_active_bg)
                                                                 } else {
@@ -5956,16 +6238,18 @@ impl NyxAppView {
                                                             .hover(move |s| s.bg(rgba(t.hover_wash)))
                                                             .on_click(cx.listener(
                                                                 |this, _, _, cx| {
-                                                                    this.immersive_tab =
-                                                                        ImmersiveTab::Queue;
+                                                                    this.toggle_cinema_tab(
+                                                                        ImmersiveTab::Queue,
+                                                                    );
                                                                     cx.notify();
                                                                 },
                                                             ))
                                                             .child(icon_svg_rgba(
                                                                 "icons/queue.svg",
                                                                 15.0,
-                                                                if self.immersive_tab
-                                                                    == ImmersiveTab::Queue
+                                                                if !self.cinema_right_collapsed
+                                                                    && self.immersive_tab
+                                                                        == ImmersiveTab::Queue
                                                                 {
                                                                     with_alpha(t.text_primary, 0xff)
                                                                 } else {
@@ -5980,8 +6264,9 @@ impl NyxAppView {
                                                             .h(px(32.0))
                                                             .rounded(px(9.0))
                                                             .bg(
-                                                                if self.immersive_tab
-                                                                    == ImmersiveTab::Lyrics
+                                                                if !self.cinema_right_collapsed
+                                                                    && self.immersive_tab
+                                                                        == ImmersiveTab::Lyrics
                                                                 {
                                                                     rgba(t.tab_active_bg)
                                                                 } else {
@@ -5995,16 +6280,18 @@ impl NyxAppView {
                                                             .hover(move |s| s.bg(rgba(t.hover_wash)))
                                                             .on_click(cx.listener(
                                                                 |this, _, _, cx| {
-                                                                    this.immersive_tab =
-                                                                        ImmersiveTab::Lyrics;
+                                                                    this.toggle_cinema_tab(
+                                                                        ImmersiveTab::Lyrics,
+                                                                    );
                                                                     cx.notify();
                                                                 },
                                                             ))
                                                             .child(icon_svg_rgba(
                                                                 "icons/lyrics.svg",
                                                                 15.0,
-                                                                if self.immersive_tab
-                                                                    == ImmersiveTab::Lyrics
+                                                                if !self.cinema_right_collapsed
+                                                                    && self.immersive_tab
+                                                                        == ImmersiveTab::Lyrics
                                                                 {
                                                                     with_alpha(t.text_primary, 0xff)
                                                                 } else {
@@ -6015,15 +6302,23 @@ impl NyxAppView {
                                             ),
                                     ),
                             )
-                            // Right Column: Full-Height Flowing Lyrics / Queue
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex_1()
-                                    .h_full()
-                                    .overflow_hidden()
-                                    .child(self.render_lyrics_or_queue_panel(t, "cin", true, cx)),
-                            ),
+                            // Right Column: Full-Height Flowing Lyrics / Queue (FLIP glide + collapsible)
+                            .when(coll < 0.99, |el| {
+                                el.child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .h_full()
+                                        .opacity(right_op)
+                                        .pl(px((right_flip_dx + coll * 28.0).max(-60.0)))
+                                        .pt(px(right_flip_dy.max(0.0)))
+                                        .overflow_hidden()
+                                        .child(bounds_probe(&self.rect_cin_right))
+                                        .child(
+                                            self.render_lyrics_or_queue_panel(t, "cin", true, cx),
+                                        ),
+                                )
+                            }),
                     ),
             )
     }
@@ -6066,16 +6361,18 @@ impl NyxAppView {
             0.0
         };
         let bar_w: f32 = 340.0;
-        let seek_hits: usize = 60;
         let fill_w = (pct * bar_w).clamp(0.0, bar_w);
         let thumb_x = (fill_w - 5.5).clamp(0.0, bar_w - 11.0);
 
         let vol_w: f32 = 84.0;
-        let vol_hits: usize = 24;
         let vol_pct = self.snap.volume.clamp(0.0, 1.0) as f32;
         let vol_fill_w = (vol_pct * vol_w).clamp(0.0, vol_w);
         let vol_thumb_x = (vol_fill_w - 5.5).clamp(0.0, vol_w - 11.0);
         let is_muted = vol_pct <= 0.01;
+        let hide_dock_cover = self
+            .artwork_flight
+            .as_ref()
+            .is_some_and(|f| f.target == FlightTarget::DockCover);
 
         let amb_sheen_path = self.cur_ambient_path.clone();
 
@@ -6158,14 +6455,15 @@ impl NyxAppView {
                             .child(
                                 div()
                                     .id("dock-art-btn")
+                                    .relative()
+                                    .opacity(if hide_dock_cover { 0.0 } else { 1.0 })
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.immersive_open = !this.immersive_open;
-                                        if !this.immersive_open {
-                                            this.cinema_mode = false;
-                                        }
+                                        let next = !this.immersive_open;
+                                        this.set_immersive(next);
                                         cx.notify();
                                     }))
+                                    .child(bounds_probe(&self.rect_dock_cover))
                                     .child(self.artwork_elem(t, art, 44.0, 9.0)),
                             )
                             .child(
@@ -6187,10 +6485,8 @@ impl NyxAppView {
                                             .overflow_hidden()
                                             .text_ellipsis()
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.immersive_open = !this.immersive_open;
-                                                if !this.immersive_open {
-                                                    this.cinema_mode = false;
-                                                }
+                                                let next = !this.immersive_open;
+                                                this.set_immersive(next);
                                                 cx.notify();
                                             }))
                                             .child(title),
@@ -6366,11 +6662,26 @@ impl NyxAppView {
                                     )
                                     .child(
                                         div()
+                                            .id("dock-seek-bar")
                                             .relative()
                                             .w(px(bar_w))
-                                            .h(px(14.0))
+                                            .h(px(16.0))
                                             .flex()
                                             .items_center()
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                                    this.dragging_slider =
+                                                        Some(SliderKind::DockSeek);
+                                                    this.apply_slider_position(
+                                                        SliderKind::DockSeek,
+                                                        ev.position.x,
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(bounds_probe(&self.rect_dock_seek))
                                             .child(
                                                 div()
                                                     .w_full()
@@ -6390,7 +6701,7 @@ impl NyxAppView {
                                                 div()
                                                     .absolute()
                                                     .left(px(thumb_x))
-                                                    .top(px(1.5))
+                                                    .top(px(2.5))
                                                     .w(px(11.0))
                                                     .h(px(11.0))
                                                     .rounded(px(999.0))
@@ -6401,34 +6712,6 @@ impl NyxAppView {
                                                         blur_radius: px(5.0),
                                                         spread_radius: px(0.0),
                                                     }]),
-                                            )
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .inset_0()
-                                                    .flex()
-                                                    .children((0..seek_hits).map(|step| {
-                                                        let frac = (step as f64 + 0.5)
-                                                            / (seek_hits as f64);
-                                                        div()
-                                                            .id(("seek-z", step))
-                                                            .w(px(bar_w / (seek_hits as f32)))
-                                                            .h_full()
-                                                            .cursor_pointer()
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    let d = this.snap.duration_sec;
-                                                                    if d > 0.0 {
-                                                                        this.manual_lyrics_scroll_until = None;
-                                                                        this.send_control(
-                                                                            "seek",
-                                                                            Some(d * frac),
-                                                                        );
-                                                                        cx.notify();
-                                                                    }
-                                                                },
-                                                            ))
-                                                    })),
                                             ),
                                     )
                                     .child(
@@ -6513,11 +6796,12 @@ impl NyxAppView {
                                         if this.immersive_open
                                             && this.immersive_tab == ImmersiveTab::Lyrics
                                         {
-                                            this.immersive_open = false;
-                                            this.cinema_mode = false;
+                                            this.set_immersive(false);
                                         } else {
-                                            this.immersive_tab = ImmersiveTab::Lyrics;
-                                            this.immersive_open = true;
+                                            this.set_immersive_tab(ImmersiveTab::Lyrics);
+                                            if !this.immersive_open {
+                                                this.set_immersive(true);
+                                            }
                                         }
                                         cx.notify();
                                     }))
@@ -6555,11 +6839,12 @@ impl NyxAppView {
                                         if this.immersive_open
                                             && this.immersive_tab == ImmersiveTab::Queue
                                         {
-                                            this.immersive_open = false;
-                                            this.cinema_mode = false;
+                                            this.set_immersive(false);
                                         } else {
-                                            this.immersive_tab = ImmersiveTab::Queue;
-                                            this.immersive_open = true;
+                                            this.set_immersive_tab(ImmersiveTab::Queue);
+                                            if !this.immersive_open {
+                                                this.set_immersive(true);
+                                            }
                                         }
                                         cx.notify();
                                     }))
@@ -6608,11 +6893,25 @@ impl NyxAppView {
                             )
                             .child(
                                 div()
+                                    .id("dock-vol-bar")
                                     .relative()
                                     .w(px(vol_w))
-                                    .h(px(14.0))
+                                    .h(px(16.0))
                                     .flex()
                                     .items_center()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                            this.dragging_slider = Some(SliderKind::DockVol);
+                                            this.apply_slider_position(
+                                                SliderKind::DockVol,
+                                                ev.position.x,
+                                            );
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(bounds_probe(&self.rect_dock_vol))
                                     .child(
                                         div()
                                             .w_full()
@@ -6632,40 +6931,57 @@ impl NyxAppView {
                                         div()
                                             .absolute()
                                             .left(px(vol_thumb_x))
-                                            .top(px(1.5))
+                                            .top(px(2.5))
                                             .w(px(11.0))
                                             .h(px(11.0))
                                             .rounded(px(999.0))
                                             .bg(rgb(t.play_btn_bg))
                                             .shadow_sm(),
-                                    )
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .inset_0()
-                                            .flex()
-                                            .children((0..vol_hits).map(|step| {
-                                                let target_v =
-                                                    (step as f64 + 1.0) / (vol_hits as f64);
-                                                div()
-                                                    .id(("vol-z", step))
-                                                    .w(px(vol_w / (vol_hits as f32)))
-                                                    .h_full()
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.send_control(
-                                                                "volume",
-                                                                Some(target_v),
-                                                            );
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                            })),
                                     ),
                             ),
                     ),
             )
+    }
+
+    /// Top-level 1:1 Shared-Element FLIP Flying Artwork Layer (Continuity Motion Engine).
+    /// Morphs position, size, corner radius, and elevation shadow seamlessly across page/shell boundaries!
+    fn render_artwork_flight(&self, t: ThemeColors) -> Option<Div> {
+        let now = Instant::now();
+        let f = self.artwork_flight.as_ref()?;
+        let to_rect = match f.target {
+            FlightTarget::ImmersiveCover => self.rect_imm_cover.get(),
+            FlightTarget::DockCover => self.rect_dock_cover.get(),
+            FlightTarget::CinemaCover => self.rect_cin_cover.get(),
+            FlightTarget::DetailHero => self.rect_detail_hero.get(),
+        }?;
+        let prog = f.track.sample(now);
+        let cur = lerp_bounds(f.from_rect, to_rect, prog);
+        let cur_r = lerp_f32(f.from_radius, f.to_radius, prog);
+        let cur_w: f32 = cur.size.width.into();
+        let cur_h: f32 = cur.size.height.into();
+        let shadow_scale = (cur_w / 320.0).clamp(0.25, 1.25);
+
+        Some(
+            div()
+                .absolute()
+                .left(cur.origin.x)
+                .top(cur.origin.y)
+                .w(px(cur_w))
+                .h(px(cur_h))
+                .rounded(px(cur_r))
+                .overflow_hidden()
+                .bg(rgba(t.surface_card_hover))
+                .shadow(vec![BoxShadow {
+                    color: rgba(t.shadow_color).into(),
+                    offset: point(px(0.0), px(22.0 * shadow_scale)),
+                    blur_radius: px(54.0 * shadow_scale),
+                    spread_radius: px(0.0),
+                }])
+                .when_some(
+                    art_cache::get_or_fetch(&f.artwork_url, &self.rt),
+                    |el, path| el.child(img(path).size_full().object_fit(ObjectFit::Cover)),
+                ),
+        )
     }
 }
 
@@ -6693,7 +7009,7 @@ impl Render for NyxAppView {
 
         let toast_el = self.toast.clone().map(|(msg, is_err, started, until)| {
             let now = Instant::now();
-            let enter = spring_out(now.duration_since(started).as_secs_f32() / 0.28);
+            let enter = nyx_spring(now.duration_since(started).as_secs_f32() / 0.28);
             let exit = (until.saturating_duration_since(now).as_secs_f32() / 0.28).clamp(0.0, 1.0);
             let op = enter.min(exit);
             let slide_y = (1.0 - enter) * -10.0;
@@ -6724,6 +7040,22 @@ impl Render for NyxAppView {
         div()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some(kind) = this.dragging_slider {
+                    if ev.dragging() {
+                        this.apply_slider_position(kind, ev.position.x);
+                        cx.notify();
+                    } else {
+                        this.dragging_slider = None;
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.dragging_slider = None;
+                }),
+            )
             .font_family("Segoe UI Variable Text")
             .relative()
             .size_full()
@@ -6864,6 +7196,8 @@ impl Render for NyxAppView {
             .when(self.cinema_anim > 0.005, |el| {
                 el.child(self.render_cinema_overlay(t, cx))
             })
+            // Layer 3: 1:1 Shared-Element FLIP Flying Artwork Overlay (crosses all shell boundaries!)
+            .when_some(self.render_artwork_flight(t), |el, fl| el.child(fl))
             .when_some(toast_el, |el, toast| el.child(toast))
     }
 }

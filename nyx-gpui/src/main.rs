@@ -14,8 +14,16 @@ mod discord_rpc;
 mod app_view;
 mod art_cache;
 mod icons;
+mod motion;
 mod settings;
 mod win_audio;
+
+#[cfg(target_os = "windows")]
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(u_period: u32) -> u32;
+    fn timeEndPeriod(u_period: u32) -> u32;
+}
 
 use app_view::NyxAppView;
 use discord_rpc::DiscordRpcState;
@@ -30,6 +38,13 @@ fn app_data_dir() -> PathBuf {
 }
 
 fn main() {
+    // Set Windows multimedia timer granularity to 1ms so high-refresh displays (120/144/240Hz)
+    // never snap back to Windows's default 15.6ms (60Hz) sleep quantum inside VSyncProvider.
+    #[cfg(target_os = "windows")]
+    unsafe {
+        timeBeginPeriod(1);
+    }
+
     // Initialize DCOM security BEFORE GPUI/DirectX/COM initializes so MSIX AppContainer
     // `AMPLibraryAgent.exe` can deliver reverse `IPlaybackEventDelegate` callbacks.
     let _ = am_agent::init_process_com_security();
@@ -73,4 +88,9 @@ fn main() {
     rpc.shutdown();
     am_agent::disconnect();
     drop(tokio_rt);
+
+    #[cfg(target_os = "windows")]
+    unsafe {
+        timeEndPeriod(1);
+    }
 }
