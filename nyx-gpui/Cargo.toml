@@ -9,6 +9,7 @@ embed-resource = "3.0"
 
 [dependencies]
 gpui = "0.2.2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", features = ["json", "gzip", "brotli", "http2", "native-tls-alpn"] }

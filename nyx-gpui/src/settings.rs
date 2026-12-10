@@ -1,0 +1,68 @@
+// Persistent settings for Nyx GPUI stored in %APPDATA%\com.bocchi.applemusic.custom\gpui_settings.json.
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuiSettings {
+    #[serde(default)]
+    pub light_theme: bool,
+    #[serde(default = "default_true")]
+    pub dynamic_accent: bool,
+    #[serde(default = "default_true")]
+    pub ambient_glow: bool,
+    #[serde(default = "default_true")]
+    pub karaoke_words: bool,
+    #[serde(default = "default_true")]
+    pub discord_rpc: bool,
+    #[serde(default = "default_lyrics_size")]
+    pub lyrics_size: f32,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_lyrics_size() -> f32 {
+    28.0
+}
+
+impl Default for GpuiSettings {
+    fn default() -> Self {
+        Self {
+            light_theme: false,
+            dynamic_accent: true,
+            ambient_glow: true,
+            karaoke_words: true,
+            discord_rpc: true,
+            lyrics_size: 28.0,
+        }
+    }
+}
+
+fn settings_path() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(|p| PathBuf::from(p).join("com.bocchi.applemusic.custom"))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("gpui_settings.json")
+}
+
+pub fn load_settings() -> GpuiSettings {
+    let path = settings_path();
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<GpuiSettings>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_settings(s: &GpuiSettings) {
+    let path = settings_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(s) {
+        let _ = fs::write(&path, json);
+    }
+}

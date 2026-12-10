@@ -8,13 +8,19 @@ mod amp_compat;
 mod am_agent;
 #[path = "../../src-tauri/src/am_api.rs"]
 mod am_api;
+#[path = "../../src-tauri/src/discord_rpc.rs"]
+mod discord_rpc;
 
 mod app_view;
 mod art_cache;
+mod icons;
+mod settings;
 
 use app_view::NyxAppView;
+use discord_rpc::DiscordRpcState;
 use gpui::*;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 fn app_data_dir() -> PathBuf {
     std::env::var_os("APPDATA")
@@ -36,28 +42,34 @@ fn main() {
         .expect("tokio runtime");
     let rt_handle = tokio_rt.handle().clone();
 
-    Application::new().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1260.0), px(820.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(940.0), px(620.0))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Nyx".into()),
-                appears_transparent: true,
+    let rpc = Arc::new(DiscordRpcState::spawn());
+    let rpc_for_app = rpc.clone();
+
+    Application::new()
+        .with_assets(icons::NyxAssets)
+        .run(move |cx: &mut App| {
+            let bounds = Bounds::centered(None, size(px(1280.0), px(840.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(940.0), px(620.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Nyx".into()),
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
+                window_decorations: Some(WindowDecorations::Client),
                 ..Default::default()
-            }),
-            window_decorations: Some(WindowDecorations::Client),
-            ..Default::default()
-        };
+            };
 
-        let handle_for_view = rt_handle.clone();
-        let _ = cx.open_window(options, move |window, cx| {
-            let view = cx.new(|cx| NyxAppView::new(handle_for_view, window, cx));
-            view
+            let handle_for_view = rt_handle.clone();
+            let rpc_for_view = rpc_for_app.clone();
+            let _ = cx.open_window(options, move |window, cx| {
+                cx.new(|cx| NyxAppView::new(handle_for_view, rpc_for_view, window, cx))
+            });
+            cx.activate(true);
         });
-        cx.activate(true);
-    });
 
+    rpc.shutdown();
     am_agent::disconnect();
     drop(tokio_rt);
 }
