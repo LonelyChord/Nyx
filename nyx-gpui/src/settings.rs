@@ -21,6 +21,10 @@ pub struct GpuiSettings {
     pub discord_rpc: bool,
     #[serde(default = "default_lyrics_size")]
     pub lyrics_size: f32,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar_url: String,
 }
 
 fn default_true() -> bool {
@@ -41,6 +45,8 @@ impl Default for GpuiSettings {
             karaoke_words: true,
             discord_rpc: true,
             lyrics_size: 28.0,
+            display_name: String::new(),
+            avatar_url: String::new(),
         }
     }
 }

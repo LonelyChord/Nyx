@@ -13,6 +13,7 @@ use crate::amp_compat;
 use crate::art_cache;
 use crate::discord_rpc::{self, DiscordActivityPayload, DiscordRpcState};
 use crate::settings::{self, GpuiSettings};
+use crate::win_audio::{self, AudioDeviceInfo};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use serde_json::{json, Value};
@@ -22,7 +23,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const GREEN_OK: u32 = 0x30d158;
-const AMBER_WARN: u32 = 0xff9f0a;
 const RED_ERR: u32 = 0xf43f5e;
 const HEART_PINK: u32 = 0xfb7185;
 
@@ -64,11 +64,9 @@ struct ThemeColors {
     glass_top: u32,
     glass_bot: u32,
     glass_border: u32,
-    glass_rim: u32,
     capsule_top: u32,
     capsule_bot: u32,
     capsule_border: u32,
-    capsule_rim: u32,
     imm_top: u32,
     imm_bot: u32,
     tab_track_bg: u32,
@@ -108,11 +106,9 @@ fn build_theme(is_light: bool, accent_ink: u32, accent_solid: u32, orb2_rgb: u32
             glass_top: 0xffffffda,
             glass_bot: 0xf7f9fec4,
             glass_border: 0xffffffd4,
-            glass_rim: 0xfffffff8,
             capsule_top: 0xfffffff4,
-            capsule_bot: 0xf6f8feea,
-            capsule_border: 0x0f172a1c,
-            capsule_rim: 0xffffffff,
+            capsule_bot: 0xf4f6fcf8,
+            capsule_border: 0x0f172a1e,
             imm_top: 0xffffffcc,
             imm_bot: 0xf6f8fed4,
             tab_track_bg: 0x0f172a12,
@@ -146,11 +142,9 @@ fn build_theme(is_light: bool, accent_ink: u32, accent_solid: u32, orb2_rgb: u32
             glass_top: 0xffffff13,
             glass_bot: 0x1212147c,
             glass_border: 0xffffff22,
-            glass_rim: 0xffffff38,
-            capsule_top: 0xffffff1c,
-            capsule_bot: 0x141416a6,
-            capsule_border: 0xffffff2c,
-            capsule_rim: 0xffffff3e,
+            capsule_top: 0x1d1d22eb,
+            capsule_bot: 0x101014f7,
+            capsule_border: 0xffffff28,
             imm_top: 0x0e0e106a,
             imm_bot: 0x0b0b0d86,
             tab_track_bg: 0xffffff16,
@@ -213,6 +207,8 @@ enum InputTarget {
     None,
     Search,
     Token,
+    DisplayName,
+    AvatarUrl,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,6 +415,9 @@ pub struct NyxAppView {
     input_target: InputTarget,
     search_query: String,
     token_input: String,
+    display_name_input: String,
+    avatar_url_input: String,
+    audio_device: AudioDeviceInfo,
     loading_text: Option<String>,
 
     // Data
@@ -498,6 +497,9 @@ impl NyxAppView {
         let install = amp_compat::detect_install_info(None);
         let snap = am_agent::get_snapshot();
         let loaded_settings = settings::load_settings();
+        let init_display_name = loaded_settings.display_name.clone();
+        let init_avatar_url = loaded_settings.avatar_url.clone();
+        let audio_device = win_audio::get_default_output_device();
         let def_ink = if loaded_settings.light_theme {
             0x4338ca
         } else {
@@ -518,6 +520,9 @@ impl NyxAppView {
             input_target: InputTarget::None,
             search_query: String::new(),
             token_input: String::new(),
+            display_name_input: init_display_name,
+            avatar_url_input: init_avatar_url,
+            audio_device,
             loading_text: Some("正在從 Apple Music 同步曲庫…".to_string()),
             shelves: Vec::new(),
             top_albums: Vec::new(),
@@ -1673,6 +1678,8 @@ impl NyxAppView {
                 match self.input_target {
                     InputTarget::Search => self.search_query.push_str(clip.trim()),
                     InputTarget::Token => self.token_input.push_str(clip.trim()),
+                    InputTarget::DisplayName => self.display_name_input.push_str(clip.trim()),
+                    InputTarget::AvatarUrl => self.avatar_url_input.push_str(clip.trim()),
                     InputTarget::None => {}
                 }
                 cx.notify();
@@ -1689,6 +1696,12 @@ impl NyxAppView {
                     InputTarget::Token => {
                         self.token_input.pop();
                     }
+                    InputTarget::DisplayName => {
+                        self.display_name_input.pop();
+                    }
+                    InputTarget::AvatarUrl => {
+                        self.avatar_url_input.pop();
+                    }
                     InputTarget::None => {}
                 }
                 cx.notify();
@@ -1697,6 +1710,9 @@ impl NyxAppView {
                 match self.input_target {
                     InputTarget::Search => self.run_search(),
                     InputTarget::Token => self.save_token(),
+                    InputTarget::DisplayName | InputTarget::AvatarUrl => {
+                        self.save_profile_settings();
+                    }
                     InputTarget::None => {}
                 }
                 cx.notify();
@@ -1708,6 +1724,8 @@ impl NyxAppView {
                             match self.input_target {
                                 InputTarget::Search => self.search_query.push_str(ch),
                                 InputTarget::Token => self.token_input.push_str(ch),
+                                InputTarget::DisplayName => self.display_name_input.push_str(ch),
+                                InputTarget::AvatarUrl => self.avatar_url_input.push_str(ch),
                                 InputTarget::None => {}
                             }
                             cx.notify();
@@ -1715,6 +1733,38 @@ impl NyxAppView {
                     }
                 }
             }
+        }
+    }
+
+    fn save_profile_settings(&mut self) {
+        self.settings.display_name = self.display_name_input.trim().to_string();
+        self.settings.avatar_url = self
+            .avatar_url_input
+            .trim()
+            .trim_matches('"')
+            .to_string();
+        self.save_settings_now();
+        self.input_target = InputTarget::None;
+        self.show_toast("已儲存個人顯示名稱與頭像", false);
+    }
+
+    fn resolve_avatar_path(&self, auth_avatar: &str) -> Option<PathBuf> {
+        let src = if !self.settings.avatar_url.trim().is_empty() {
+            self.settings.avatar_url.trim()
+        } else {
+            auth_avatar.trim()
+        };
+        if src.is_empty() {
+            return None;
+        }
+        if src.starts_with("http://") || src.starts_with("https://") {
+            return art_cache::get_or_fetch(src, &self.rt);
+        }
+        let p = PathBuf::from(src);
+        if p.exists() {
+            Some(p)
+        } else {
+            None
         }
     }
 
@@ -1778,10 +1828,27 @@ impl NyxAppView {
 
         let fade_raw = self.ambient_fade_start.elapsed().as_secs_f32() / 0.70;
         let fade_t = spring_out(fade_raw);
-        let base_img_op = if t.is_light { 0.86 } else { 0.96 };
+        let cin = self.cinema_anim;
+        let base_img_op = if t.is_light {
+            lerp_f32(0.86, 0.76, cin)
+        } else {
+            lerp_f32(0.92, 1.0, cin)
+        };
 
-        let vig_top = if t.is_light { 0xffffff32 } else { 0x0a0b1022 };
-        let vig_bot = if t.is_light { 0xf5f7fd52 } else { 0x0a0b106c };
+        let vig_top = if t.is_light {
+            0xffffff32
+        } else if cin > 0.5 {
+            0x0a0b1016
+        } else {
+            0x0a0b1024
+        };
+        let vig_bot = if t.is_light {
+            0xf5f7fd52
+        } else if cin > 0.5 {
+            0x0a0b103c
+        } else {
+            0x0a0b106c
+        };
 
         div()
             .absolute()
@@ -1859,13 +1926,21 @@ impl NyxAppView {
     fn render_sidebar(&self, t: ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
         let auth = am_api::get_auth_snapshot();
         let authed = !auth.user_token.trim().is_empty();
-        let user_label = if !auth.user_name.is_empty() {
+        let user_label = if !self.settings.display_name.trim().is_empty() {
+            self.settings.display_name.trim().to_string()
+        } else if !auth.user_name.is_empty() {
             auth.user_name.clone()
         } else if authed {
-            format!("Apple Music ({})", auth.storefront.to_uppercase())
+            "Apple Music".to_string()
         } else {
-            "Nyx".to_string()
+            "尚未登入".to_string()
         };
+        let avatar_path = self.resolve_avatar_path(&auth.user_avatar);
+        let user_initial = user_label
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "N".to_string());
 
         let cin = self.cinema_anim;
         let sb_width = 238.0 * (1.0 - cin);
@@ -2172,15 +2247,15 @@ impl NyxAppView {
                         )
                     }),
             )
-            // Bottom Floating Glass User Pill with 1px top specular rim
+            // Bottom Floating Glass User Pill (compact single-line matching mainline `.user-pill`)
             .child(
                 div().w(px(238.0)).px(px(12.0)).pb(px(12.0)).pt(px(8.0)).child(
                     div()
                         .id("sidebar-user-pill")
                         .relative()
                         .w_full()
-                        .px(px(11.0))
-                        .py(px(9.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
                         .rounded(px(14.0))
                         .overflow_hidden()
                         .bg(linear_gradient(
@@ -2205,15 +2280,22 @@ impl NyxAppView {
                             this.navigate_to(ActiveView::Settings);
                             cx.notify();
                         }))
-                        // Top 1px specular glass rim
+                        // Subtle inner top gloss (smoothly clipped by rounded corners)
                         .child(
                             div()
                                 .absolute()
                                 .top_0()
-                                .left(px(12.0))
-                                .right(px(12.0))
-                                .h(px(1.0))
-                                .bg(rgba(t.capsule_rim)),
+                                .left_0()
+                                .right_0()
+                                .h(px(18.0))
+                                .bg(linear_gradient(
+                                    180.0,
+                                    linear_color_stop(
+                                        rgba(if t.is_light { 0xffffff40 } else { 0xffffff12 }),
+                                        0.0,
+                                    ),
+                                    linear_color_stop(rgba(0x00000000), 1.0),
+                                )),
                         )
                         .child(
                             div()
@@ -2221,58 +2303,35 @@ impl NyxAppView {
                                 .w(px(30.0))
                                 .h(px(30.0))
                                 .rounded(px(999.0))
-                                .bg(rgba(t.accent_soft))
+                                .overflow_hidden()
+                                .bg(rgba(if t.is_light { 0x0f172a14 } else { 0xffffff1a }))
                                 .border_1()
                                 .border_color(rgba(t.border_bright))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .flex_shrink_0()
-                                .child(icon_svg("icons/user.svg", 15.0, t.accent))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .right(px(-1.0))
-                                        .bottom(px(-1.0))
-                                        .w(px(8.0))
-                                        .h(px(8.0))
-                                        .rounded(px(999.0))
-                                        .bg(if authed {
-                                            rgb(GREEN_OK)
-                                        } else {
-                                            rgb(AMBER_WARN)
-                                        }),
-                                ),
+                                .when_some(avatar_path, |el, p| {
+                                    el.child(img(p).size_full().object_fit(ObjectFit::Cover))
+                                })
+                                .when(self.resolve_avatar_path(&auth.user_avatar).is_none(), |el| {
+                                    el.text_size(px(13.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(t.text_primary))
+                                        .child(user_initial)
+                                }),
                         )
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
                                 .flex_1()
+                                .min_w_0()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text_primary))
+                                .whitespace_nowrap()
                                 .overflow_hidden()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(t.text_primary))
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .child(user_label),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgba(t.text_muted))
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .child(if self.snap.connected {
-                                            "AMPLibraryAgent 已連線"
-                                        } else {
-                                            "原生無損引擎就緒"
-                                        }),
-                                ),
+                                .text_ellipsis()
+                                .child(user_label),
                         ),
                 ),
             )
@@ -2417,8 +2476,13 @@ impl NyxAppView {
                 let id_play = c.id.clone();
                 let ctype = c.col_type.clone();
                 let ctype_play = c.col_type.clone();
+                let is_station = c.col_type == "stations" || c.id.starts_with("ra.");
                 let name = c.name.clone();
-                let sub = c.subtitle.clone();
+                let sub = if c.subtitle.trim().is_empty() && is_station {
+                    "Apple Music 電台".to_string()
+                } else {
+                    c.subtitle.clone()
+                };
                 let art = c.artwork.clone();
                 let grp_name: SharedString = format!("card-{section_id}-{i}").into();
                 let grp_hover = grp_name.clone();
@@ -2464,6 +2528,31 @@ impl NyxAppView {
                             .w(px(154.0))
                             .h(px(154.0))
                             .child(self.artwork_elem(t, &art, 154.0, 10.0))
+                            .when(is_station, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(8.0))
+                                        .top(px(8.0))
+                                        .px(px(7.0))
+                                        .py(px(3.0))
+                                        .rounded(px(999.0))
+                                        .bg(rgba(0x10121ac4))
+                                        .border_1()
+                                        .border_color(rgba(0xffffff2a))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(icon_svg("icons/radio.svg", 11.0, 0xffffff))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xffffff))
+                                                .child("電台"),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .id((section_id, i * 2 + 1))
@@ -2498,12 +2587,14 @@ impl NyxAppView {
                     )
                     .child(
                         div()
+                            .w(px(154.0))
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
                             .overflow_hidden()
                             .child(
                                 div()
+                                    .w(px(154.0))
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(t.text_primary))
@@ -2514,6 +2605,7 @@ impl NyxAppView {
                             )
                             .child(
                                 div()
+                                    .w(px(154.0))
                                     .text_xs()
                                     .text_color(rgba(t.text_secondary))
                                     .whitespace_nowrap()
@@ -3505,6 +3597,28 @@ impl NyxAppView {
                 };
 
                 let lyr_sz = self.settings.lyrics_size.round() as i32;
+                let dn_focused = self.input_target == InputTarget::DisplayName;
+                let dn_display = if self.display_name_input.is_empty() {
+                    if dn_focused {
+                        "輸入自訂暱稱後按 Enter…".to_string()
+                    } else if !auth.user_name.is_empty() {
+                        format!("目前自動偵測：{}", auth.user_name)
+                    } else {
+                        "自訂左下顯示暱稱…".to_string()
+                    }
+                } else {
+                    self.display_name_input.clone()
+                };
+                let av_focused = self.input_target == InputTarget::AvatarUrl;
+                let av_display = if self.avatar_url_input.is_empty() {
+                    if av_focused {
+                        "貼上本機圖片路徑或網址後按 Enter…".to_string()
+                    } else {
+                        "貼上本機頭像路徑或圖片網址（支援 Ctrl+V）…".to_string()
+                    }
+                } else {
+                    self.avatar_url_input.clone()
+                };
 
                 content = content
                     .child(
@@ -3513,6 +3627,121 @@ impl NyxAppView {
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(t.text_primary))
                             .child("外觀與設定"),
+                    )
+                    // Card 0: Personal Profile (Nickname & Avatar for bottom-left User Pill)
+                    .child(
+                        div()
+                            .max_w(px(780.0))
+                            .p(px(22.0))
+                            .rounded(px(16.0))
+                            .bg(rgba(t.surface_card))
+                            .border_1()
+                            .border_color(rgba(t.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(t.accent))
+                                    .child("個人顯示名稱與頭像"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .id("profile-name-input")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(px(36.0))
+                                            .px(px(12.0))
+                                            .rounded(px(10.0))
+                                            .bg(rgba(t.surface_input))
+                                            .border_1()
+                                            .border_color(if dn_focused {
+                                                rgb(t.accent)
+                                            } else {
+                                                rgba(t.border_subtle)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .cursor_text()
+                                            .text_xs()
+                                            .text_color(if self.display_name_input.is_empty() {
+                                                rgba(t.text_muted)
+                                            } else {
+                                                rgb(t.text_primary)
+                                            })
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.input_target = InputTarget::DisplayName;
+                                                this.focus_handle.focus(window);
+                                                cx.notify();
+                                            }))
+                                            .child(dn_display),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("profile-avatar-input")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(px(36.0))
+                                            .px(px(12.0))
+                                            .rounded(px(10.0))
+                                            .bg(rgba(t.surface_input))
+                                            .border_1()
+                                            .border_color(if av_focused {
+                                                rgb(t.accent)
+                                            } else {
+                                                rgba(t.border_subtle)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .cursor_text()
+                                            .text_xs()
+                                            .text_color(if self.avatar_url_input.is_empty() {
+                                                rgba(t.text_muted)
+                                            } else {
+                                                rgb(t.text_primary)
+                                            })
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.input_target = InputTarget::AvatarUrl;
+                                                this.focus_handle.focus(window);
+                                                cx.notify();
+                                            }))
+                                            .child(av_display),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-save-profile")
+                                            .px(px(14.0))
+                                            .h(px(36.0))
+                                            .rounded(px(10.0))
+                                            .bg(rgb(t.accent_solid))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xffffff))
+                                            .hover(move |s| s.bg(rgb(t.accent)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_profile_settings();
+                                                cx.notify();
+                                            }))
+                                            .child("套用"),
+                                    ),
+                            ),
                     )
                     // Card 1: Appearance, Motion & Lyrics
                     .child(
@@ -4057,11 +4286,11 @@ impl NyxAppView {
         let base_alpha_sung: f32 = if is_bg { 196.0 } else { 255.0 };
 
         div()
-            .font_family("Segoe UI Variable Display")
+            .font_family("Segoe UI Variable Text")
             .flex()
             .flex_wrap()
             .items_baseline()
-            .line_height(relative(1.26))
+            .line_height(relative(1.30))
             .children(words.iter().map(|w| {
                 let st = w.start.unwrap_or(0);
                 let en = w.end.unwrap_or(st + 320).max(st + 60);
@@ -4093,7 +4322,7 @@ impl NyxAppView {
                             .font_weight(if is_bg {
                                 FontWeight::SEMIBOLD
                             } else {
-                                FontWeight::EXTRA_BOLD
+                                FontWeight::BOLD
                             })
                             .text_color(rgba(with_alpha(t.text_primary, alpha)))
                             .child(ch.to_string())
@@ -4101,8 +4330,8 @@ impl NyxAppView {
             }))
     }
 
-    /// Flowing line-level feathered sweep for non-syllable (line-synced) songs so they ALSO
-    /// flow smoothly across characters rather than popping statically!
+    /// Flowing line-level feathered sweep helper (kept for optional line-synced karaoke).
+    #[allow(dead_code)]
     fn render_flowing_line_sweep(
         &self,
         t: ThemeColors,
@@ -4146,7 +4375,7 @@ impl NyxAppView {
             }))
     }
 
-    /// Real-time GPU 4-tap subpixel bokeh micro-blur for inactive lyrics, replicating CSS
+    /// Real-time GPU 8-tap Gaussian ring bokeh micro-blur for inactive lyrics, replicating CSS
     /// `filter: blur(1.4px)` smoothly pulling into razor-sharp focus as `blur_px -> 0.0`.
     fn render_bokeh_line_text(
         &self,
@@ -4157,34 +4386,40 @@ impl NyxAppView {
     ) -> Div {
         if blur_px <= 0.12 {
             return div()
-                .font_family("Segoe UI Variable Display")
+                .font_family("Segoe UI Variable Text")
                 .text_size(px(font_px))
-                .line_height(relative(1.26))
-                .font_weight(FontWeight::EXTRA_BOLD)
+                .line_height(relative(1.30))
+                .font_weight(FontWeight::BOLD)
                 .text_color(rgb(t.text_primary))
                 .child(text);
         }
 
-        let b = blur_px.clamp(0.2, 1.8);
-        let tap_c = rgba(with_alpha(t.text_primary, 0x42));
-        let core_c = rgba(with_alpha(t.text_primary, 0x62));
+        let b = blur_px.clamp(0.25, 2.2);
+        let d = b * 0.72;
+        // As blur increases, fade out sharp center and distribute weight smoothly across 8 ring taps
+        let ring_a = lerp_f32(0x28 as f32, 0x36 as f32, (b / 2.0).clamp(0.0, 1.0)) as u8;
+        let diag_a = lerp_f32(0x20 as f32, 0x2c as f32, (b / 2.0).clamp(0.0, 1.0)) as u8;
+        let core_a = lerp_f32(0x64 as f32, 0x16 as f32, ((b - 0.3) / 1.4).clamp(0.0, 1.0)) as u8;
+        let ring_c = rgba(with_alpha(t.text_primary, ring_a));
+        let diag_c = rgba(with_alpha(t.text_primary, diag_a));
+        let core_c = rgba(with_alpha(t.text_primary, core_a));
 
         div()
             .relative()
-            .font_family("Segoe UI Variable Display")
+            .font_family("Segoe UI Variable Text")
             .text_size(px(font_px))
-            .line_height(relative(1.26))
-            .font_weight(FontWeight::EXTRA_BOLD)
+            .line_height(relative(1.30))
+            .font_weight(FontWeight::BOLD)
             // Layout sizing anchor
             .child(div().opacity(0.0).child(text.clone()))
-            // 4-tap subpixel soft Gaussian bokeh passes
+            // 4 cardinal taps
             .child(
                 div()
                     .absolute()
                     .top(px(-b))
                     .left(px(0.0))
                     .right_0()
-                    .text_color(tap_c)
+                    .text_color(ring_c)
                     .child(text.clone()),
             )
             .child(
@@ -4193,7 +4428,7 @@ impl NyxAppView {
                     .top(px(b))
                     .left(px(0.0))
                     .right_0()
-                    .text_color(tap_c)
+                    .text_color(ring_c)
                     .child(text.clone()),
             )
             .child(
@@ -4202,7 +4437,7 @@ impl NyxAppView {
                     .top_0()
                     .left(px(-b))
                     .right(px(b))
-                    .text_color(tap_c)
+                    .text_color(ring_c)
                     .child(text.clone()),
             )
             .child(
@@ -4211,10 +4446,47 @@ impl NyxAppView {
                     .top_0()
                     .left(px(b))
                     .right(px(-b))
-                    .text_color(tap_c)
+                    .text_color(ring_c)
                     .child(text.clone()),
             )
-            // Soft core pass
+            // 4 diagonal taps for creamy isotropic Gaussian bokeh
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-d))
+                    .left(px(-d))
+                    .right(px(d))
+                    .text_color(diag_c)
+                    .child(text.clone()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-d))
+                    .left(px(d))
+                    .right(px(-d))
+                    .text_color(diag_c)
+                    .child(text.clone()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(d))
+                    .left(px(-d))
+                    .right(px(d))
+                    .text_color(diag_c)
+                    .child(text.clone()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(d))
+                    .left(px(d))
+                    .right(px(-d))
+                    .text_color(diag_c)
+                    .child(text.clone()),
+            )
+            // Soft fading center pass
             .child(
                 div()
                     .absolute()
@@ -4224,43 +4496,26 @@ impl NyxAppView {
             )
     }
 
-    /// Immersive Lyrics & Queue Overlay matching `preview-lyrics.jpg` + Cinema full-width expand!
-    fn render_immersive_overlay(&self, t: ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
-        let imm_t = self.imm_anim;
-        let np = self.snap.now_playing.as_ref();
-        let title = np
-            .map(|tr| tr.title.clone())
-            .unwrap_or_else(|| "尚未播放".to_string());
-        let artist = np.map(|tr| tr.artist.clone()).unwrap_or_default();
-        let artist_click = artist.clone();
-        let song_cid = np
-            .map(|tr| {
-                if !tr.catalog_id.is_empty() {
-                    tr.catalog_id.clone()
-                } else {
-                    tr.id.clone()
-                }
-            })
-            .unwrap_or_default();
-        let song_cid_add = song_cid.clone();
-        let album = np.map(|tr| tr.album.clone()).unwrap_or_default();
-        let art = np.map(|tr| tr.artwork.as_str()).unwrap_or("");
-
+    /// Shared Flowing Lyrics & Queue Panel used by both Immersive View (Image 5) and
+    /// Full-Screen Cinema Mode (Image 6), featuring 8-tap Gaussian bokeh blur, crisp line/word
+    /// highlighting, viewport edge dissolve, and a subtle right-edge scroll indicator thumb.
+    fn render_lyrics_or_queue_panel(
+        &self,
+        t: ThemeColors,
+        id_prefix: &'static str,
+        cinema: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let pos_ms = (self.smooth_position_sec() * 1000.0) as i64;
         let active_lyric_idx = self.current_active_lyric_idx();
-        // Exact mainline proportions: --lyric-size * 1.18 (~31px active), inactive = 0.77x (~24px)
-        let active_font = (self.settings.lyrics_size * 1.16).clamp(26.0, 42.0);
+        let active_font = (self.settings.lyrics_size * if cinema { 1.22 } else { 1.16 }).clamp(26.0, 44.0);
         let inactive_font = (active_font * 0.77).max(20.0);
 
-        let cover_sz = lerp_f32(282.0, 326.0, imm_t) + self.cinema_anim * 28.0;
-        let cover_slide_y = (1.0 - imm_t) * 24.0;
-        let right_slide_y = (1.0 - imm_t) * 18.0;
-
-        let right_scroll = match self.immersive_tab {
+        let scroll_content = match self.immersive_tab {
             ImmersiveTab::Lyrics => {
                 if self.lyrics_loading {
                     div()
-                        .id("imm-right-scroll")
+                        .id((id_prefix, 1usize))
                         .track_scroll(&self.lyrics_scroll_handle)
                         .size_full()
                         .overflow_y_scroll()
@@ -4270,17 +4525,17 @@ impl NyxAppView {
                         .child("正在載入同步歌詞…")
                 } else if self.lyrics_lines.is_empty() {
                     div()
-                        .id("imm-right-scroll")
+                        .id((id_prefix, 2usize))
                         .track_scroll(&self.lyrics_scroll_handle)
                         .size_full()
                         .overflow_y_scroll()
                         .pt(px(54.0))
                         .text_base()
                         .text_color(rgba(t.text_muted))
-                        .child("此歌曲目前沒有提供同步歌詞")
+                        .child("此歌曲目前沒有提供歌詞")
                 } else {
                     div()
-                        .id("imm-right-scroll")
+                        .id((id_prefix, 3usize))
                         .track_scroll(&self.lyrics_scroll_handle)
                         .size_full()
                         .overflow_y_scroll()
@@ -4288,9 +4543,9 @@ impl NyxAppView {
                             this.manual_lyrics_scroll_until =
                                 Some(Instant::now() + Duration::from_secs(3));
                         }))
-                        .pr(px(18.0))
-                        .pt(px(52.0))
-                        .pb(px(190.0))
+                        .pr(px(24.0))
+                        .pt(px(if cinema { 64.0 } else { 52.0 }))
+                        .pb(px(if cinema { 220.0 } else { 190.0 }))
                         .flex()
                         .flex_col()
                         .gap(px(10.0))
@@ -4303,25 +4558,25 @@ impl NyxAppView {
                             let bg_text = line.bg_text.clone();
                             let alt = line.is_alt_voice;
 
-                            // Smoothly spring-morphed font size per line (NEVER snaps!)
                             let line_font = lerp_f32(inactive_font, active_font, focus);
 
-                            // Mainline readable frosted depth hierarchy + soft bokeh blur radius
+                            // Calibrated mainline depth-of-field progression (matches Images 5 & 6)
                             let base_op: f32 = match dist {
                                 0 => 1.0,
-                                1 => if t.is_light { 0.56 } else { 0.64 },
-                                2 => if t.is_light { 0.42 } else { 0.48 },
-                                3 => if t.is_light { 0.34 } else { 0.38 },
-                                _ => if t.is_light { 0.26 } else { 0.30 },
+                                1 => if t.is_light { 0.48 } else { 0.44 },
+                                2 => if t.is_light { 0.34 } else { 0.28 },
+                                3 => if t.is_light { 0.26 } else { 0.21 },
+                                _ => if t.is_light { 0.20 } else { 0.17 },
                             };
                             let target_blur: f32 = match dist {
                                 0 => 0.0,
                                 1 => 0.65,
-                                _ => 1.25,
+                                2 => 1.35,
+                                _ => 1.90,
                             };
                             let line_blur = lerp_f32(target_blur, 0.0, focus);
 
-                            // Per-line smooth viewport edge dissolve (eliminates hard top/bottom horizontal slicing!)
+                            // Per-line smooth viewport edge dissolve (zero top/bottom horizontal slicing)
                             let vp = self.lyrics_scroll_handle.bounds();
                             let edge_fade = if vp.size.height > px(60.0) {
                                 if let Some(ib) = self.lyrics_scroll_handle.bounds_for_item(i) {
@@ -4330,8 +4585,8 @@ impl NyxAppView {
                                     let y_bot: f32 = f32::from(ib.bottom()) + off_y;
                                     let vp_top: f32 = vp.top().into();
                                     let vp_bot: f32 = vp.bottom().into();
-                                    let top_f = ((y_top - vp_top - 4.0) / 54.0).clamp(0.0, 1.0);
-                                    let bot_f = ((vp_bot - y_bot - 6.0) / 72.0).clamp(0.0, 1.0);
+                                    let top_f = ((y_top - vp_top - 4.0) / 60.0).clamp(0.0, 1.0);
+                                    let bot_f = ((vp_bot - y_bot - 6.0) / 84.0).clamp(0.0, 1.0);
                                     top_f * bot_f
                                 } else {
                                     1.0
@@ -4341,15 +4596,8 @@ impl NyxAppView {
                             };
                             let line_opacity = lerp_f32(base_op, 1.0, focus) * edge_fade;
 
-                            // Infer line end time for smooth flowing line-synced sweep
-                            let line_start_ms = line.start.unwrap_or(0);
-                            let line_end_ms = line
-                                .end
-                                .or_else(|| {
-                                    self.lyrics_lines.get(i + 1).and_then(|nl| nl.start)
-                                })
-                                .unwrap_or(line_start_ms + 3600);
-
+                            // Mainline behavior: word-synced songs sweep syllable-by-syllable;
+                            // line-synced songs render the active line as crisp pure-white bold!
                             let main_el = if (is_active || focus > 0.25)
                                 && self.settings.karaoke_words
                                 && line.words.as_ref().is_some_and(|w| !w.is_empty())
@@ -4361,20 +4609,8 @@ impl NyxAppView {
                                     line_font,
                                     false,
                                 )
-                            } else if is_active
-                                && self.settings.karaoke_words
-                                && line.start.is_some()
-                                && line_text.chars().count() <= 64
-                            {
-                                self.render_flowing_line_sweep(
-                                    t,
-                                    &line_text,
-                                    line_start_ms,
-                                    line_end_ms,
-                                    pos_ms,
-                                    line_font,
-                                    focus,
-                                )
+                            } else if is_active {
+                                self.render_bokeh_line_text(t, line_text, line_font, 0.0)
                             } else {
                                 self.render_bokeh_line_text(t, line_text, line_font, line_blur)
                             };
@@ -4405,7 +4641,7 @@ impl NyxAppView {
                             };
 
                             div()
-                                .id(("lyr-line", i))
+                                .id((id_prefix, 1000usize + i))
                                 .w_full()
                                 .px(px(14.0))
                                 .py(px(6.0))
@@ -4430,11 +4666,11 @@ impl NyxAppView {
                 }
             }
             ImmersiveTab::Queue => div()
-                .id("imm-right-scroll")
+                .id((id_prefix, 4usize))
                 .track_scroll(&self.lyrics_scroll_handle)
                 .size_full()
                 .overflow_y_scroll()
-                .pr(px(12.0))
+                .pr(px(16.0))
                 .py(px(16.0))
                 .flex()
                 .flex_col()
@@ -4450,7 +4686,7 @@ impl NyxAppView {
                         q.track.artwork.clone()
                     };
                     div()
-                        .id(("imm-q", idx))
+                        .id((id_prefix, 5000usize + idx))
                         .px(px(12.0))
                         .py(px(8.0))
                         .rounded(px(11.0))
@@ -4479,6 +4715,7 @@ impl NyxAppView {
                                 .flex()
                                 .flex_col()
                                 .flex_1()
+                                .min_w_0()
                                 .overflow_hidden()
                                 .child(
                                     div()
@@ -4507,6 +4744,65 @@ impl NyxAppView {
                 })),
         };
 
+        // Subtle floating vertical scrollbar thumb on the right edge (matches Images 5 & 6)
+        let vp_h: f32 = self.lyrics_scroll_handle.bounds().size.height.into();
+        let max_off: f32 = self.lyrics_scroll_handle.max_offset().height.into();
+        let cur_off: f32 = (-f32::from(self.lyrics_scroll_handle.offset().y)).max(0.0);
+        let thumb_metrics = if vp_h > 80.0 && max_off > 40.0 {
+            let track_h = (vp_h - 48.0).max(40.0);
+            let thumb_h = (track_h * (vp_h / (vp_h + max_off))).clamp(42.0, 120.0);
+            let frac = (cur_off / max_off).clamp(0.0, 1.0);
+            let thumb_y = 24.0 + frac * (track_h - thumb_h);
+            Some((thumb_y, thumb_h))
+        } else {
+            None
+        };
+
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(scroll_content)
+            .when_some(thumb_metrics, |el, (ty, th)| {
+                el.child(
+                    div()
+                        .absolute()
+                        .right(px(2.0))
+                        .top(px(ty))
+                        .w(px(4.0))
+                        .h(px(th))
+                        .rounded(px(999.0))
+                        .bg(rgba(if t.is_light { 0x0f172a2a } else { 0xffffff32 })),
+                )
+            })
+    }
+
+    /// Immersive Lyrics & Queue Overlay matching Image 5 (inside `.page-frame` above playbar).
+    fn render_immersive_overlay(&self, t: ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
+        let imm_t = self.imm_anim;
+        let np = self.snap.now_playing.as_ref();
+        let title = np
+            .map(|tr| tr.title.clone())
+            .unwrap_or_else(|| "尚未播放".to_string());
+        let artist = np.map(|tr| tr.artist.clone()).unwrap_or_default();
+        let artist_click = artist.clone();
+        let song_cid = np
+            .map(|tr| {
+                if !tr.catalog_id.is_empty() {
+                    tr.catalog_id.clone()
+                } else {
+                    tr.id.clone()
+                }
+            })
+            .unwrap_or_default();
+        let song_cid_add = song_cid.clone();
+        let album = np.map(|tr| tr.album.clone()).unwrap_or_default();
+        let art = np.map(|tr| tr.artwork.as_str()).unwrap_or("");
+
+        let cover_sz = lerp_f32(282.0, 328.0, imm_t);
+        let cover_slide_y = (1.0 - imm_t) * 24.0;
+        let right_slide_y = (1.0 - imm_t) * 18.0;
+
         div()
             .absolute()
             .inset_0()
@@ -4523,7 +4819,7 @@ impl NyxAppView {
             .pt(px(20.0))
             .pb(px(102.0))
             .gap(px(18.0))
-            // Immersive Topbar: Elevated Segmented Pill left + Cinema & Collapse circular buttons right
+            // Immersive Topbar: Segmented Pill left + Cinema & Collapse circular buttons right
             .child(
                 div()
                     .flex()
@@ -4620,33 +4916,18 @@ impl NyxAppView {
                                     .w(px(34.0))
                                     .h(px(34.0))
                                     .rounded(px(999.0))
-                                    .bg(if self.cinema_mode {
-                                        rgba(t.accent_soft)
-                                    } else {
-                                        rgba(t.tab_track_bg)
-                                    })
+                                    .bg(rgba(t.tab_track_bg))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(rgba(t.hover_wash)))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cinema_mode = !this.cinema_mode;
+                                        this.audio_device = win_audio::get_default_output_device();
+                                        this.cinema_mode = true;
                                         cx.notify();
                                     }))
-                                    .child(icon_svg(
-                                        if self.cinema_mode {
-                                            "icons/collapse.svg"
-                                        } else {
-                                            "icons/expand.svg"
-                                        },
-                                        15.0,
-                                        if self.cinema_mode {
-                                            t.accent
-                                        } else {
-                                            t.text_primary
-                                        },
-                                    )),
+                                    .child(icon_svg("icons/expand.svg", 15.0, t.text_primary)),
                             )
                             .child(
                                 div()
@@ -4679,7 +4960,7 @@ impl NyxAppView {
                     .overflow_hidden()
                     .child(
                         div()
-                            .w(px(cover_sz + 10.0))
+                            .w(px(cover_sz + 6.0))
                             .pt(px(cover_slide_y))
                             .flex_shrink_0()
                             .flex()
@@ -4713,6 +4994,7 @@ impl NyxAppView {
                                     .pt(px(14.0))
                                     .text_size(px(23.0))
                                     .font_weight(FontWeight::BOLD)
+                                    .line_height(relative(1.26))
                                     .text_color(rgb(t.text_primary))
                                     .child(title),
                             )
@@ -4722,7 +5004,7 @@ impl NyxAppView {
                                         div()
                                             .id("imm-artist-link")
                                             .cursor_pointer()
-                                            .text_base()
+                                            .text_size(px(15.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(t.accent))
                                             .hover(move |s| s.text_color(rgb(t.text_primary)))
@@ -4740,16 +5022,18 @@ impl NyxAppView {
                             })
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(13.0))
                                     .text_color(rgba(t.text_secondary))
                                     .child(album),
                             )
                             .when(np.is_some(), |el| {
                                 el.child(
                                     div()
-                                        .pt(px(10.0))
+                                        .w_full()
+                                        .pt(px(12.0))
                                         .flex()
                                         .items_center()
+                                        .justify_center()
                                         .gap(px(8.0))
                                         .child(
                                             div()
@@ -4785,7 +5069,7 @@ impl NyxAppView {
                                         )
                                         .child(
                                             div()
-                                                .id("imm-love-btn")
+                                                .id("imm-more-btn")
                                                 .w(px(32.0))
                                                 .h(px(32.0))
                                                 .rounded(px(999.0))
@@ -4802,17 +5086,9 @@ impl NyxAppView {
                                                     cx.notify();
                                                 }))
                                                 .child(icon_svg(
-                                                    if self.is_loved {
-                                                        "icons/heart-filled.svg"
-                                                    } else {
-                                                        "icons/heart.svg"
-                                                    },
+                                                    "icons/more.svg",
                                                     15.0,
-                                                    if self.is_loved {
-                                                        HEART_PINK
-                                                    } else {
-                                                        t.text_primary
-                                                    },
+                                                    t.text_primary,
                                                 )),
                                         ),
                                 )
@@ -4825,7 +5101,929 @@ impl NyxAppView {
                             .h_full()
                             .pt(px(right_slide_y))
                             .overflow_hidden()
-                            .child(right_scroll),
+                            .child(self.render_lyrics_or_queue_panel(t, "imm", false, cx)),
+                    ),
+            )
+    }
+
+    /// Edge-to-Edge Full-Screen Cinema Player Overlay matching Image 6!
+    /// Warm full-bleed ambient cover backdrop, centered top pill handle, large cover + integrated
+    /// transport/scrubber/volume/audio-device controls on the left, full-height lyrics on the right.
+    fn render_cinema_overlay(&self, t: ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
+        let cin_t = self.cinema_anim;
+        let np = self.snap.now_playing.as_ref();
+        let title = np
+            .map(|tr| tr.title.clone())
+            .unwrap_or_else(|| "尚未播放".to_string());
+        let artist = np.map(|tr| tr.artist.clone()).unwrap_or_default();
+        let artist_click = artist.clone();
+        let song_cid = np
+            .map(|tr| {
+                if !tr.catalog_id.is_empty() {
+                    tr.catalog_id.clone()
+                } else {
+                    tr.id.clone()
+                }
+            })
+            .unwrap_or_default();
+        let song_cid_add = song_cid.clone();
+        let album = np.map(|tr| tr.album.clone()).unwrap_or_default();
+        let art = np.map(|tr| tr.artwork.as_str()).unwrap_or("");
+
+        let pos = self.smooth_position_sec();
+        let dur = self.snap.duration_sec;
+        let pct = if dur > 0.0 {
+            (pos / dur).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let deck_w: f32 = 396.0;
+        let seek_hits: usize = 64;
+        let fill_w = (pct * deck_w).clamp(0.0, deck_w);
+        let thumb_x = (fill_w - 6.0).clamp(0.0, deck_w - 12.0);
+
+        let vol_w: f32 = 330.0;
+        let vol_hits: usize = 32;
+        let vol_pct = self.snap.volume.clamp(0.0, 1.0) as f32;
+        let vol_fill_w = (vol_pct * vol_w).clamp(0.0, vol_w);
+        let vol_thumb_x = (vol_fill_w - 6.0).clamp(0.0, vol_w - 12.0);
+        let is_muted = vol_pct <= 0.01;
+
+        let dev_icon = if self.audio_device.kind == "headphones" {
+            "icons/headphones.svg"
+        } else {
+            "icons/speaker.svg"
+        };
+        let dev_label = if self.audio_device.name.is_empty() {
+            "系統音訊輸出".to_string()
+        } else {
+            self.audio_device.name.clone()
+        };
+
+        let backdrop_veil = if t.is_light { 0xf8faff76 } else { 0x0a0b1044 };
+
+        div()
+            .absolute()
+            .inset_0()
+            .opacity(cin_t)
+            .bg(rgba(backdrop_veil))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            // Cinema Topbar: centered pill handle + subtle right window/exit controls
+            .child(
+                div()
+                    .relative()
+                    .h(px(44.0))
+                    .w_full()
+                    .px(px(14.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+                    // Centered pill handle (click to exit Cinema back to Immersive)
+                    .child(
+                        div()
+                            .id("cin-top-handle")
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top_0()
+                            .bottom_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("cin-handle-pill")
+                                    .w(px(64.0))
+                                    .h(px(26.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cinema_mode = false;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(40.0))
+                                            .h(px(4.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(if t.is_light {
+                                                0x0f172a40
+                                            } else {
+                                                0xffffff5c
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .opacity(0.68)
+                            .hover(|s| s.opacity(1.0))
+                            .child(
+                                div()
+                                    .id("cin-exit-btn")
+                                    .w(px(30.0))
+                                    .h(px(28.0))
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgba(t.hover_wash)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cinema_mode = false;
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg_rgba(
+                                        "icons/collapse.svg",
+                                        14.0,
+                                        t.text_secondary,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("cin-win-min")
+                                    .w(px(30.0))
+                                    .h(px(28.0))
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgba(t.hover_wash)))
+                                    .on_click(|_, window, _| window.minimize_window())
+                                    .child(icon_svg_rgba(
+                                        "icons/win-min.svg",
+                                        13.0,
+                                        t.text_secondary,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("cin-win-max")
+                                    .w(px(30.0))
+                                    .h(px(28.0))
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgba(t.hover_wash)))
+                                    .on_click(|_, window, _| window.zoom_window())
+                                    .child(icon_svg_rgba(
+                                        "icons/win-max.svg",
+                                        12.0,
+                                        t.text_secondary,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("cin-win-close")
+                                    .w(px(30.0))
+                                    .h(px(28.0))
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0xe81123)))
+                                    .on_click(cx.listener(|this, _, window, _| {
+                                        this.rpc.shutdown();
+                                        am_agent::disconnect();
+                                        window.remove_window();
+                                    }))
+                                    .child(icon_svg_rgba(
+                                        "icons/win-close.svg",
+                                        13.0,
+                                        t.text_secondary,
+                                    )),
+                            ),
+                    ),
+            )
+            // Cinema Two-Column Body: Large Cover + Integrated Deck Left | Full-Height Lyrics Right
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(px(56.0))
+                    .pb(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(1320.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(64.0))
+                            .overflow_hidden()
+                            // Left Column: Large Artwork + Full Integrated Controls
+                            .child(
+                                div()
+                                    .w(px(deck_w))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(13.0))
+                                    // Large Rounded Cover
+                                    .child(
+                                        div()
+                                            .rounded(px(16.0))
+                                            .shadow(vec![BoxShadow {
+                                                color: rgba(if t.is_light {
+                                                    0x0f172a28
+                                                } else {
+                                                    0x0000008e
+                                                })
+                                                .into(),
+                                                offset: point(px(0.0), px(28.0)),
+                                                blur_radius: px(72.0),
+                                                spread_radius: px(0.0),
+                                            }])
+                                            .child(self.artwork_elem(t, art, deck_w, 16.0)),
+                                    )
+                                    // Meta Row: Title/Artist left + [+] [♡] [...] right
+                                    .child(
+                                        div()
+                                            .pt(px(6.0))
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .w(px(292.0))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .w(px(292.0))
+                                                            .text_size(px(17.0))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(rgb(t.text_primary))
+                                                            .whitespace_nowrap()
+                                                            .overflow_hidden()
+                                                            .text_ellipsis()
+                                                            .child(title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("cin-artist-link")
+                                                            .w(px(292.0))
+                                                            .cursor_pointer()
+                                                            .text_size(px(13.5))
+                                                            .text_color(rgba(t.text_secondary))
+                                                            .whitespace_nowrap()
+                                                            .overflow_hidden()
+                                                            .text_ellipsis()
+                                                            .hover(move |s| {
+                                                                s.text_color(rgb(t.text_primary))
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if !artist_click.is_empty() {
+                                                                        this.cinema_mode = false;
+                                                                        this.open_artist(
+                                                                            String::new(),
+                                                                            artist_click.clone(),
+                                                                            song_cid.clone(),
+                                                                        );
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child(artist),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        div()
+                                                            .id("cin-add-btn")
+                                                            .w(px(28.0))
+                                                            .h(px(28.0))
+                                                            .rounded(px(999.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(rgba(t.hover_wash)))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.add_to_library(
+                                                                        "songs".to_string(),
+                                                                        song_cid_add.clone(),
+                                                                        "歌曲",
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(icon_svg_rgba(
+                                                                "icons/plus.svg",
+                                                                15.0,
+                                                                t.text_secondary,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("cin-love-btn")
+                                                            .w(px(28.0))
+                                                            .h(px(28.0))
+                                                            .rounded(px(999.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(rgba(t.hover_wash)))
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.toggle_love_current();
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(icon_svg_rgba(
+                                                                if self.is_loved {
+                                                                    "icons/heart-filled.svg"
+                                                                } else {
+                                                                    "icons/heart.svg"
+                                                                },
+                                                                15.0,
+                                                                if self.is_loved {
+                                                                    with_alpha(HEART_PINK, 0xff)
+                                                                } else {
+                                                                    t.text_secondary
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("cin-more-btn")
+                                                            .w(px(28.0))
+                                                            .h(px(28.0))
+                                                            .rounded(px(999.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(rgba(t.hover_wash)))
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.cinema_mode = false;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(icon_svg_rgba(
+                                                                "icons/more.svg",
+                                                                15.0,
+                                                                t.text_secondary,
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    // Scrubber + Time / Album / Remaining Row
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w(px(deck_w))
+                                                    .h(px(14.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .h(px(4.5))
+                                                            .rounded(px(999.0))
+                                                            .bg(rgba(t.slider_track))
+                                                            .overflow_hidden()
+                                                            .child(
+                                                                div()
+                                                                    .w(px(fill_w))
+                                                                    .h_full()
+                                                                    .rounded(px(999.0))
+                                                                    .bg(rgba(t.slider_fill)),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .left(px(thumb_x))
+                                                            .top(px(1.0))
+                                                            .w(px(12.0))
+                                                            .h(px(12.0))
+                                                            .rounded(px(999.0))
+                                                            .bg(rgb(t.play_btn_bg))
+                                                            .shadow_sm(),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .inset_0()
+                                                            .flex()
+                                                            .children((0..seek_hits).map(|step| {
+                                                                let frac = (step as f64 + 0.5)
+                                                                    / (seek_hits as f64);
+                                                                div()
+                                                                    .id(("cin-seek", step))
+                                                                    .w(px(
+                                                                        deck_w / (seek_hits as f32)
+                                                                    ))
+                                                                    .h_full()
+                                                                    .cursor_pointer()
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            let d = this
+                                                                                .snap
+                                                                                .duration_sec;
+                                                                            if d > 0.0 {
+                                                                                this.manual_lyrics_scroll_until = None;
+                                                                                this.send_control(
+                                                                                    "seek",
+                                                                                    Some(d * frac),
+                                                                                );
+                                                                                cx.notify();
+                                                                            }
+                                                                        },
+                                                                    ))
+                                                            })),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(10.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(px(11.0))
+                                                            .text_color(rgba(t.text_muted))
+                                                            .child(format_time(pos)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .justify_center()
+                                                            .child(
+                                                                div()
+                                                                    .max_w(px(286.0))
+                                                                    .text_size(px(11.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(rgba(t.text_muted))
+                                                                    .whitespace_nowrap()
+                                                                    .overflow_hidden()
+                                                                    .text_ellipsis()
+                                                                    .child(album),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("cin-time-mode")
+                                                            .flex_shrink_0()
+                                                            .cursor_pointer()
+                                                            .text_size(px(11.0))
+                                                            .text_color(rgba(t.text_muted))
+                                                            .hover(move |s| {
+                                                                s.text_color(rgb(t.text_primary))
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.show_remaining_time =
+                                                                        !this.show_remaining_time;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(if self.show_remaining_time
+                                                                && dur > 0.0
+                                                            {
+                                                                format!(
+                                                                    "-{}",
+                                                                    format_time(
+                                                                        (dur - pos).max(0.0)
+                                                                    )
+                                                                )
+                                                            } else {
+                                                                format_time(dur)
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                    // Transport Row: Shuffle | Prev | Play/Pause | Next | Repeat
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .px(px(10.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .id("cin-shuf")
+                                                    .w(px(34.0))
+                                                    .h(px(34.0))
+                                                    .rounded(px(9.0))
+                                                    .bg(if self.snap.shuffle_mode > 0 {
+                                                        rgba(t.tab_active_bg)
+                                                    } else {
+                                                        rgba(0x00000000)
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(rgba(t.hover_wash)))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let next = if this.snap.shuffle_mode > 0 {
+                                                            0.0
+                                                        } else {
+                                                            1.0
+                                                        };
+                                                        this.send_control("shuffle", Some(next));
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon_svg_rgba(
+                                                        "icons/shuffle.svg",
+                                                        16.0,
+                                                        if self.snap.shuffle_mode > 0 {
+                                                            with_alpha(t.text_primary, 0xff)
+                                                        } else {
+                                                            t.text_secondary
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("cin-prev")
+                                                    .w(px(38.0))
+                                                    .h(px(38.0))
+                                                    .rounded(px(999.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(rgba(t.hover_wash)))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.send_control("prev", None);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon_svg(
+                                                        "icons/prev.svg",
+                                                        23.0,
+                                                        t.text_primary,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("cin-play")
+                                                    .w(px(46.0))
+                                                    .h(px(46.0))
+                                                    .rounded(px(999.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(rgba(t.hover_wash)))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.send_control("toggle", None);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon_svg(
+                                                        if self.snap.playing {
+                                                            "icons/pause.svg"
+                                                        } else {
+                                                            "icons/play.svg"
+                                                        },
+                                                        30.0,
+                                                        t.text_primary,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("cin-next")
+                                                    .w(px(38.0))
+                                                    .h(px(38.0))
+                                                    .rounded(px(999.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(rgba(t.hover_wash)))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.send_control("next", None);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon_svg(
+                                                        "icons/next.svg",
+                                                        23.0,
+                                                        t.text_primary,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("cin-rep")
+                                                    .w(px(34.0))
+                                                    .h(px(34.0))
+                                                    .rounded(px(9.0))
+                                                    .bg(if self.snap.repeat_mode > 0 {
+                                                        rgba(t.tab_active_bg)
+                                                    } else {
+                                                        rgba(0x00000000)
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(rgba(t.hover_wash)))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let next =
+                                                            ((this.snap.repeat_mode + 1) % 3) as f64;
+                                                        this.send_control("repeat", Some(next));
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon_svg_rgba(
+                                                        if self.snap.repeat_mode == 1 {
+                                                            "icons/repeat-one.svg"
+                                                        } else {
+                                                            "icons/repeat.svg"
+                                                        },
+                                                        16.0,
+                                                        if self.snap.repeat_mode > 0 {
+                                                            with_alpha(t.text_primary, 0xff)
+                                                        } else {
+                                                            t.text_secondary
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    // Volume Row
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .id("cin-vol-mute")
+                                                    .w(px(22.0))
+                                                    .h(px(22.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if this.snap.volume > 0.01 {
+                                                            this.pre_mute_volume =
+                                                                this.snap.volume;
+                                                            this.send_control("volume", Some(0.0));
+                                                        } else {
+                                                            let restore =
+                                                                this.pre_mute_volume.clamp(0.15, 1.0);
+                                                            this.send_control(
+                                                                "volume",
+                                                                Some(restore),
+                                                            );
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon_svg_rgba(
+                                                        if is_muted {
+                                                            "icons/mute.svg"
+                                                        } else {
+                                                            "icons/volume-low.svg"
+                                                        },
+                                                        14.0,
+                                                        t.text_muted,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w(px(vol_w))
+                                                    .h(px(14.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .h(px(4.0))
+                                                            .rounded(px(999.0))
+                                                            .bg(rgba(t.slider_track))
+                                                            .overflow_hidden()
+                                                            .child(
+                                                                div()
+                                                                    .w(px(vol_fill_w))
+                                                                    .h_full()
+                                                                    .rounded(px(999.0))
+                                                                    .bg(rgba(t.slider_fill)),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .left(px(vol_thumb_x))
+                                                            .top(px(1.0))
+                                                            .w(px(12.0))
+                                                            .h(px(12.0))
+                                                            .rounded(px(999.0))
+                                                            .bg(rgb(t.play_btn_bg))
+                                                            .shadow_sm(),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .inset_0()
+                                                            .flex()
+                                                            .children((0..vol_hits).map(|step| {
+                                                                let target_v = (step as f64 + 1.0)
+                                                                    / (vol_hits as f64);
+                                                                div()
+                                                                    .id(("cin-vol", step))
+                                                                    .w(px(
+                                                                        vol_w / (vol_hits as f32)
+                                                                    ))
+                                                                    .h_full()
+                                                                    .cursor_pointer()
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.send_control(
+                                                                                "volume",
+                                                                                Some(target_v),
+                                                                            );
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                            })),
+                                                    ),
+                                            )
+                                            .child(icon_svg_rgba(
+                                                "icons/volume.svg",
+                                                14.0,
+                                                t.text_muted,
+                                            )),
+                                    )
+                                    // Bottom Row: Windows Audio Output Device left | Queue & Lyrics right
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .pt(px(2.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(7.0))
+                                                    .child(icon_svg_rgba(
+                                                        dev_icon,
+                                                        14.0,
+                                                        t.text_secondary,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_size(px(11.5))
+                                                            .text_color(rgba(t.text_secondary))
+                                                            .whitespace_nowrap()
+                                                            .overflow_hidden()
+                                                            .text_ellipsis()
+                                                            .child(dev_label),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        div()
+                                                            .id("cin-tab-queue")
+                                                            .w(px(32.0))
+                                                            .h(px(32.0))
+                                                            .rounded(px(9.0))
+                                                            .bg(
+                                                                if self.immersive_tab
+                                                                    == ImmersiveTab::Queue
+                                                                {
+                                                                    rgba(t.tab_active_bg)
+                                                                } else {
+                                                                    rgba(0x00000000)
+                                                                },
+                                                            )
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(rgba(t.hover_wash)))
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.immersive_tab =
+                                                                        ImmersiveTab::Queue;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(icon_svg_rgba(
+                                                                "icons/queue.svg",
+                                                                15.0,
+                                                                if self.immersive_tab
+                                                                    == ImmersiveTab::Queue
+                                                                {
+                                                                    with_alpha(t.text_primary, 0xff)
+                                                                } else {
+                                                                    t.text_secondary
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("cin-tab-lyrics")
+                                                            .w(px(32.0))
+                                                            .h(px(32.0))
+                                                            .rounded(px(9.0))
+                                                            .bg(
+                                                                if self.immersive_tab
+                                                                    == ImmersiveTab::Lyrics
+                                                                {
+                                                                    rgba(t.tab_active_bg)
+                                                                } else {
+                                                                    rgba(0x00000000)
+                                                                },
+                                                            )
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(rgba(t.hover_wash)))
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.immersive_tab =
+                                                                        ImmersiveTab::Lyrics;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(icon_svg_rgba(
+                                                                "icons/lyrics.svg",
+                                                                15.0,
+                                                                if self.immersive_tab
+                                                                    == ImmersiveTab::Lyrics
+                                                                {
+                                                                    with_alpha(t.text_primary, 0xff)
+                                                                } else {
+                                                                    t.text_secondary
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            // Right Column: Full-Height Flowing Lyrics / Queue
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(self.render_lyrics_or_queue_panel(t, "cin", true, cx)),
+                            ),
                     ),
             )
     }
@@ -4879,6 +6077,8 @@ impl NyxAppView {
         let vol_thumb_x = (vol_fill_w - 5.5).clamp(0.0, vol_w - 11.0);
         let is_muted = vol_pct <= 0.01;
 
+        let amb_sheen_path = self.cur_ambient_path.clone();
+
         div()
             .absolute()
             .left(px(18.0))
@@ -4913,15 +6113,34 @@ impl NyxAppView {
                     .items_center()
                     .justify_between()
                     .gap(px(14.0))
-                    // 1px Top Specular Glass Rim
+                    // Internal clipped blurred ambient color sheen (gives true frosted-glass depth!)
+                    .when(self.settings.ambient_glow, |el| {
+                        el.when_some(amb_sheen_path, |el, p| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .opacity(if t.is_light { 0.16 } else { 0.24 })
+                                    .child(img(p).size_full().object_fit(ObjectFit::Cover)),
+                            )
+                        })
+                    })
+                    // Smooth inner top liquid-glass sheen (clipped cleanly by rounded corners)
                     .child(
                         div()
                             .absolute()
                             .top_0()
-                            .left(px(20.0))
-                            .right(px(20.0))
-                            .h(px(1.0))
-                            .bg(rgba(t.capsule_rim)),
+                            .left_0()
+                            .right_0()
+                            .h(px(26.0))
+                            .bg(linear_gradient(
+                                180.0,
+                                linear_color_stop(
+                                    rgba(if t.is_light { 0xffffff64 } else { 0xffffff16 }),
+                                    0.0,
+                                ),
+                                linear_color_stop(rgba(0x00000000), 1.0),
+                            )),
                     )
                     // Left: Subtle Frosted Pill around Artwork + Title/Artist (matches mainline Image 1)
                     .child(
@@ -5512,98 +6731,139 @@ impl Render for NyxAppView {
             .overflow_hidden()
             // Layer 0: Full-window Gaussian-blurred luminous album artwork aurora
             .child(self.render_ambient_backdrop(t))
-            // Layer 1: Unified Seamless Translucent Outer Shell
-            .child(
-                div()
-                    .relative()
-                    .size_full()
-                    .bg(rgba(t.shell_tint))
-                    .flex()
-                    .overflow_hidden()
-                    .child(self.render_sidebar(t, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .child(self.render_topbar(t, cx))
-                            // Separated Floating Rounded Frosted Glass Page Frame (`.page-frame`)
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex_1()
-                                    .mr(px(12.0))
-                                    .mb(px(12.0))
-                                    .ml(px(frame_ml))
-                                    .rounded(px(20.0))
-                                    .overflow_hidden()
-                                    .bg(frame_bg)
-                                    .border_1()
-                                    .border_color(rgba(t.glass_border))
-                                    .shadow(vec![BoxShadow {
-                                        color: rgba(t.shadow_color).into(),
-                                        offset: point(px(0.0), px(22.0)),
-                                        blur_radius: px(54.0),
-                                        spread_radius: px(0.0),
-                                    }])
-                                    // Top 1px specular glass rim highlight
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .top_0()
-                                            .left(px(18.0))
-                                            .right(px(18.0))
-                                            .h(px(1.0))
-                                            .bg(rgba(t.glass_rim)),
-                                    )
-                                    .when(self.imm_anim < 0.995, |el| {
-                                        el.child(self.render_main_stage(t, cx))
-                                    })
-                                    .when(can_back && back_op > 0.02, |el| {
-                                        el.child(
+            // Layer 1: Unified Seamless Translucent Outer Shell (fades cleanly when Cinema opens)
+            .when(self.cinema_anim < 0.995, |el| {
+                el.child(
+                    div()
+                        .relative()
+                        .size_full()
+                        .opacity(1.0 - self.cinema_anim)
+                        .bg(rgba(t.shell_tint))
+                        .flex()
+                        .overflow_hidden()
+                        .child(self.render_sidebar(t, cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(self.render_topbar(t, cx))
+                                // Separated Floating Rounded Frosted Glass Page Frame (`.page-frame`)
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .mr(px(12.0))
+                                        .mb(px(12.0))
+                                        .ml(px(frame_ml))
+                                        .rounded(px(20.0))
+                                        .overflow_hidden()
+                                        .bg(frame_bg)
+                                        .border_1()
+                                        .border_color(rgba(t.glass_border))
+                                        .shadow(vec![BoxShadow {
+                                            color: rgba(t.shadow_color).into(),
+                                            offset: point(px(0.0), px(22.0)),
+                                            blur_radius: px(54.0),
+                                            spread_radius: px(0.0),
+                                        }])
+                                        // Smooth top inner glass gloss (clipped cleanly by rounded corners)
+                                        .child(
                                             div()
-                                                .id("btn-nav-back")
                                                 .absolute()
-                                                .top(px(24.0))
-                                                .left(px(26.0))
-                                                .w(px(34.0))
-                                                .h(px(34.0))
-                                                .rounded(px(999.0))
-                                                .opacity(back_op)
-                                                .bg(rgba(t.surface_card_hover))
-                                                .border_1()
-                                                .border_color(rgba(t.border_bright))
-                                                .shadow(vec![BoxShadow {
-                                                    color: rgba(t.shadow_color).into(),
-                                                    offset: point(px(0.0), px(6.0)),
-                                                    blur_radius: px(16.0),
-                                                    spread_radius: px(0.0),
-                                                }])
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .hover(move |s| s.bg(rgba(t.hover_wash)))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.navigate_back();
-                                                    cx.notify();
-                                                }))
-                                                .child(icon_svg(
-                                                    "icons/back.svg",
-                                                    15.0,
-                                                    t.text_primary,
+                                                .top_0()
+                                                .left_0()
+                                                .right_0()
+                                                .h(px(22.0))
+                                                .bg(linear_gradient(
+                                                    180.0,
+                                                    linear_color_stop(
+                                                        rgba(if t.is_light {
+                                                            0xffffff48
+                                                        } else {
+                                                            0xffffff0e
+                                                        }),
+                                                        0.0,
+                                                    ),
+                                                    linear_color_stop(rgba(0x00000000), 1.0),
                                                 )),
                                         )
-                                    })
-                                    .when(self.imm_anim > 0.005, |el| {
-                                        el.child(self.render_immersive_overlay(t, cx))
-                                    })
-                                    .child(self.render_playbar_capsule(t, cx)),
-                            ),
-                    ),
-            )
+                                        .when(self.imm_anim < 0.995, |el| {
+                                            el.child(self.render_main_stage(t, cx))
+                                        })
+                                        // Subtle bottom fade scrim so scrolling covers melt behind the playbar
+                                        .when(self.imm_anim < 0.95, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .right_0()
+                                                    .bottom_0()
+                                                    .h(px(108.0))
+                                                    .bg(linear_gradient(
+                                                        180.0,
+                                                        linear_color_stop(rgba(0x00000000), 0.0),
+                                                        linear_color_stop(
+                                                            rgba(if t.is_light {
+                                                                0xf4f6fccc
+                                                            } else {
+                                                                0x0b0b0ee2
+                                                            }),
+                                                            1.0,
+                                                        ),
+                                                    )),
+                                            )
+                                        })
+                                        .when(can_back && back_op > 0.02, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("btn-nav-back")
+                                                    .absolute()
+                                                    .top(px(24.0))
+                                                    .left(px(26.0))
+                                                    .w(px(34.0))
+                                                    .h(px(34.0))
+                                                    .rounded(px(999.0))
+                                                    .opacity(back_op)
+                                                    .bg(rgba(t.surface_card_hover))
+                                                    .border_1()
+                                                    .border_color(rgba(t.border_bright))
+                                                    .shadow(vec![BoxShadow {
+                                                        color: rgba(t.shadow_color).into(),
+                                                        offset: point(px(0.0), px(6.0)),
+                                                        blur_radius: px(16.0),
+                                                        spread_radius: px(0.0),
+                                                    }])
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(rgba(t.hover_wash)))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.navigate_back();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon_svg(
+                                                        "icons/back.svg",
+                                                        15.0,
+                                                        t.text_primary,
+                                                    )),
+                                            )
+                                        })
+                                        .when(self.imm_anim > 0.005, |el| {
+                                            el.child(self.render_immersive_overlay(t, cx))
+                                        })
+                                        .child(self.render_playbar_capsule(t, cx)),
+                                ),
+                        ),
+                )
+            })
+            // Layer 2: Edge-to-Edge Full-Screen Cinema Player Overlay (Image 6!)
+            .when(self.cinema_anim > 0.005, |el| {
+                el.child(self.render_cinema_overlay(t, cx))
+            })
             .when_some(toast_el, |el, toast| el.child(toast))
     }
 }

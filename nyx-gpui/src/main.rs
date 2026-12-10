@@ -15,6 +15,7 @@ mod app_view;
 mod art_cache;
 mod icons;
 mod settings;
+mod win_audio;
 
 use app_view::NyxAppView;
 use discord_rpc::DiscordRpcState;
