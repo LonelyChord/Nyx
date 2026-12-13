@@ -27,6 +27,7 @@ mod sound_check;
 mod spotify_api;
 mod squircle;
 mod state;
+mod tray_popup;
 mod ui;
 mod updater;
 
@@ -70,22 +71,19 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-    HICON, IsIconic, IsWindowVisible, IsZoomed, LoadCursorW, LoadIconW,
-    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
-    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM,
-    MF_SEPARATOR, MF_STRING, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_ALLINPUT,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
+    GetWindowLongPtrW, GetWindowRect, HICON, IsIconic, IsWindowVisible, IsZoomed, LoadCursorW,
+    LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW,
+    IDC_HAND, IDC_IBEAM, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_ALLINPUT,
     SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-    TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -128,39 +126,6 @@ fn remove_tray_icon(hwnd: HWND) {
     };
     unsafe {
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-    }
-}
-
-fn show_tray_menu(hwnd: HWND, playing: bool) {
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return;
-        };
-        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_SHOW, w!("顯示 Nyx"));
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_CMD_TOGGLE,
-            if playing { w!("暫停播放") } else { w!("繼續播放") },
-        );
-        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_NEXT, w!("下一首"));
-        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_PREV, w!("上一首"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_QUIT, w!("完全結束 Nyx"));
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(
-            menu,
-            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
-            pt.x,
-            pt.y,
-            Some(0),
-            hwnd,
-            None,
-        );
-        let _ = DestroyMenu(menu);
     }
 }
 
@@ -882,7 +847,26 @@ unsafe extern "system" fn wnd_proc(
                     ctx.dirty = true;
                 }
                 WM_RBUTTONUP => {
-                    show_tray_menu(hwnd, ctx.state.snap.playing);
+                    let (title, artist) = ctx
+                        .state
+                        .snap
+                        .now_playing
+                        .as_ref()
+                        .map(|t| (t.title.clone(), t.artist.clone()))
+                        .unwrap_or_default();
+                    tray_popup::show_tray_popup(tray_popup::TrayPopupInfo {
+                        main_hwnd: hwnd,
+                        title,
+                        artist,
+                        playing: ctx.state.snap.playing,
+                        is_light: ctx.state.settings.light_theme,
+                        accent_rgb: ctx.state.accent_solid_cur,
+                        cmd_show: TRAY_CMD_SHOW,
+                        cmd_toggle: TRAY_CMD_TOGGLE,
+                        cmd_next: TRAY_CMD_NEXT,
+                        cmd_prev: TRAY_CMD_PREV,
+                        cmd_quit: TRAY_CMD_QUIT,
+                    });
                 }
                 _ => {}
             }
@@ -928,6 +912,7 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_DESTROY => {
+            tray_popup::close_tray_popup();
             remove_tray_icon(hwnd);
             ctx.should_quit = true;
             PostQuitMessage(0);

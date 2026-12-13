@@ -634,7 +634,13 @@ pub fn render_frame(
     // ---- LAYER 3: 1:1 Shared-Element FLIP Flying Artwork ----
     render_artwork_flight(gpu, state, pal);
 
-    // ---- LAYER 3.5: Floating Liquid Glass Track Context Menu & Create Playlist Modal ----
+    // ---- LAYER 3.5: True Frosted Optical Liquid Glass Floating Menus & Modals ----
+    if state.track_menu.is_some()
+        || state.create_playlist_modal.is_some()
+        || state.spotify_device_menu_open
+    {
+        gpu.capture_and_blur_backdrop();
+    }
     if state.track_menu.is_some() {
         render_track_context_menu(gpu, state, pal, w, h, &mut frame);
     }
@@ -5836,28 +5842,36 @@ fn render_track_context_menu(
     py = py.clamp(48.0, (h - menu_h - 14.0).max(48.0));
     let mr = RectF::new(px, py + (1.0 - t) * -6.0, menu_w, menu_h);
 
-    gpu.draw_directional_shadow(mr, 14.0, 0.85, pal.is_light, None, t);
+    gpu.draw_directional_shadow(mr, 16.0, 0.90, pal.is_light, None, t);
     gpu.draw_liquid_glass(GlassParams {
         rect: mr,
-        radius: 14.0,
+        radius: 16.0,
         is_light: pal.is_light,
         tint_rgb: pal.glass_tint_rgb,
-        tint_strength: if pal.is_light { 0.72 } else { 0.78 },
-        refraction_px: 10.0,
-        dispersion_px: 1.2,
+        tint_strength: if pal.is_light { 0.44 } else { 0.38 },
+        refraction_px: 13.0,
+        dispersion_px: 1.6,
         accent_rgb: pal.accent_solid_rgb,
-        accent_mix: 0.16,
-        extra_glow: 0.10,
+        accent_mix: 0.22,
+        extra_glow: 0.18,
     });
     gpu.fill_squircle(
         mr,
-        14.0,
+        16.0,
         color_rgba(
-            if pal.is_light { 0xffffff } else { 0x12131c },
-            if pal.is_light { 0.84 * t } else { 0.76 * t },
+            if pal.is_light { 0xffffff } else { 0x10121b },
+            if pal.is_light { 0.22 * t } else { 0.16 * t },
         ),
     );
-    gpu.stroke_squircle(mr, 14.0, pal.border_bright, 1.0);
+    gpu.stroke_squircle(
+        mr,
+        16.0,
+        color_rgba(
+            if pal.is_light { 0xffffff } else { 0xffffff },
+            if pal.is_light { 0.72 * t } else { 0.22 * t },
+        ),
+        1.0,
+    );
     frame.push_hit(mr, UiAction::Occlude, false);
 
     // Mini track header
@@ -5983,8 +5997,15 @@ fn render_track_context_menu(
     if menu.show_playlists {
         let box_h = (shown_pls as f32) * 30.0 + 30.0;
         let sub_r = RectF::new(mr.x + 10.0, cy, menu_w - 20.0, box_h);
-        gpu.fill_squircle(sub_r, 9.0, pal.input_bg);
-        gpu.stroke_squircle(sub_r, 9.0, pal.border_subtle, 0.8);
+        gpu.fill_squircle(
+            sub_r,
+            10.0,
+            color_rgba(
+                if pal.is_light { 0x0f172a } else { 0xffffff },
+                if pal.is_light { 0.06 * t } else { 0.08 * t },
+            ),
+        );
+        gpu.stroke_squircle(sub_r, 10.0, pal.border_subtle, 0.8);
         let mut sy = cy + 2.0;
         for pl in playlists.iter().take(6) {
             let pr = RectF::new(sub_r.x + 4.0, sy, sub_r.w - 8.0, 28.0);
@@ -6149,22 +6170,27 @@ fn render_create_playlist_modal(
         radius: 18.0,
         is_light: pal.is_light,
         tint_rgb: pal.glass_tint_rgb,
-        tint_strength: if pal.is_light { 0.78 } else { 0.82 },
-        refraction_px: 12.0,
-        dispersion_px: 1.4,
+        tint_strength: if pal.is_light { 0.48 } else { 0.44 },
+        refraction_px: 14.0,
+        dispersion_px: 1.6,
         accent_rgb: pal.accent_solid_rgb,
-        accent_mix: 0.20,
-        extra_glow: 0.12,
+        accent_mix: 0.22,
+        extra_glow: 0.16,
     });
     gpu.fill_squircle(
         mr,
         18.0,
         color_rgba(
-            if pal.is_light { 0xffffff } else { 0x131520 },
-            if pal.is_light { 0.88 * t } else { 0.82 * t },
+            if pal.is_light { 0xffffff } else { 0x10121c },
+            if pal.is_light { 0.28 * t } else { 0.20 * t },
         ),
     );
-    gpu.stroke_squircle(mr, 18.0, pal.border_bright, 1.1);
+    gpu.stroke_squircle(
+        mr,
+        18.0,
+        color_rgba(0xffffff, if pal.is_light { 0.78 * t } else { 0.22 * t }),
+        1.0,
+    );
     frame.push_hit(mr, UiAction::Occlude, false);
 
     gpu.draw_text(
@@ -6329,22 +6355,22 @@ fn render_spotify_device_menu(
         radius: 16.0,
         is_light: pal.is_light,
         tint_rgb: pal.glass_tint_rgb,
-        tint_strength: if pal.is_light { 0.74 } else { 0.80 },
-        refraction_px: 10.0,
-        dispersion_px: 1.2,
+        tint_strength: if pal.is_light { 0.46 } else { 0.42 },
+        refraction_px: 13.0,
+        dispersion_px: 1.5,
         accent_rgb: [0.11, 0.72, 0.33],
-        accent_mix: 0.18,
-        extra_glow: 0.12,
+        accent_mix: 0.22,
+        extra_glow: 0.16,
     });
     gpu.fill_squircle(
         mr,
         16.0,
         color_rgba(
-            if pal.is_light { 0xffffff } else { 0x11151a },
-            if pal.is_light { 0.86 } else { 0.82 },
+            if pal.is_light { 0xffffff } else { 0x0e1417 },
+            if pal.is_light { 0.24 } else { 0.18 },
         ),
     );
-    gpu.stroke_squircle(mr, 16.0, color_rgba(SPOTIFY_GREEN, 0.42), 1.0);
+    gpu.stroke_squircle(mr, 16.0, color_rgba(SPOTIFY_GREEN, 0.45), 1.0);
     frame.push_hit(mr, UiAction::Occlude, false);
 
     // Header + Refresh button
