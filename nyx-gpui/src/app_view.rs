@@ -3027,6 +3027,7 @@ impl NyxAppView {
                             .child(
                                 div()
                                     .id((section_id, i * 2 + 1))
+                                    .occlude()
                                     .absolute()
                                     .right(px(9.0))
                                     .bottom(px(9.0))
@@ -5360,6 +5361,8 @@ impl NyxAppView {
         let pill_left = 4.0 + self.imm_tab_pill_anim * (pill_w + 4.0);
 
         div()
+            .id("immersive-overlay")
+            .occlude()
             .absolute()
             .inset_0()
             .rounded(px(20.0))
@@ -5720,6 +5723,8 @@ impl NyxAppView {
         let backdrop_veil = if t.is_light { 0xf8faff76 } else { 0x0a0b1044 };
 
         div()
+            .id("cinema-overlay")
+            .occlude()
             .absolute()
             .inset_0()
             .opacity(cin_t)
@@ -6635,6 +6640,8 @@ impl NyxAppView {
             .justify_center()
             .child(
                 div()
+                    .id("playbar-capsule")
+                    .occlude()
                     .relative()
                     .w_full()
                     .max_w(px(880.0))
@@ -7260,6 +7267,7 @@ impl Render for NyxAppView {
                 0x142420ee
             };
             div()
+                .occlude()
                 .absolute()
                 .top(px(54.0 + slide_y))
                 .right(px(24.0))
@@ -7388,6 +7396,7 @@ impl Render for NyxAppView {
                                             el.child(
                                                 div()
                                                     .id("btn-nav-back")
+                                                    .occlude()
                                                     .absolute()
                                                     .top(px(24.0))
                                                     .left(px(26.0))
