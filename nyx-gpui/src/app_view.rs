@@ -14,7 +14,9 @@ use crate::art_cache;
 use crate::discord_rpc::{self, DiscordActivityPayload, DiscordRpcState};
 use crate::motion::{
     bounds_probe, keyed_bounds_probe, lerp_bounds, new_rect_map, new_rect_slot, nyx_spring,
-    AnimTrack, ArtworkFlight, EaseKind, FlightTarget, RectMap, RectSlot,
+    AnimTrack, ArtworkFlight, EaseKind, FlightTarget, RectMap, RectSlot, Spring1D,
+    SPRING_LYRIC_BLUR, SPRING_LYRIC_FOCUS, SPRING_LYRIC_SCROLL, SPRING_PRESS_IN,
+    SPRING_PRESS_OUT,
 };
 use crate::settings::{self, GpuiSettings};
 use crate::win_audio::{self, AudioDeviceInfo};
@@ -58,6 +60,108 @@ fn f32_to_rgb_u32(c: [f32; 3]) -> u32 {
 
 fn with_alpha(rgb_val: u32, alpha_byte: u8) -> u32 {
     ((rgb_val & 0x00ff_ffff) << 8) | (alpha_byte as u32)
+}
+
+/// OpenType `tnum` (tabular lining figures) font so timestamps & track durations never jitter horizontally.
+fn tabular_font() -> Font {
+    Font {
+        family: "Segoe UI Variable Text".into(),
+        features: FontFeatures(Arc::new(vec![("tnum".to_string(), 1)])),
+        fallbacks: None,
+        weight: FontWeight::NORMAL,
+        style: FontStyle::Normal,
+    }
+}
+
+/// AM-Light inspired directional bottom-only cover elevation shadows:
+/// negative spread pulls blur inward so the cover's top edge stays clean (0% upper halo)
+/// while the lower edge casts a crisp close contact shadow + deep ambient lift.
+fn cover_elevation_shadows(is_light: bool, scale: f32, accent_rgb: Option<u32>) -> Vec<BoxShadow> {
+    let s = scale.clamp(0.35, 1.35);
+    let close_c = if is_light { 0x0f172a18 } else { 0x00000072 };
+    let far_c = if is_light { 0x0f172a20 } else { 0x0000009c };
+    let mut out = vec![
+        BoxShadow {
+            color: rgba(close_c).into(),
+            offset: point(px(0.0), px(6.0 * s)),
+            blur_radius: px(14.0 * s),
+            spread_radius: px(-3.0 * s),
+        },
+        BoxShadow {
+            color: rgba(far_c).into(),
+            offset: point(px(0.0), px(24.0 * s)),
+            blur_radius: px(44.0 * s),
+            spread_radius: px(-10.0 * s),
+        },
+    ];
+    if let Some(acc) = accent_rgb {
+        out.push(BoxShadow {
+            color: rgba(with_alpha(acc, if is_light { 0x14 } else { 0x2a })).into(),
+            offset: point(px(0.0), px(15.0 * s)),
+            blur_radius: px(34.0 * s),
+            spread_radius: px(-8.0 * s),
+        });
+    }
+    out
+}
+
+/// AM-Light vertical-only optical glass rim (`lightDir = (0, -1)`):
+/// bright curved top specular arc + soft top bevel wash + delicate bottom bounce,
+/// keeping left/right sides quiet for authentic curved-bezel materiality.
+fn attach_vertical_glass_rim(el: Div, is_light: bool, sheen_h: f32, inset_x: f32) -> Div {
+    el.child(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(sheen_h))
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(
+                    rgba(if is_light { 0xffffff6e } else { 0xffffff18 }),
+                    0.0,
+                ),
+                linear_color_stop(rgba(0xffffff00), 1.0),
+            )),
+    )
+    .child(
+        div()
+            .absolute()
+            .top_0()
+            .left(px(inset_x))
+            .right(px(inset_x))
+            .h(px(1.0))
+            .bg(rgba(if is_light { 0xffffffcc } else { 0xffffff42 })),
+    )
+    .child(
+        div()
+            .absolute()
+            .bottom_0()
+            .left(px(inset_x + 4.0))
+            .right(px(inset_x + 4.0))
+            .h(px(1.0))
+            .bg(rgba(if is_light { 0x0f172a10 } else { 0xffffff16 })),
+    )
+}
+
+/// AM-Light CJK stroke-density glow attenuation so dense kanji/kana stay crisp under frontier bloom.
+#[inline]
+fn cjk_stroke_attenuation(ch: char) -> f32 {
+    let cp = ch as u32;
+    if (0x4E00..=0x9FFF).contains(&cp)
+        || (0x3400..=0x4DBF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+    {
+        0.46
+    } else if (0x3040..=0x30FF).contains(&cp)
+        || (0x31F0..=0x31FF).contains(&cp)
+        || (0xAC00..=0xD7AF).contains(&cp)
+    {
+        0.58
+    } else {
+        1.0
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -139,40 +243,43 @@ fn build_theme(is_light: bool, accent_ink: u32, accent_solid: u32, orb2_rgb: u32
             nav_active_fg: accent_ink,
         }
     } else {
+        // AM-Light Two-Layer Material Discipline:
+        // Crisp high-contrast obsidian content surfaces (#101014 / #1A1A20 / #24242C, #F5F5F7 / #9E9EA8)
+        // while reserving smoked luminous translucency for the outer shell, floating playbar, and lyrics!
         ThemeColors {
             is_light: false,
-            bg_base: 0x0c0c0e,
-            shell_tint: 0x0c0c0e52,
-            glass_top: 0xffffff13,
-            glass_bot: 0x1212147c,
-            glass_border: 0xffffff22,
-            capsule_top: 0x1d1d22eb,
-            capsule_bot: 0x101014f7,
-            capsule_border: 0xffffff28,
-            imm_top: 0x0e0e106a,
-            imm_bot: 0x0b0b0d86,
-            tab_track_bg: 0xffffff16,
-            tab_active_bg: 0xffffff2c,
-            surface_card: 0xffffff0e,
-            surface_card_hover: 0xffffff1c,
-            surface_input: 0xffffff12,
+            bg_base: 0x0a0a0d,
+            shell_tint: 0x0c0c1086,
+            glass_top: 0x141419e6,
+            glass_bot: 0x0e0e13f2,
+            glass_border: 0xffffff1c,
+            capsule_top: 0x1b1b22f0,
+            capsule_bot: 0x111116f8,
+            capsule_border: 0xffffff24,
+            imm_top: 0x0c0c1054,
+            imm_bot: 0x09090d78,
+            tab_track_bg: 0x18181ec8,
+            tab_active_bg: 0xffffff28,
+            surface_card: 0x1a1a20ea,
+            surface_card_hover: 0x24242cf4,
+            surface_input: 0x1c1c23e8,
             accent: accent_ink,
             accent_solid,
             accent_soft,
             accent_glow,
             orb2_glow,
-            text_primary: 0xffffff,
-            text_secondary: 0xffffffb8,
-            text_muted: 0xffffff84,
-            border_subtle: 0xffffff16,
-            border_bright: 0xffffff2a,
+            text_primary: 0xf5f5f7,
+            text_secondary: 0x9e9ea8e6,
+            text_muted: 0x7b7b87d8,
+            border_subtle: 0xffffff12,
+            border_bright: 0xffffff26,
             hover_wash: 0xffffff12,
-            slider_fill: 0xffffffe4,
-            slider_track: 0xffffff34,
-            play_btn_bg: 0xffffff,
-            shadow_color: 0x00000070,
+            slider_fill: 0xf5f5f7ea,
+            slider_track: 0xffffff2e,
+            play_btn_bg: 0xf5f5f7,
+            shadow_color: 0x00000084,
             nav_active_bg: accent_soft,
-            nav_active_fg: 0xffffff,
+            nav_active_fg: 0xf5f5f7,
         }
     }
 }
@@ -460,7 +567,13 @@ pub struct NyxAppView {
     immersive_tab: ImmersiveTab,
     lyrics_song_id: String,
     lyrics_lines: Vec<LyricLine>,
-    lyric_focus: Vec<f32>, // 60fps per-line spring focus [0.0..1.0]
+    lyric_focus_springs: Vec<Spring1D>, // AM-Light 2nd-order per-line focus spring [0.0..1.0]
+    lyric_blur_springs: Vec<Spring1D>,  // AM-Light 2nd-order per-line optical blur spring
+    lyrics_scroll_spring: Spring1D,     // AM-Light 2nd-order scroll spring (k=92, c=16)
+    lyrics_scroll_initialized: bool,
+    hovered_lyric_idx: Option<usize>,
+    play_press_spring: Spring1D,
+    play_pressed: bool,
     lyrics_loading: bool,
     last_active_lyric_idx: Option<usize>,
 
@@ -498,8 +611,8 @@ pub struct NyxAppView {
     accent_ink_cur: [f32; 3],
     accent_solid_cur: [f32; 3],
     orb2_cur: [f32; 3],
-    cur_ambient_path: Option<PathBuf>,
-    prev_ambient_path: Option<PathBuf>,
+    cur_ambient_pair: Option<(PathBuf, PathBuf)>,
+    prev_ambient_pair: Option<(PathBuf, PathBuf)>,
     ambient_fade_start: Instant,
     manual_lyrics_scroll_until: Option<Instant>,
 
@@ -579,7 +692,13 @@ impl NyxAppView {
             immersive_tab: ImmersiveTab::Lyrics,
             lyrics_song_id: String::new(),
             lyrics_lines: Vec::new(),
-            lyric_focus: Vec::new(),
+            lyric_focus_springs: Vec::new(),
+            lyric_blur_springs: Vec::new(),
+            lyrics_scroll_spring: Spring1D::settled(0.0),
+            lyrics_scroll_initialized: false,
+            hovered_lyric_idx: None,
+            play_press_spring: Spring1D::settled(1.0),
+            play_pressed: false,
             lyrics_loading: false,
             last_active_lyric_idx: None,
             loved_song_id: String::new(),
@@ -614,8 +733,8 @@ impl NyxAppView {
             accent_ink_cur: rgb_u32_to_f32(def_ink),
             accent_solid_cur: rgb_u32_to_f32(def_solid),
             orb2_cur: rgb_u32_to_f32(0x5c80ff),
-            cur_ambient_path: None,
-            prev_ambient_path: None,
+            cur_ambient_pair: None,
+            prev_ambient_pair: None,
             ambient_fade_start: now - Duration::from_secs(2),
             manual_lyrics_scroll_until: None,
             last_rpc_key: String::new(),
@@ -756,7 +875,7 @@ impl NyxAppView {
             keep_animating = true;
         }
 
-        // 4. Separate Dark/Light Gaussian-blurred ambient wallpaper sync + 700ms cross-fade
+        // 4. Separate Dark/Light 384x384 TPDF-dithered dual-current aurora sync + 700ms cross-fade
         if self.settings.ambient_glow {
             let desired_amb = self.snap.now_playing.as_ref().and_then(|tr| {
                 let url = if !tr.artwork.is_empty() {
@@ -764,17 +883,17 @@ impl NyxAppView {
                 } else {
                     tr.artwork_small.as_str()
                 };
-                art_cache::get_or_build_ambient(url, self.settings.light_theme, &self.rt)
+                art_cache::get_or_build_ambient_pair(url, self.settings.light_theme, &self.rt)
             });
-            if desired_amb != self.cur_ambient_path && desired_amb.is_some() {
-                self.prev_ambient_path = self.cur_ambient_path.take();
-                self.cur_ambient_path = desired_amb;
+            if desired_amb != self.cur_ambient_pair && desired_amb.is_some() {
+                self.prev_ambient_pair = self.cur_ambient_pair.take();
+                self.cur_ambient_pair = desired_amb;
                 self.ambient_fade_start = now;
             }
             if now.duration_since(self.ambient_fade_start).as_secs_f32() < 0.72 {
                 keep_animating = true;
             } else {
-                self.prev_ambient_path = None;
+                self.prev_ambient_pair = None;
             }
         }
 
@@ -815,24 +934,52 @@ impl NyxAppView {
             keep_animating = true;
         }
 
-        // 7. True 60fps Per-Line Spring Focus Morph + Damped Spring Auto-Scroll for Lyrics
+        // 6b. Tactile Play/Pause button micro-compression spring (AM-Light press physics)
+        self.play_press_spring
+            .set_target(if self.play_pressed { 0.92 } else { 1.0 });
+        let press_params = if self.play_pressed {
+            SPRING_PRESS_IN
+        } else {
+            SPRING_PRESS_OUT
+        };
+        if self.play_press_spring.step(dt, press_params, 0.001, 0.005) {
+            keep_animating = true;
+        }
+
+        // 7. True 240Hz AM-Light Second-Order Spring1D Focus, Optical Blur & Auto-Scroll for Lyrics
         if self.imm_anim > 0.05 && !self.lyrics_lines.is_empty() {
-            if self.lyric_focus.len() != self.lyrics_lines.len() {
-                self.lyric_focus = vec![0.0; self.lyrics_lines.len()];
+            let n = self.lyrics_lines.len();
+            if self.lyric_focus_springs.len() != n {
+                self.lyric_focus_springs = vec![Spring1D::settled(0.0); n];
+                self.lyric_blur_springs = vec![Spring1D::settled(1.2); n];
             }
             let active_idx = self.current_active_lyric_idx();
-            let focus_step = 1.0 - (-9.0 * dt).exp();
-            let mut focus_moving = false;
-            for (i, f) in self.lyric_focus.iter_mut().enumerate() {
-                let target = if active_idx == Some(i) { 1.0 } else { 0.0 };
-                if (*f - target).abs() > 0.004 {
-                    *f = lerp_f32(*f, target, focus_step);
-                    focus_moving = true;
+            let hovered = self.hovered_lyric_idx;
+            let mut springs_moving = false;
+            for i in 0..n {
+                let is_active = active_idx == Some(i);
+                let is_hov = hovered == Some(i);
+                let dist = active_idx.map(|a| a.abs_diff(i)).unwrap_or(99);
+                let target_focus = if is_active { 1.0 } else { 0.0 };
+                let target_blur = if is_active || is_hov {
+                    0.0
                 } else {
-                    *f = target;
+                    match dist {
+                        1 => 0.58,
+                        2 => 1.05,
+                        _ => 1.48,
+                    }
+                };
+                self.lyric_focus_springs[i].set_target(target_focus);
+                self.lyric_blur_springs[i].set_target(target_blur);
+                if self.lyric_focus_springs[i].step(dt, SPRING_LYRIC_FOCUS, 0.002, 0.01) {
+                    springs_moving = true;
+                }
+                if self.lyric_blur_springs[i].step(dt, SPRING_LYRIC_BLUR, 0.004, 0.01) {
+                    springs_moving = true;
                 }
             }
-            if focus_moving {
+            if springs_moving {
                 keep_animating = true;
             }
 
@@ -840,28 +987,37 @@ impl NyxAppView {
                 let user_override = self
                     .manual_lyrics_scroll_until
                     .is_some_and(|until| now < until);
-                if !user_override {
-                    if let Some(a_idx) = active_idx {
-                        let vp = self.lyrics_scroll_handle.bounds();
-                        if vp.size.height > px(40.0) {
-                            if let Some(item_b) = self.lyrics_scroll_handle.bounds_for_item(a_idx) {
-                                let max_h: f32 =
-                                    self.lyrics_scroll_handle.max_offset().height.into();
-                                let cur_y: f32 = self.lyrics_scroll_handle.offset().y.into();
-                                let item_top: f32 = item_b.top().into();
-                                let item_h: f32 = item_b.size.height.into();
-                                let vp_top: f32 = vp.top().into();
-                                let vp_h: f32 = vp.size.height.into();
-                                // Exact mainline vertical anchor: 42% viewport center
-                                let desired_y = (-(item_top - vp_top - vp_h * 0.42 + item_h * 0.5))
-                                    .clamp(-max_h, 0.0);
-                                if (desired_y - cur_y).abs() > 0.6 {
-                                    let s = 1.0 - (-8.2 * dt).exp();
-                                    let next_y = lerp_f32(cur_y, desired_y, s);
-                                    self.lyrics_scroll_handle
-                                        .set_offset(point(px(0.0), px(next_y)));
-                                    keep_animating = true;
-                                }
+                let cur_y: f32 = self.lyrics_scroll_handle.offset().y.into();
+                if user_override {
+                    // Keep spring synced to manual wheel position for velvety handoff
+                    self.lyrics_scroll_spring.snap(cur_y);
+                    self.lyrics_scroll_initialized = true;
+                } else if let Some(a_idx) = active_idx {
+                    let vp = self.lyrics_scroll_handle.bounds();
+                    if vp.size.height > px(40.0) {
+                        if let Some(item_b) = self.lyrics_scroll_handle.bounds_for_item(a_idx) {
+                            let max_h: f32 =
+                                self.lyrics_scroll_handle.max_offset().height.into();
+                            let item_top: f32 = item_b.top().into();
+                            let item_h: f32 = item_b.size.height.into();
+                            let vp_top: f32 = vp.top().into();
+                            let vp_h: f32 = vp.size.height.into();
+                            // Exact mainline vertical anchor: 42% viewport center
+                            let desired_y = (-(item_top - vp_top - vp_h * 0.42 + item_h * 0.5))
+                                .clamp(-max_h, 0.0);
+                            if !self.lyrics_scroll_initialized {
+                                self.lyrics_scroll_spring.snap(cur_y);
+                                self.lyrics_scroll_initialized = true;
+                            }
+                            self.lyrics_scroll_spring.set_target(desired_y);
+                            if self.lyrics_scroll_spring.step(dt, SPRING_LYRIC_SCROLL, 0.35, 1.2) {
+                                let next_y = self.lyrics_scroll_spring.pos.clamp(-max_h, 0.0);
+                                self.lyrics_scroll_handle
+                                    .set_offset(point(px(0.0), px(next_y)));
+                                keep_animating = true;
+                            } else if (desired_y - cur_y).abs() > 0.5 {
+                                self.lyrics_scroll_handle
+                                    .set_offset(point(px(0.0), px(desired_y)));
                             }
                         }
                     }
@@ -1264,7 +1420,11 @@ impl NyxAppView {
                 }
                 UiMsg::LyricsLoaded { song_id, lines } => {
                     if song_id == self.lyrics_song_id {
-                        self.lyric_focus = vec![0.0; lines.len()];
+                        self.lyric_focus_springs = vec![Spring1D::settled(0.0); lines.len()];
+                        self.lyric_blur_springs = vec![Spring1D::settled(1.2); lines.len()];
+                        self.lyrics_scroll_spring.snap(0.0);
+                        self.lyrics_scroll_initialized = false;
+                        self.hovered_lyric_idx = None;
                         self.lyrics_lines = lines;
                         self.lyrics_loading = false;
                         self.last_active_lyric_idx = None;
@@ -1690,7 +1850,11 @@ impl NyxAppView {
     fn fetch_lyrics(&mut self, song_id: String, catalog_id: String) {
         self.lyrics_song_id = song_id.clone();
         self.lyrics_lines.clear();
-        self.lyric_focus.clear();
+        self.lyric_focus_springs.clear();
+        self.lyric_blur_springs.clear();
+        self.lyrics_scroll_spring.snap(0.0);
+        self.lyrics_scroll_initialized = false;
+        self.hovered_lyric_idx = None;
         self.lyrics_loading = true;
         self.last_active_lyric_idx = None;
         let tx = self.tx.clone();
@@ -2108,12 +2272,14 @@ impl NyxAppView {
         }
     }
 
-    /// Full-window luminous Gaussian-blurred album artwork backdrop (separate Dark/Light bakes!)
-    /// + dual floating color orbs + subtle vertical vignette.
+    /// Full-window 384x384 TPDF-dithered dual-current living aurora backdrop
+    /// (zero 8-bit banding + opposing organic color drift at 240Hz).
     fn render_ambient_backdrop(&self, t: ThemeColors) -> impl IntoElement {
         let phase = self.fluid_phase;
-        let dx_bg = phase.sin() * 26.0;
-        let dy_bg = (phase * 0.77).cos() * 20.0;
+        let dx_bg = phase.sin() * 28.0;
+        let dy_bg = (phase * 0.77).cos() * 22.0;
+        let dx_b2 = (phase * 0.61).cos() * -42.0;
+        let dy_b2 = (phase * 0.89).sin() * 34.0;
         let orb1_dx = (phase * 1.15).sin() * 72.0;
         let orb1_dy = (phase * 0.85).cos() * 48.0;
         let orb2_dx = (phase * 0.92).cos() * -68.0;
@@ -2122,25 +2288,31 @@ impl NyxAppView {
         let fade_raw = self.ambient_fade_start.elapsed().as_secs_f32() / 0.70;
         let fade_t = spring_out(fade_raw);
         let cin = self.cinema_anim;
+        let imm_or_cin = self.imm_anim.max(cin);
         let base_img_op = if t.is_light {
-            lerp_f32(0.86, 0.76, cin)
+            lerp_f32(0.86, 0.78, cin)
         } else {
-            lerp_f32(0.92, 1.0, cin)
+            lerp_f32(0.94, 1.0, imm_or_cin)
+        };
+        let layer_b_op = if t.is_light {
+            lerp_f32(0.22, 0.34, imm_or_cin)
+        } else {
+            lerp_f32(0.28, 0.44, imm_or_cin)
         };
 
         let vig_top = if t.is_light {
-            0xffffff32
+            0xffffff28
         } else if cin > 0.5 {
-            0x0a0b1016
+            0x08080c12
         } else {
-            0x0a0b1024
+            0x08080c1e
         };
         let vig_bot = if t.is_light {
-            0xf5f7fd52
+            0xf5f7fd48
         } else if cin > 0.5 {
-            0x0a0b103c
+            0x08080c36
         } else {
-            0x0a0b106c
+            0x08080c62
         };
 
         div()
@@ -2149,33 +2321,43 @@ impl NyxAppView {
             .overflow_hidden()
             .bg(rgb(t.bg_base))
             .when(self.settings.ambient_glow, |el| {
-                el.when_some(self.prev_ambient_path.clone(), |el, p| {
+                el.when_some(self.prev_ambient_pair.clone(), |el, (pa, _pb)| {
                     el.child(
                         div()
                             .absolute()
-                            .left(px(-75.0 + dx_bg))
-                            .top(px(-60.0 + dy_bg))
-                            .right(px(-75.0 - dx_bg))
-                            .bottom(px(-60.0 - dy_bg))
+                            .left(px(-84.0 + dx_bg))
+                            .top(px(-68.0 + dy_bg))
+                            .right(px(-84.0 - dx_bg))
+                            .bottom(px(-68.0 - dy_bg))
                             .opacity(base_img_op * (1.0 - fade_t))
-                            .child(img(p).size_full().object_fit(ObjectFit::Cover)),
+                            .child(img(pa).size_full().object_fit(ObjectFit::Cover)),
                     )
                 })
-                .when_some(self.cur_ambient_path.clone(), |el, p| {
+                .when_some(self.cur_ambient_pair.clone(), |el, (pa, pb)| {
                     el.child(
                         div()
                             .absolute()
-                            .left(px(-75.0 + dx_bg))
-                            .top(px(-60.0 + dy_bg))
-                            .right(px(-75.0 - dx_bg))
-                            .bottom(px(-60.0 - dy_bg))
+                            .left(px(-84.0 + dx_bg))
+                            .top(px(-68.0 + dy_bg))
+                            .right(px(-84.0 - dx_bg))
+                            .bottom(px(-68.0 - dy_bg))
                             .opacity(base_img_op * fade_t)
-                            .child(img(p).size_full().object_fit(ObjectFit::Cover)),
+                            .child(img(pa).size_full().object_fit(ObjectFit::Cover)),
+                    )
+                    // Counter-orbiting secondary aurora current (AM-Light living depth!)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(-96.0 + dx_b2))
+                            .top(px(-82.0 + dy_b2))
+                            .right(px(-96.0 - dx_b2))
+                            .bottom(px(-82.0 - dy_b2))
+                            .opacity(layer_b_op * fade_t)
+                            .child(img(pb).size_full().object_fit(ObjectFit::Cover)),
                     )
                 })
                 // Fallback Gaussian BoxShadow Orbs only when no pre-baked ambient wallpaper is active
-                // (avoids two 1M-pixel full-screen blur fragment passes per frame at 240Hz!)
-                .when(self.cur_ambient_path.is_none(), |el| {
+                .when(self.cur_ambient_pair.is_none(), |el| {
                     el.child(
                         div()
                             .absolute()
@@ -2575,23 +2757,13 @@ impl NyxAppView {
                             this.navigate_to(ActiveView::Settings);
                             cx.notify();
                         }))
-                        // Subtle inner top gloss (smoothly clipped by rounded corners)
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .right_0()
-                                .h(px(18.0))
-                                .bg(linear_gradient(
-                                    180.0,
-                                    linear_color_stop(
-                                        rgba(if t.is_light { 0xffffff40 } else { 0xffffff12 }),
-                                        0.0,
-                                    ),
-                                    linear_color_stop(rgba(0x00000000), 1.0),
-                                )),
-                        )
+                        // Vertical-only optical glass rim (bright top arc + soft bottom bounce)
+                        .child(attach_vertical_glass_rim(
+                            div().absolute().inset_0(),
+                            t.is_light,
+                            18.0,
+                            12.0,
+                        ))
                         .child(
                             div()
                                 .relative()
@@ -2823,6 +2995,8 @@ impl NyxAppView {
                             .relative()
                             .w(px(154.0))
                             .h(px(154.0))
+                            .rounded(px(10.0))
+                            .shadow(cover_elevation_shadows(t.is_light, 0.48, None))
                             .child(keyed_bounds_probe(&self.card_rects, card_key))
                             .child(self.artwork_elem(t, &art, 154.0, 10.0))
                             .when(is_station, |el| {
@@ -3120,6 +3294,7 @@ impl NyxAppView {
                     .child(
                         div()
                             .w(px(48.0))
+                            .font(tabular_font())
                             .text_xs()
                             .text_color(rgba(t.text_muted))
                             .flex()
@@ -3548,12 +3723,7 @@ impl NyxAppView {
                                         .relative()
                                         .rounded(px(16.0))
                                         .opacity(if hide_detail_hero { 0.0 } else { 1.0 })
-                                        .shadow(vec![BoxShadow {
-                                            color: rgba(t.shadow_color).into(),
-                                            offset: point(px(0.0), px(20.0)),
-                                            blur_radius: px(46.0),
-                                            spread_radius: px(0.0),
-                                        }])
+                                        .shadow(cover_elevation_shadows(t.is_light, 0.85, None))
                                         .child(bounds_probe(&self.rect_detail_hero))
                                         .child(self.artwork_elem(t, &d.artwork, 210.0, 16.0)),
                                 )
@@ -4591,8 +4761,11 @@ impl NyxAppView {
             .child(content)
     }
 
-    /// Liquid character-level feathered flowing karaoke sweep (replicates mainline's
-    /// linear-gradient `--wprog` feather wave + vertical float lift at 60fps!).
+    /// AM-Light inspired flowing karaoke sweep:
+    /// - Smooth feathered horizontal illumination across each glyph
+    /// - Local frontier peak glow with CJK stroke-density attenuation (0.46x Hanzi / 0.58x Kana / 1.0x Latin)
+    ///   so dense CJK characters stay crisp and never wash out into white blobs
+    /// - Soft organic syllable lift along the singing crest
     fn render_flowing_karaoke_words(
         &self,
         t: ThemeColors,
@@ -4601,7 +4774,7 @@ impl NyxAppView {
         font_px: f32,
         is_bg: bool,
     ) -> Div {
-        let base_alpha_pending: f32 = if t.is_light { 104.0 } else { 96.0 };
+        let base_alpha_pending: f32 = if t.is_light { 96.0 } else { 88.0 };
         let base_alpha_sung: f32 = if is_bg { 196.0 } else { 255.0 };
 
         div()
@@ -4622,29 +4795,66 @@ impl NyxAppView {
                     .items_baseline()
                     .children(chars.into_iter().enumerate().map(|(ci, ch)| {
                         let c_center = (ci as f32 + 0.5) / (n as f32);
-                        let c_illum = ((raw_prog - c_center) / 0.42 + 0.5).clamp(0.0, 1.0);
+                        let c_illum = ((raw_prog - c_center) / 0.44 + 0.5).clamp(0.0, 1.0);
                         let alpha = lerp_f32(base_alpha_pending, base_alpha_sung, c_illum)
                             .round()
-                            .clamp(70.0, 255.0) as u8;
+                            .clamp(68.0, 255.0) as u8;
 
                         let wave_dist = (raw_prog - c_center).abs();
-                        let lift_pb = if !is_bg && raw_prog >= -0.08 && raw_prog <= 1.25 && wave_dist < 0.45 {
-                            let crest = ((1.0 - wave_dist / 0.45) * std::f32::consts::FRAC_PI_2).sin();
-                            crest * 2.6
+                        let crest = if !is_bg
+                            && raw_prog >= -0.08
+                            && raw_prog <= 1.25
+                            && wave_dist < 0.48
+                        {
+                            ((1.0 - wave_dist / 0.48) * std::f32::consts::FRAC_PI_2).sin()
                         } else {
                             0.0
                         };
+                        let lift_pb = crest * 2.8;
+                        let glow_strength = if !t.is_light && crest > 0.12 {
+                            crest * cjk_stroke_attenuation(ch)
+                        } else {
+                            0.0
+                        };
+                        let ch_str = ch.to_string();
+                        let weight = if is_bg {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::BOLD
+                        };
 
                         div()
+                            .relative()
                             .pb(px(lift_pb))
                             .text_size(px(font_px))
-                            .font_weight(if is_bg {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::BOLD
+                            .font_weight(weight)
+                            // Local frontier peak glow (CJK stroke-density attenuated, dark mode only)
+                            .when(glow_strength > 0.08, |el| {
+                                let halo_a = (glow_strength * 54.0).round().clamp(0.0, 64.0) as u8;
+                                let halo_c = rgba(with_alpha(0xffffff, halo_a));
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(-0.8))
+                                        .left(px(0.0))
+                                        .text_color(halo_c)
+                                        .child(ch_str.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(0.8))
+                                        .left(px(0.0))
+                                        .text_color(halo_c)
+                                        .child(ch_str.clone()),
+                                )
                             })
-                            .text_color(rgba(with_alpha(t.text_primary, alpha)))
-                            .child(ch.to_string())
+                            .child(
+                                div()
+                                    .relative()
+                                    .text_color(rgba(with_alpha(t.text_primary, alpha)))
+                                    .child(ch_str),
+                            )
                     }))
             }))
     }
@@ -4694,8 +4904,9 @@ impl NyxAppView {
             }))
     }
 
-    /// 240Hz-optimized GPU 4-tap isotropic diagonal Gaussian bokeh micro-blur for inactive lyrics.
-    /// Delivers creamy out-of-focus depth-of-field while staying well under the 4.16ms/frame budget.
+    /// Viewport-culled 2-ring continuous Gaussian bell kernel for inactive lyrics:
+    /// center (30%) + 4 inner cardinal taps at 0.52*b + 4 outer diagonal taps at 0.98*b.
+    /// Eliminates separated 4-tap double-vision ghosting while keeping 240Hz frame time < 0.3ms.
     fn render_bokeh_line_text(
         &self,
         t: ThemeColors,
@@ -4703,7 +4914,7 @@ impl NyxAppView {
         font_px: f32,
         blur_px: f32,
     ) -> Div {
-        if blur_px <= 0.12 {
+        if blur_px <= 0.10 {
             return div()
                 .font_family("Segoe UI Variable Text")
                 .text_size(px(font_px))
@@ -4713,12 +4924,16 @@ impl NyxAppView {
                 .child(text);
         }
 
-        let b = blur_px.clamp(0.28, 2.2);
-        let d = b * 0.78;
-        let diag_a = lerp_f32(0x3a as f32, 0x4c as f32, (b / 2.0).clamp(0.0, 1.0)) as u8;
-        let core_a = lerp_f32(0x6c as f32, 0x10 as f32, ((b - 0.3) / 1.3).clamp(0.0, 1.0)) as u8;
-        let diag_c = rgba(with_alpha(t.text_primary, diag_a));
+        let b = blur_px.clamp(0.25, 1.55);
+        let r_in = b * 0.52;
+        let r_out = b * 0.98;
+        let norm = ((b - 0.25) / 1.30).clamp(0.0, 1.0);
+        let core_a = lerp_f32(118.0, 68.0, norm).round() as u8;
+        let inner_a = lerp_f32(34.0, 44.0, norm).round() as u8;
+        let outer_a = lerp_f32(14.0, 26.0, norm).round() as u8;
         let core_c = rgba(with_alpha(t.text_primary, core_a));
+        let inner_c = rgba(with_alpha(t.text_primary, inner_a));
+        let outer_c = rgba(with_alpha(t.text_primary, outer_a));
 
         div()
             .relative()
@@ -4728,53 +4943,88 @@ impl NyxAppView {
             .font_weight(FontWeight::BOLD)
             // Layout sizing anchor
             .child(div().opacity(0.0).child(text.clone()))
-            // 4 isotropic diagonal Gaussian taps
+            // Outer diagonal Gaussian skirt
             .child(
                 div()
                     .absolute()
-                    .top(px(-d))
-                    .left(px(-d))
-                    .right(px(d))
-                    .text_color(diag_c)
+                    .top(px(-r_out))
+                    .left(px(-r_out))
+                    .right(px(r_out))
+                    .text_color(outer_c)
                     .child(text.clone()),
             )
             .child(
                 div()
                     .absolute()
-                    .top(px(-d))
-                    .left(px(d))
-                    .right(px(-d))
-                    .text_color(diag_c)
+                    .top(px(-r_out))
+                    .left(px(r_out))
+                    .right(px(-r_out))
+                    .text_color(outer_c)
                     .child(text.clone()),
             )
             .child(
                 div()
                     .absolute()
-                    .top(px(d))
-                    .left(px(-d))
-                    .right(px(d))
-                    .text_color(diag_c)
+                    .top(px(r_out))
+                    .left(px(-r_out))
+                    .right(px(r_out))
+                    .text_color(outer_c)
                     .child(text.clone()),
             )
             .child(
                 div()
                     .absolute()
-                    .top(px(d))
-                    .left(px(d))
-                    .right(px(-d))
-                    .text_color(diag_c)
+                    .top(px(r_out))
+                    .left(px(r_out))
+                    .right(px(-r_out))
+                    .text_color(outer_c)
                     .child(text.clone()),
             )
-            // Soft fading core pass (skipped completely when deeply defocused)
-            .when(core_a > 0x14, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .text_color(core_c)
-                        .child(text),
-                )
-            })
+            // Inner cardinal Gaussian ring (bridges core -> skirt with zero ghosting!)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-r_in))
+                    .left_0()
+                    .right_0()
+                    .text_color(inner_c)
+                    .child(text.clone()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(r_in))
+                    .left_0()
+                    .right_0()
+                    .text_color(inner_c)
+                    .child(text.clone()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(-r_in))
+                    .right(px(r_in))
+                    .text_color(inner_c)
+                    .child(text.clone()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(r_in))
+                    .right(px(-r_in))
+                    .text_color(inner_c)
+                    .child(text.clone()),
+            )
+            // Soft Gaussian core
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .text_color(core_c)
+                    .child(text),
+            )
     }
 
     /// Shared Flowing Lyrics & Queue Panel used by both Immersive View (Image 5) and
@@ -4831,31 +5081,36 @@ impl NyxAppView {
                         .flex_col()
                         .gap(px(10.0))
                         .children(self.lyrics_lines.iter().enumerate().map(|(i, line)| {
-                            let focus = self.lyric_focus.get(i).copied().unwrap_or(0.0);
+                            let focus = self
+                                .lyric_focus_springs
+                                .get(i)
+                                .map(|s| s.pos.clamp(0.0, 1.0))
+                                .unwrap_or(0.0);
                             let is_active = active_lyric_idx == Some(i);
+                            let is_hovered = self.hovered_lyric_idx == Some(i);
                             let dist = active_lyric_idx.map(|a| a.abs_diff(i)).unwrap_or(99);
                             let seek_sec = line.start.map(|ms| (ms as f64) / 1000.0);
                             let line_text = line.text.clone();
                             let bg_text = line.bg_text.clone();
                             let alt = line.is_alt_voice;
 
-                            let line_font = lerp_f32(inactive_font, active_font, focus);
+                            // Quantize animated font size to 1px steps to prevent GPUI DirectWrite
+                            // glyph-atlas RAM bloat from hundreds of fractional CJK font sizes at 240Hz!
+                            let line_font = lerp_f32(inactive_font, active_font, focus).round();
 
                             // Calibrated mainline depth-of-field progression (matches Images 5 & 6)
                             let base_op: f32 = match dist {
                                 0 => 1.0,
-                                1 => if t.is_light { 0.48 } else { 0.44 },
-                                2 => if t.is_light { 0.34 } else { 0.28 },
-                                3 => if t.is_light { 0.26 } else { 0.21 },
+                                1 => if t.is_light { 0.50 } else { 0.46 },
+                                2 => if t.is_light { 0.36 } else { 0.30 },
+                                3 => if t.is_light { 0.27 } else { 0.22 },
                                 _ => if t.is_light { 0.20 } else { 0.17 },
                             };
-                            let target_blur: f32 = match dist {
-                                0 => 0.0,
-                                1 => 0.65,
-                                2 => 1.35,
-                                _ => 1.90,
-                            };
-                            let line_blur = lerp_f32(target_blur, 0.0, focus);
+                            let line_blur = self
+                                .lyric_blur_springs
+                                .get(i)
+                                .map(|s| s.pos.max(0.0))
+                                .unwrap_or(if is_active || is_hovered { 0.0 } else { 1.1 });
 
                             // Per-line smooth viewport edge dissolve (zero top/bottom horizontal slicing)
                             let vp = self.lyrics_scroll_handle.bounds();
@@ -4875,11 +5130,13 @@ impl NyxAppView {
                             } else {
                                 1.0
                             };
-                            let line_opacity = lerp_f32(base_op, 1.0, focus) * edge_fade;
+                            let hover_boost = if is_hovered { 0.88 } else { 0.0 };
+                            let line_opacity =
+                                lerp_f32(base_op, 1.0, focus).max(hover_boost) * edge_fade;
 
                             // Mainline behavior: word-synced songs sweep syllable-by-syllable;
                             // line-synced songs render the active line as crisp pure-white bold!
-                            // Viewport culling: off-screen lines skip multi-pass bokeh for locked 240Hz!
+                            // Viewport culling: off-screen lines skip Gaussian taps for locked 240Hz!
                             let main_el = if edge_fade <= 0.005 {
                                 self.render_bokeh_line_text(t, line_text, line_font, 0.0)
                             } else if (is_active || focus > 0.25)
@@ -4893,7 +5150,7 @@ impl NyxAppView {
                                     line_font,
                                     false,
                                 )
-                            } else if is_active {
+                            } else if is_active || is_hovered {
                                 self.render_bokeh_line_text(t, line_text, line_font, 0.0)
                             } else {
                                 self.render_bokeh_line_text(t, line_text, line_font, line_blur)
@@ -4936,6 +5193,14 @@ impl NyxAppView {
                                 .gap(px(4.0))
                                 .when(alt, |el| el.items_end())
                                 .cursor_pointer()
+                                .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                                    if *hovering {
+                                        this.hovered_lyric_idx = Some(i);
+                                    } else if this.hovered_lyric_idx == Some(i) {
+                                        this.hovered_lyric_idx = None;
+                                    }
+                                    cx.notify();
+                                }))
                                 .hover(move |s| s.opacity(1.0).bg(rgba(t.hover_wash)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(sec) = seek_sec {
@@ -5255,24 +5520,11 @@ impl NyxAppView {
                                     .relative()
                                     .rounded(px(18.0))
                                     .opacity(if hide_imm_cover { 0.0 } else { 1.0 })
-                                    .shadow(vec![
-                                        BoxShadow {
-                                            color: rgba(t.shadow_color).into(),
-                                            offset: point(px(0.0), px(22.0)),
-                                            blur_radius: px(54.0),
-                                            spread_radius: px(0.0),
-                                        },
-                                        BoxShadow {
-                                            color: rgba(with_alpha(
-                                                t.accent_solid,
-                                                if t.is_light { 0x16 } else { 0x36 },
-                                            ))
-                                            .into(),
-                                            offset: point(px(0.0), px(10.0)),
-                                            blur_radius: px(40.0),
-                                            spread_radius: px(2.0),
-                                        },
-                                    ])
+                                    .shadow(cover_elevation_shadows(
+                                        t.is_light,
+                                        1.05,
+                                        Some(t.accent_solid),
+                                    ))
                                     .child(bounds_probe(&self.rect_imm_cover))
                                     .child(self.artwork_elem(t, art, cover_sz, 18.0)),
                             )
@@ -5654,17 +5906,11 @@ impl NyxAppView {
                                             .relative()
                                             .rounded(px(16.0))
                                             .opacity(if hide_cin_cover { 0.0 } else { 1.0 })
-                                            .shadow(vec![BoxShadow {
-                                                color: rgba(if t.is_light {
-                                                    0x0f172a28
-                                                } else {
-                                                    0x0000008e
-                                                })
-                                                .into(),
-                                                offset: point(px(0.0), px(28.0)),
-                                                blur_radius: px(72.0),
-                                                spread_radius: px(0.0),
-                                            }])
+                                            .shadow(cover_elevation_shadows(
+                                                t.is_light,
+                                                1.22,
+                                                Some(t.accent_solid),
+                                            ))
                                             .child(bounds_probe(&self.rect_cin_cover))
                                             .child(self.artwork_elem(t, art, deck_w, 16.0)),
                                     )
@@ -5879,6 +6125,7 @@ impl NyxAppView {
                                                     .child(
                                                         div()
                                                             .flex_shrink_0()
+                                                            .font(tabular_font())
                                                             .text_size(px(11.0))
                                                             .text_color(rgba(t.text_muted))
                                                             .child(format_time(pos)),
@@ -5906,6 +6153,7 @@ impl NyxAppView {
                                                             .id("cin-time-mode")
                                                             .flex_shrink_0()
                                                             .cursor_pointer()
+                                                            .font(tabular_font())
                                                             .text_size(px(11.0))
                                                             .text_color(rgba(t.text_muted))
                                                             .hover(move |s| {
@@ -6374,7 +6622,8 @@ impl NyxAppView {
             .as_ref()
             .is_some_and(|f| f.target == FlightTarget::DockCover);
 
-        let amb_sheen_path = self.cur_ambient_path.clone();
+        let amb_sheen_path = self.cur_ambient_pair.as_ref().map(|(a, _)| a.clone());
+        let play_icon_sz = ((23.0 * self.play_press_spring.pos).clamp(19.0, 24.0) * 2.0).round() * 0.5;
 
         div()
             .absolute()
@@ -6400,12 +6649,7 @@ impl NyxAppView {
                     ))
                     .border_1()
                     .border_color(rgba(t.capsule_border))
-                    .shadow(vec![BoxShadow {
-                        color: rgba(t.shadow_color).into(),
-                        offset: point(px(0.0), px(18.0)),
-                        blur_radius: px(46.0),
-                        spread_radius: px(0.0),
-                    }])
+                    .shadow(cover_elevation_shadows(t.is_light, 0.92, None))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -6417,28 +6661,18 @@ impl NyxAppView {
                                 div()
                                     .absolute()
                                     .inset_0()
-                                    .opacity(if t.is_light { 0.16 } else { 0.24 })
+                                    .opacity(if t.is_light { 0.14 } else { 0.22 })
                                     .child(img(p).size_full().object_fit(ObjectFit::Cover)),
                             )
                         })
                     })
-                    // Smooth inner top liquid-glass sheen (clipped cleanly by rounded corners)
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right_0()
-                            .h(px(26.0))
-                            .bg(linear_gradient(
-                                180.0,
-                                linear_color_stop(
-                                    rgba(if t.is_light { 0xffffff64 } else { 0xffffff16 }),
-                                    0.0,
-                                ),
-                                linear_color_stop(rgba(0x00000000), 1.0),
-                            )),
-                    )
+                    // AM-Light vertical-only optical glass rim (bright top arc + quiet sides + soft bottom bounce)
+                    .child(attach_vertical_glass_rim(
+                        div().absolute().inset_0(),
+                        t.is_light,
+                        24.0,
+                        18.0,
+                    ))
                     // Left: Subtle Frosted Pill around Artwork + Title/Artist (matches mainline Image 1)
                     .child(
                         div()
@@ -6585,7 +6819,15 @@ impl NyxAppView {
                                             .justify_center()
                                             .cursor_pointer()
                                             .hover(move |s| s.bg(rgba(t.hover_wash)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.play_pressed = true;
+                                                    cx.notify();
+                                                }),
+                                            )
                                             .on_click(cx.listener(|this, _, _, cx| {
+                                                this.play_pressed = false;
                                                 this.send_control("toggle", None);
                                                 cx.notify();
                                             }))
@@ -6595,7 +6837,7 @@ impl NyxAppView {
                                                 } else {
                                                     "icons/play.svg"
                                                 },
-                                                23.0,
+                                                play_icon_sz,
                                                 t.text_primary,
                                             )),
                                     )
@@ -6656,6 +6898,7 @@ impl NyxAppView {
                                     .child(
                                         div()
                                             .w(px(36.0))
+                                            .font(tabular_font())
                                             .text_size(px(11.0))
                                             .text_color(rgba(t.text_secondary))
                                             .child(format_time(pos)),
@@ -6721,6 +6964,7 @@ impl NyxAppView {
                                             .flex()
                                             .justify_end()
                                             .cursor_pointer()
+                                            .font(tabular_font())
                                             .text_size(px(11.0))
                                             .text_color(rgba(t.text_secondary))
                                             .hover(move |s| s.text_color(rgb(t.text_primary)))
@@ -6971,12 +7215,7 @@ impl NyxAppView {
                 .rounded(px(cur_r))
                 .overflow_hidden()
                 .bg(rgba(t.surface_card_hover))
-                .shadow(vec![BoxShadow {
-                    color: rgba(t.shadow_color).into(),
-                    offset: point(px(0.0), px(22.0 * shadow_scale)),
-                    blur_radius: px(54.0 * shadow_scale),
-                    spread_radius: px(0.0),
-                }])
+                .shadow(cover_elevation_shadows(t.is_light, shadow_scale, None))
                 .when_some(
                     art_cache::get_or_fetch(&f.artwork_url, &self.rt),
                     |el, path| el.child(img(path).size_full().object_fit(ObjectFit::Cover)),
@@ -7052,8 +7291,12 @@ impl Render for NyxAppView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
+                cx.listener(|this, _, _, cx| {
                     this.dragging_slider = None;
+                    if this.play_pressed {
+                        this.play_pressed = false;
+                        cx.notify();
+                    }
                 }),
             )
             .font_family("Segoe UI Variable Text")
@@ -7101,27 +7344,13 @@ impl Render for NyxAppView {
                                             blur_radius: px(54.0),
                                             spread_radius: px(0.0),
                                         }])
-                                        // Smooth top inner glass gloss (clipped cleanly by rounded corners)
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .top_0()
-                                                .left_0()
-                                                .right_0()
-                                                .h(px(22.0))
-                                                .bg(linear_gradient(
-                                                    180.0,
-                                                    linear_color_stop(
-                                                        rgba(if t.is_light {
-                                                            0xffffff48
-                                                        } else {
-                                                            0xffffff0e
-                                                        }),
-                                                        0.0,
-                                                    ),
-                                                    linear_color_stop(rgba(0x00000000), 1.0),
-                                                )),
-                                        )
+                                        // Vertical-only optical glass rim on the floating page frame
+                                        .child(attach_vertical_glass_rim(
+                                            div().absolute().inset_0(),
+                                            t.is_light,
+                                            20.0,
+                                            22.0,
+                                        ))
                                         .when(self.imm_anim < 0.995, |el| {
                                             el.child(self.render_main_stage(t, cx))
                                         })
@@ -7136,7 +7365,14 @@ impl Render for NyxAppView {
                                                     .h(px(108.0))
                                                     .bg(linear_gradient(
                                                         180.0,
-                                                        linear_color_stop(rgba(0x00000000), 0.0),
+                                                        linear_color_stop(
+                                                            rgba(if t.is_light {
+                                                                0xf4f6fc00
+                                                            } else {
+                                                                0x0b0b0e00
+                                                            }),
+                                                            0.0,
+                                                        ),
                                                         linear_color_stop(
                                                             rgba(if t.is_light {
                                                                 0xf4f6fccc

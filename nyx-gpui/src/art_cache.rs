@@ -22,9 +22,9 @@ static ART_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
 
 static ART_SEM: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(6));
 static CACHE_MAP: Lazy<Mutex<HashMap<String, PathBuf>>> = Lazy::new(|| Mutex::new(HashMap::new()));
-static AMBIENT_DARK_MAP: Lazy<Mutex<HashMap<String, PathBuf>>> =
+static AMBIENT_DARK_MAP: Lazy<Mutex<HashMap<String, (PathBuf, PathBuf)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
-static AMBIENT_LIGHT_MAP: Lazy<Mutex<HashMap<String, PathBuf>>> =
+static AMBIENT_LIGHT_MAP: Lazy<Mutex<HashMap<String, (PathBuf, PathBuf)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static AMBIENT_IN_FLIGHT: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
 static PALETTE_MAP: Lazy<Mutex<HashMap<String, Option<((u8, u8, u8), (u8, u8, u8))>>>> =
@@ -253,21 +253,48 @@ fn extract_hue_bucket_palette(path: &Path) -> Option<((u8, u8, u8), (u8, u8, u8)
     Some((p1, p2))
 }
 
-/// Builds separate Dark & Light blurred ambient wallpapers mirroring mainline `bakeAmbientCanvas`:
-/// - 160x160 resolution + sigma 14.0 preserves distinct rich regional color pools (crimson/gold/blue)
-///   instead of blending the entire cover into uniform gray soup!
-/// - Dark: saturate(2.15) * brightness(0.70) -> deep jewel-toned obsidian glow
-/// - Light: saturate(1.80) * brightness(1.16) blended 46% with #f6f8fe -> airy luminous white pastel
-fn build_ambient_variants(src: &Path, dst_dark: &Path, dst_light: &Path) -> bool {
+/// Interleaved Gradient Noise (Jorge Jimenez, 2014) in [0, 1).
+#[inline]
+fn ign(x: f32, y: f32) -> f32 {
+    let v = (52.982_918 * (0.067_110_56 * x + 0.005_837_15 * y).fract()).fract();
+    if v < 0.0 { v + 1.0 } else { v }
+}
+
+/// Triangular-PDF IGN dithering noise in [-1.0, +1.0] LSB — eliminates 8-bit dark gradient banding.
+#[inline]
+fn tpdf_ign(x: u32, y: u32, salt: f32) -> f32 {
+    let fx = x as f32 + salt;
+    let fy = y as f32 + salt * 0.73;
+    let r1 = ign(fx, fy);
+    let r2 = ign(fx + 5.588_238, fy + 7.123_456);
+    (r1 + r2) - 1.0
+}
+
+/// Builds 384x384 lossless-PNG dual-current Dark & Light aurora wallpapers with TPDF IGN dithering:
+/// - Primary layer (`dst_*_a`): deep jewel-saturated blurred cover + subtle organic vignette + TPDF dither
+/// - Secondary current (`dst_*_b`): 180-deg rotated + flipped + shifted chroma current + TPDF dither
+///   for smooth counter-drifting living aurora at 240Hz with zero 8-bit banding!
+fn build_ambient_variants(
+    src: &Path,
+    dst_dark_a: &Path,
+    dst_dark_b: &Path,
+    dst_light_a: &Path,
+    dst_light_b: &Path,
+) -> bool {
     let Ok(img) = image::open(src) else {
         return false;
     };
+    const LOW: u32 = 128;
+    const OUT: u32 = 384;
+
     let base = img
-        .resize_exact(144, 144, imageops::FilterType::Triangle)
+        .resize_exact(LOW, LOW, imageops::FilterType::Triangle)
         .to_rgb8();
 
-    let mut dark_img = RgbImage::new(144, 144);
-    let mut light_img = RgbImage::new(144, 144);
+    let mut dark_a_low = RgbImage::new(LOW, LOW);
+    let mut dark_b_low = RgbImage::new(LOW, LOW);
+    let mut light_a_low = RgbImage::new(LOW, LOW);
+    let mut light_b_low = RgbImage::new(LOW, LOW);
 
     for (x, y, px) in base.enumerate_pixels() {
         let r = px[0] as f32;
@@ -275,40 +302,82 @@ fn build_ambient_variants(src: &Path, dst_dark: &Path, dst_light: &Path) -> bool
         let b = px[2] as f32;
         let luma = 0.299 * r + 0.587 * g + 0.114 * b;
 
-        // Dark variant: moody obsidian-rich saturate(1.92) + brightness(0.46) + subtle contrast(1.12)
-        // Keeps even bright yellow/white covers deep & luxurious instead of washed-out mustard!
-        let sr = (luma + (r - luma) * 1.92).clamp(0.0, 255.0);
-        let sg = (luma + (g - luma) * 1.92).clamp(0.0, 255.0);
-        let sb = (luma + (b - luma) * 1.92).clamp(0.0, 255.0);
-        let dr = (((sr - 128.0) * 1.12 + 128.0) * 0.46).clamp(0.0, 255.0) as u8;
-        let dg = (((sg - 128.0) * 1.12 + 128.0) * 0.46).clamp(0.0, 255.0) as u8;
-        let db = (((sb - 128.0) * 1.12 + 128.0) * 0.46).clamp(0.0, 255.0) as u8;
-        dark_img.put_pixel(x, y, Rgb([dr, dg, db]));
+        // Primary Dark: deep obsidian-jewel saturation (AM-Light rich velvet dark tones)
+        let sr = (luma + (r - luma) * 2.05).clamp(0.0, 255.0);
+        let sg = (luma + (g - luma) * 2.05).clamp(0.0, 255.0);
+        let sb = (luma + (b - luma) * 2.05).clamp(0.0, 255.0);
+        let dr = (((sr - 128.0) * 1.14 + 128.0) * 0.44).clamp(0.0, 255.0) as u8;
+        let dg = (((sg - 128.0) * 1.14 + 128.0) * 0.44).clamp(0.0, 255.0) as u8;
+        let db = (((sb - 128.0) * 1.14 + 128.0) * 0.44).clamp(0.0, 255.0) as u8;
+        dark_a_low.put_pixel(x, y, Rgb([dr, dg, db]));
 
-        // Light variant: airy luminous saturate(1.75) + brightness(1.16) + 56% #f6f8fe pastel wash
+        // Secondary Dark current (rotated 180 + slightly lifted vibrant chroma for counter-orbit shimmer)
+        let bx = LOW - 1 - x;
+        let by = LOW - 1 - y;
+        let d2r = (((sr - 128.0) * 1.18 + 128.0) * 0.54).clamp(0.0, 255.0) as u8;
+        let d2g = (((sg - 128.0) * 1.18 + 128.0) * 0.54).clamp(0.0, 255.0) as u8;
+        let d2b = (((sb - 128.0) * 1.18 + 128.0) * 0.54).clamp(0.0, 255.0) as u8;
+        dark_b_low.put_pixel(bx, by, Rgb([d2r, d2g, d2b]));
+
+        // Primary Light: airy luminous pastel
         let lr0 = ((luma + (r - luma) * 1.75) * 1.16).clamp(0.0, 255.0);
         let lg0 = ((luma + (g - luma) * 1.75) * 1.16).clamp(0.0, 255.0);
         let lb0 = ((luma + (b - luma) * 1.75) * 1.16).clamp(0.0, 255.0);
         let lr = (lr0 * 0.44 + 246.0 * 0.56).clamp(0.0, 255.0) as u8;
         let lg = (lg0 * 0.44 + 248.0 * 0.56).clamp(0.0, 255.0) as u8;
         let lb = (lb0 * 0.44 + 254.0 * 0.56).clamp(0.0, 255.0) as u8;
-        light_img.put_pixel(x, y, Rgb([lr, lg, lb]));
+        light_a_low.put_pixel(x, y, Rgb([lr, lg, lb]));
+        light_b_low.put_pixel(bx, by, Rgb([lr, lg, lb]));
     }
 
-    let blur_dark = imageops::blur(&dark_img, 12.5);
-    let blur_light = imageops::blur(&light_img, 13.5);
+    let blur_da = imageops::blur(&dark_a_low, 11.5);
+    let blur_db = imageops::blur(&dark_b_low, 15.0);
+    let blur_la = imageops::blur(&light_a_low, 12.5);
+    let blur_lb = imageops::blur(&light_b_low, 15.5);
 
-    let tmp_d = dst_dark.with_extension("ambd.tmp");
-    let tmp_l = dst_light.with_extension("ambl.tmp");
-    let ok_d = blur_dark
-        .save_with_format(&tmp_d, image::ImageFormat::Jpeg)
-        .is_ok()
-        && fs::rename(&tmp_d, dst_dark).is_ok();
-    let ok_l = blur_light
-        .save_with_format(&tmp_l, image::ImageFormat::Jpeg)
-        .is_ok()
-        && fs::rename(&tmp_l, dst_light).is_ok();
-    ok_d && ok_l
+    let finish_dither = |small: &RgbImage, salt: f32, is_dark: bool, radial_boost: bool| -> RgbImage {
+        let mut up = imageops::resize(small, OUT, OUT, imageops::FilterType::CatmullRom);
+        let inv_out = 1.0 / (OUT as f32);
+        for (x, y, px) in up.enumerate_pixels_mut() {
+            let u = (x as f32 + 0.5) * inv_out - 0.5;
+            let v = (y as f32 + 0.5) * inv_out - 0.5;
+            let r2 = (u * u + v * v).min(0.5);
+            // Soft radial depth sculpting + TPDF IGN ±1.0 LSB dithering
+            let gain = if is_dark {
+                if radial_boost {
+                    (1.16 - r2 * 0.72).clamp(0.68, 1.16)
+                } else {
+                    (1.06 - r2 * 0.34).clamp(0.84, 1.06)
+                }
+            } else {
+                1.0
+            };
+            let d = tpdf_ign(x, y, salt) * 1.15;
+            let nr = (px[0] as f32 * gain + d).round().clamp(0.0, 255.0) as u8;
+            let ng = (px[1] as f32 * gain + d).round().clamp(0.0, 255.0) as u8;
+            let nb = (px[2] as f32 * gain + d).round().clamp(0.0, 255.0) as u8;
+            *px = Rgb([nr, ng, nb]);
+        }
+        up
+    };
+
+    let out_da = finish_dither(&blur_da, 0.0, true, false);
+    let out_db = finish_dither(&blur_db, 17.3, true, true);
+    let out_la = finish_dither(&blur_la, 31.7, false, false);
+    let out_lb = finish_dither(&blur_lb, 47.1, false, true);
+
+    let save_png = |img_buf: &RgbImage, dst: &Path, ext: &str| -> bool {
+        let tmp = dst.with_extension(ext);
+        img_buf
+            .save_with_format(&tmp, image::ImageFormat::Png)
+            .is_ok()
+            && fs::rename(&tmp, dst).is_ok()
+    };
+
+    save_png(&out_da, dst_dark_a, "da4.tmp")
+        && save_png(&out_db, dst_dark_b, "db4.tmp")
+        && save_png(&out_la, dst_light_a, "la4.tmp")
+        && save_png(&out_lb, dst_light_b, "lb4.tmp")
 }
 
 pub fn get_palette(url: &str) -> Option<((u8, u8, u8), (u8, u8, u8))> {
@@ -330,8 +399,12 @@ pub fn get_palette(url: &str) -> Option<((u8, u8, u8), (u8, u8, u8))> {
     pal
 }
 
-/// Returns the Dark or Light Gaussian-blurred ambient wallpaper path for `url`, generating asynchronously if needed.
-pub fn get_or_build_ambient(url: &str, is_light: bool, rt: &tokio::runtime::Handle) -> Option<PathBuf> {
+/// Returns `(primary_path, secondary_current_path)` for the 384x384 TPDF-dithered aurora wallpaper.
+pub fn get_or_build_ambient_pair(
+    url: &str,
+    is_light: bool,
+    rt: &tokio::runtime::Handle,
+) -> Option<(PathBuf, PathBuf)> {
     let trimmed = url.trim();
     if trimmed.is_empty() || !trimmed.starts_with("http") {
         return None;
@@ -349,20 +422,19 @@ pub fn get_or_build_ambient(url: &str, is_light: bool, rt: &tokio::runtime::Hand
     }
 
     let hash = fnv1a64(&norm);
-    let dark_path = cache_dir().join(format!("{hash:016x}_amb_d3.jpg"));
-    let light_path = cache_dir().join(format!("{hash:016x}_amb_l3.jpg"));
-    if dark_path.exists()
-        && light_path.exists()
-        && fs::metadata(&dark_path).is_ok_and(|m| m.len() > 128)
-        && fs::metadata(&light_path).is_ok_and(|m| m.len() > 128)
-    {
+    let da = cache_dir().join(format!("{hash:016x}_amb_d4a.png"));
+    let db = cache_dir().join(format!("{hash:016x}_amb_d4b.png"));
+    let la = cache_dir().join(format!("{hash:016x}_amb_l4a.png"));
+    let lb = cache_dir().join(format!("{hash:016x}_amb_l4b.png"));
+    let ready = |p: &Path| p.exists() && fs::metadata(p).is_ok_and(|m| m.len() > 256);
+    if ready(&da) && ready(&db) && ready(&la) && ready(&lb) {
         if let Ok(mut g) = AMBIENT_DARK_MAP.lock() {
-            g.insert(norm.clone(), dark_path.clone());
+            g.insert(norm.clone(), (da.clone(), db.clone()));
         }
         if let Ok(mut g) = AMBIENT_LIGHT_MAP.lock() {
-            g.insert(norm, light_path.clone());
+            g.insert(norm, (la.clone(), lb.clone()));
         }
-        return Some(if is_light { light_path } else { dark_path });
+        return Some(if is_light { (la, lb) } else { (da, db) });
     }
 
     let src_path = get_or_fetch(&norm, rt)?;
@@ -372,20 +444,22 @@ pub fn get_or_build_ambient(url: &str, is_light: bool, rt: &tokio::runtime::Hand
     };
     if should_build {
         let norm_owned = norm.clone();
-        let d_owned = dark_path.clone();
-        let l_owned = light_path.clone();
+        let da_o = da.clone();
+        let db_o = db.clone();
+        let la_o = la.clone();
+        let lb_o = lb.clone();
         rt.spawn(async move {
             let ok = tokio::task::spawn_blocking(move || {
-                build_ambient_variants(&src_path, &d_owned, &l_owned)
+                build_ambient_variants(&src_path, &da_o, &db_o, &la_o, &lb_o)
             })
             .await
             .unwrap_or(false);
             if ok {
                 if let Ok(mut g) = AMBIENT_DARK_MAP.lock() {
-                    g.insert(norm_owned.clone(), dark_path);
+                    g.insert(norm_owned.clone(), (da, db));
                 }
                 if let Ok(mut g) = AMBIENT_LIGHT_MAP.lock() {
-                    g.insert(norm_owned.clone(), light_path);
+                    g.insert(norm_owned.clone(), (la, lb));
                 }
                 ART_EPOCH.fetch_add(1, Ordering::Relaxed);
             }
@@ -395,6 +469,12 @@ pub fn get_or_build_ambient(url: &str, is_light: bool, rt: &tokio::runtime::Hand
         });
     }
     None
+}
+
+/// Compatibility helper returning just the primary ambient wallpaper path.
+#[allow(dead_code)]
+pub fn get_or_build_ambient(url: &str, is_light: bool, rt: &tokio::runtime::Handle) -> Option<PathBuf> {
+    get_or_build_ambient_pair(url, is_light, rt).map(|(a, _)| a)
 }
 
 /// Returns local cached file path if already ready; otherwise kicks off an async background fetch.

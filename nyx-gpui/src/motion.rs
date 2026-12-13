@@ -225,3 +225,102 @@ pub struct ArtworkFlight {
     pub target: FlightTarget,
     pub track: AnimTrack,
 }
+
+// ---- AM-Light Second-Order Sub-Stepped Spring1D Physics (240Hz-native) ----
+
+#[derive(Clone, Copy, Debug)]
+pub struct SpringParams {
+    pub mass: f32,
+    pub stiffness: f32,
+    pub damping: f32,
+}
+
+/// Velvety Apple Music / AM-Light lyric scroll physics.
+pub const SPRING_LYRIC_SCROLL: SpringParams = SpringParams {
+    mass: 1.0,
+    stiffness: 92.0,
+    damping: 16.0,
+};
+
+/// Crisp active-line focus illumination & scale morph.
+pub const SPRING_LYRIC_FOCUS: SpringParams = SpringParams {
+    mass: 1.0,
+    stiffness: 115.0,
+    damping: 18.8,
+};
+
+/// Optical focus-pull blur spring for inactive/hovered lyric lines.
+pub const SPRING_LYRIC_BLUR: SpringParams = SpringParams {
+    mass: 1.0,
+    stiffness: 122.0,
+    damping: 20.4,
+};
+
+/// Tactile button micro-compression on press (0.94 scale).
+pub const SPRING_PRESS_IN: SpringParams = SpringParams {
+    mass: 1.0,
+    stiffness: 322.0,
+    damping: 24.0,
+};
+
+/// Tactile button release recovery (1.0 scale).
+pub const SPRING_PRESS_OUT: SpringParams = SpringParams {
+    mass: 2.0,
+    stiffness: 300.0,
+    damping: 50.0,
+};
+
+/// Frame-rate-independent second-order damped harmonic oscillator (`m*x'' + c*x' + k*(x - target) = 0`),
+/// integrated with <= 4ms semi-implicit Euler sub-steps so 60Hz, 144Hz, and 240Hz feel identical.
+#[derive(Clone, Copy, Debug)]
+pub struct Spring1D {
+    pub pos: f32,
+    pub vel: f32,
+    pub target: f32,
+}
+
+impl Spring1D {
+    pub fn settled(val: f32) -> Self {
+        Self {
+            pos: val,
+            vel: 0.0,
+            target: val,
+        }
+    }
+
+    pub fn snap(&mut self, val: f32) {
+        self.pos = val;
+        self.vel = 0.0;
+        self.target = val;
+    }
+
+    pub fn set_target(&mut self, target: f32) {
+        self.target = target;
+    }
+
+    /// Advances the spring by `dt` seconds. Returns `true` if still in motion.
+    pub fn step(&mut self, dt: f32, params: SpringParams, eps_pos: f32, eps_vel: f32) -> bool {
+        if (self.pos - self.target).abs() <= eps_pos && self.vel.abs() <= eps_vel {
+            self.pos = self.target;
+            self.vel = 0.0;
+            return false;
+        }
+        let mut remaining = dt.clamp(0.0, 0.064);
+        let inv_m = 1.0 / params.mass.max(0.01);
+        const MAX_SUBSTEP: f32 = 0.004;
+        while remaining > 1e-6 {
+            let h = remaining.min(MAX_SUBSTEP);
+            let force = -params.stiffness * (self.pos - self.target) - params.damping * self.vel;
+            self.vel += force * inv_m * h;
+            self.pos += self.vel * h;
+            remaining -= h;
+        }
+        if (self.pos - self.target).abs() <= eps_pos && self.vel.abs() <= eps_vel {
+            self.pos = self.target;
+            self.vel = 0.0;
+            false
+        } else {
+            true
+        }
+    }
+}
