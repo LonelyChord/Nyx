@@ -3753,7 +3753,7 @@ fn render_lyrics_or_queue(
                 let mut active_center_y = None;
 
                 for (i, line) in state.lyrics_lines.iter().enumerate() {
-                    let base_lh = gpu
+                    let text_lh = gpu
                         .create_lyric_layout(&line.text, max_w, font_px, 700)
                         .map(|(_, _, h)| h)
                         .unwrap_or(font_px * 1.32);
@@ -3764,6 +3764,19 @@ fn render_lyrics_or_queue(
                         .get(i)
                         .map(|s| s.pos.clamp(0.0, 1.0))
                         .unwrap_or(if is_active { 1.0 } else { 0.0 });
+                    let use_karaoke = (is_active || focus > 0.25)
+                        && state.settings.karaoke_words
+                        && line.words.as_ref().is_some_and(|w| !w.is_empty());
+                    let base_lh = if use_karaoke {
+                        measure_karaoke_height(
+                            gpu,
+                            line.words.as_deref().unwrap_or(&[]),
+                            max_w,
+                            font_px,
+                        )
+                    } else {
+                        text_lh
+                    };
                     let l_scale = (lerp(inactive_scale, 1.0, focus)
                         + if is_hov_prev && !is_active { 0.05 } else { 0.0 })
                     .clamp(inactive_scale, 1.0);
@@ -3949,7 +3962,7 @@ fn render_lyrics_or_queue(
                             );
                         }
 
-                        let mut sub_y = y + base_lh * l_scale + 4.0;
+                        let mut sub_y = y + base_lh * l_scale + 6.0;
                         if show_tr && !line.translation.is_empty() {
                             let tr_px = (font_px * 0.48 * l_scale).clamp(12.5, 20.0);
                             let mut tr_c = pal.text_primary;
@@ -4118,6 +4131,44 @@ fn render_lyrics_or_queue(
     gpu.pop_clip();
 }
 
+fn measure_karaoke_height(
+    gpu: &mut GpuEngine,
+    words: &[TimedWord],
+    max_w: f32,
+    font_px: f32,
+) -> f32 {
+    let mut cx = 0.0f32;
+    let mut cy = 0.0f32;
+    let line_step = font_px * 1.32;
+    let mut last_lh = line_step;
+    for w in words {
+        let txt = if cx == 0.0 {
+            w.text.trim_start()
+        } else {
+            w.text.as_str()
+        };
+        if txt.is_empty() {
+            continue;
+        }
+        let Some((_, word_w, lh)) = gpu.create_lyric_layout(txt, max_w, font_px, 700) else {
+            continue;
+        };
+        if cx > 0.0 && cx + word_w > max_w {
+            cx = 0.0;
+            cy += line_step;
+            let trimmed = w.text.trim_start();
+            if let Some((_, tw, tlh)) = gpu.create_lyric_layout(trimmed, max_w, font_px, 700) {
+                last_lh = tlh.max(line_step);
+                cx += tw;
+            }
+            continue;
+        }
+        last_lh = lh.max(line_step);
+        cx += word_w;
+    }
+    cy + last_lh
+}
+
 /// Native Apple Music pixel-level intra-glyph horizontal feathered linear gradient karaoke sweep!
 /// Smoothly glides a velvety S-curve light edge *inside* every letter & kanji stroke at 240Hz (`NO_SNAP`),
 /// preserving 100% native DirectWrite kerning, with smooth asymmetric float & CJK-attenuated frontier glow.
@@ -4147,12 +4198,27 @@ fn draw_karaoke_line(
         let raw_dur = (w.end.unwrap_or(st + 300) - st).max(115) as f32;
         let raw_prog = (pos_ms - st) as f32 / raw_dur;
 
-        let Some((layout, word_w, _)) = gpu.create_lyric_layout(&w.text, max_w, font_px, 700) else {
+        let initial_txt = if (cx - x0).abs() < 0.01 {
+            w.text.trim_start()
+        } else {
+            w.text.as_str()
+        };
+        if initial_txt.is_empty() {
+            continue;
+        }
+        let Some((mut layout, mut word_w, _)) = gpu.create_lyric_layout(initial_txt, max_w, font_px, 700) else {
             continue;
         };
         if cx > x0 && cx + word_w > x0 + max_w {
             cx = x0;
             cy += line_step;
+            let trimmed = w.text.trim_start();
+            if trimmed != initial_txt {
+                if let Some((l2, w2, _)) = gpu.create_lyric_layout(trimmed, max_w, font_px, 700) {
+                    layout = l2;
+                    word_w = w2;
+                }
+            }
         }
 
         // Map progress across the full pixel span including leading/trailing feather margins
@@ -4198,7 +4264,7 @@ fn draw_karaoke_line(
         } else {
             0.0
         };
-        let lift = lift_env * 2.4;
+        let lift = lift_env * 1.6;
 
         // Average CJK stroke-density attenuation for subtle moving frontier luminance (zero overexposure on dense kanji)
         let mut att_sum = 0.0f32;

@@ -1627,7 +1627,7 @@ impl GpuEngine {
                             has_alnum = true;
                         }
                         i += 1;
-                    } else if ch == b' ' as u16 && i + 1 < n && is_lat(wide[i + 1]) {
+                    } else if ch == b' ' as u16 && (i + 1 == n || is_lat(wide[i + 1])) {
                         i += 1;
                     } else {
                         break;
