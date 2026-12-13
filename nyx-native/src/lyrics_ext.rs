@@ -43,14 +43,14 @@ fn cache_dir() -> PathBuf {
 fn sanitize_cache_key(catalog_id: &str, title: &str, artist: &str) -> String {
     let cid = catalog_id.trim();
     if !cid.is_empty() && cid.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') {
-        return format!("v1_{cid}");
+        return format!("v2_{cid}");
     }
     let mut h: u64 = 0xcbf29ce484222325;
     for b in title.as_bytes().iter().chain(b"|").chain(artist.as_bytes()) {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    format!("v1_h{h:016x}")
+    format!("v2_h{h:016x}")
 }
 
 fn load_cache(key: &str) -> Option<CachedLyrics> {
@@ -131,29 +131,94 @@ fn http_client() -> reqwest::Client {
         .unwrap_or_default()
 }
 
-/// Aligns translated lines (timestamped) onto target lyric lines by nearest timestamp (<= 1800ms).
+/// Order-preserving, strict 1-to-1 timestamp alignment with global median offset compensation.
+/// Prevents a single translation line from duplicating onto neighboring lyric lines when one line
+/// is missing in the source or timestamps are slightly shifted across platforms.
 fn merge_translations_by_time(target: &mut [LyricLine], tr_lines: &[(i64, String)]) {
-    if tr_lines.is_empty() {
+    if target.is_empty() || tr_lines.is_empty() {
         return;
     }
-    for line in target.iter_mut() {
+    let mut clean_tr: Vec<(i64, &str)> = tr_lines
+        .iter()
+        .filter_map(|(ms, s)| {
+            let t = s.trim();
+            if t.is_empty() || is_credit_line(t) {
+                None
+            } else {
+                Some((*ms, t))
+            }
+        })
+        .collect();
+    if clean_tr.is_empty() {
+        return;
+    }
+    clean_tr.sort_by_key(|(ms, _)| *ms);
+
+    // 1. Estimate global median timestamp offset (tr_ms - target_ms) across rough matches <= 2500ms
+    let mut deltas: Vec<i64> = Vec::new();
+    for line in target.iter() {
         if !line.translation.is_empty() {
             continue;
         }
         let Some(t_ms) = line.start else { continue };
-        let mut best: Option<(i64, &str)> = None;
-        for (tr_ms, tr_txt) in tr_lines {
-            let diff = (*tr_ms - t_ms).abs();
-            if diff <= 1800 && best.is_none_or(|(bd, _)| diff < bd) {
-                best = Some((diff, tr_txt.as_str()));
+        let mut best_d: Option<i64> = None;
+        for &(tr_ms, _) in &clean_tr {
+            let d = tr_ms - t_ms;
+            if d.abs() <= 2500 && best_d.is_none_or(|bd| d.abs() < bd.abs()) {
+                best_d = Some(d);
             }
         }
-        if let Some((_, txt)) = best {
-            let clean = txt.trim();
-            if !clean.is_empty() && clean != line.text.trim() {
-                line.translation = clean.to_string();
+        if let Some(d) = best_d {
+            deltas.push(d);
+        }
+    }
+    let median_offset = if deltas.len() >= 3 {
+        deltas.sort_unstable();
+        deltas[deltas.len() / 2].clamp(-2000, 2000)
+    } else {
+        0
+    };
+
+    // 2. Collect all candidate (diff, line_idx, tr_idx) pairs within 1400ms after offset compensation
+    let mut cands: Vec<(i64, usize, usize)> = Vec::new();
+    for (li, line) in target.iter().enumerate() {
+        if !line.translation.is_empty() {
+            continue;
+        }
+        let Some(t_ms) = line.start else { continue };
+        let orig = line.text.trim();
+        for (ti, &(tr_ms, tr_txt)) in clean_tr.iter().enumerate() {
+            if tr_txt == orig {
+                continue;
+            }
+            let diff = ((tr_ms - median_offset) - t_ms).abs();
+            if diff <= 1400 {
+                cands.push((diff, li, ti));
             }
         }
+    }
+    // Closest timestamp pairs claim each other first
+    cands.sort_by_key(|&(diff, li, ti)| (diff, li, ti));
+
+    // 3. Strict 1-to-1 + monotonic assignment (no duplication, no cross-over)
+    let mut used_line = vec![false; target.len()];
+    let mut used_tr = vec![false; clean_tr.len()];
+    let mut assigned: Vec<(usize, usize)> = Vec::new();
+
+    for &(_diff, li, ti) in &cands {
+        if used_line[li] || used_tr[ti] {
+            continue;
+        }
+        let monotonic_ok = assigned.iter().all(|&(oli, oti)| {
+            (oli < li && oti < ti) || (oli > li && oti > ti)
+        });
+        if !monotonic_ok {
+            continue;
+        }
+        used_line[li] = true;
+        used_tr[ti] = true;
+        assigned.push((li, ti));
+        target[li].translation = clean_tr[ti].1.to_string();
     }
 }
 
@@ -727,7 +792,7 @@ where
         }
     }
 
-    // 5. Traditional Chinese (zh-TW) conversion or free auto-translation fallback
+    // 5. Traditional Chinese (zh-TW) conversion + gap-fill for any remaining untranslated lines
     if want_translation && !lines.is_empty() && needs_chinese_translation(&lines) {
         if has_translations(&lines) && tr_source_is_sc {
             // Convert Simplified Chinese human translation -> Taiwan Traditional Chinese cleanly!
@@ -738,17 +803,39 @@ where
                     l.translation = c;
                 }
             }
-        } else if !has_translations(&lines) {
-            let orig_inputs: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
-            let translated = batch_translate_to_zhtw(&client, &orig_inputs, "auto").await;
-            let mut any = false;
-            for (l, t) in lines.iter_mut().zip(translated.into_iter()) {
-                if !t.is_empty() && t != l.text.trim() {
-                    l.translation = t;
-                    any = true;
+        }
+
+        // Fill any lines still missing translations (either whole song had none, or source skipped lines)
+        let missing_indices: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                let txt = l.text.trim();
+                if l.translation.trim().is_empty()
+                    && !txt.is_empty()
+                    && !is_credit_line(txt)
+                    && txt.chars().any(|c| c.is_alphabetic())
+                {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !missing_indices.is_empty() {
+            let missing_texts: Vec<String> = missing_indices
+                .iter()
+                .map(|&i| lines[i].text.clone())
+                .collect();
+            let translated = batch_translate_to_zhtw(&client, &missing_texts, "auto").await;
+            let mut any_filled = false;
+            for (&idx, t) in missing_indices.iter().zip(translated.into_iter()) {
+                if !t.is_empty() && t != lines[idx].text.trim() {
+                    lines[idx].translation = t;
+                    any_filled = true;
                 }
             }
-            if any {
+            if any_filled && tr_tag.is_empty() {
                 tr_tag = "繁中翻譯".to_string();
             }
         }
@@ -779,5 +866,62 @@ where
     LyricsResult {
         lines,
         source_label,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_line(start: i64, text: &str) -> LyricLine {
+        LyricLine {
+            start: Some(start),
+            end: Some(start + 1500),
+            text: text.to_string(),
+            translation: String::new(),
+            words: None,
+            is_alt_voice: false,
+            bg_text: String::new(),
+            bg_words: None,
+        }
+    }
+
+    #[test]
+    fn test_merge_translations_no_duplication() {
+        let mut lines = vec![
+            mk_line(16000, "嬲り"),
+            mk_line(17100, "渴望と澱む宣言 裂けた瑕疵 喰らう禁忌の餞"),
+            mk_line(21000, "無残な其の姿は 己が咎"),
+        ];
+        let tr = vec![
+            (17120, "渴望與宣言沈沒 傷口破裂 終嚥下禁忌之餞宴".to_string()),
+            (21050, "那悽慘的模樣乃自身之罪".to_string()),
+        ];
+        merge_translations_by_time(&mut lines, &tr);
+        assert_eq!(lines[0].translation, "");
+        assert_eq!(lines[1].translation, "渴望與宣言沈沒 傷口破裂 終嚥下禁忌之餞宴");
+        assert_eq!(lines[2].translation, "那悽慘的模樣乃自身之罪");
+    }
+
+    #[test]
+    fn test_merge_translations_with_global_offset() {
+        let mut lines = vec![
+            mk_line(10000, "A"),
+            mk_line(14000, "B"),
+            mk_line(18000, "C"),
+            mk_line(22000, "D"),
+        ];
+        // Uniformly shifted +900ms
+        let tr = vec![
+            (10900, "甲".to_string()),
+            (14900, "乙".to_string()),
+            (18900, "丙".to_string()),
+            (22900, "丁".to_string()),
+        ];
+        merge_translations_by_time(&mut lines, &tr);
+        assert_eq!(lines[0].translation, "甲");
+        assert_eq!(lines[1].translation, "乙");
+        assert_eq!(lines[2].translation, "丙");
+        assert_eq!(lines[3].translation, "丁");
     }
 }
