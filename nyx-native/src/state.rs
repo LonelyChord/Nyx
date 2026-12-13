@@ -9,6 +9,7 @@ use crate::art_cache;
 use crate::discord_rpc::{DiscordActivityPayload, DiscordRpcState, DEFAULT_DISCORD_APP_ID};
 use crate::physics::{AnimTrack, EaseKind, RectF, Spring1D, SPRING_LYRIC_BLUR, SPRING_LYRIC_FOCUS, SPRING_LYRIC_SCROLL, SPRING_PAGE_SCROLL, SPRING_PRESS_IN, SPRING_PRESS_OUT};
 use crate::settings::{self, GpuiSettings};
+use crate::spotify_api::{self, SpotifyAuth, SpotifyDevice, SpotifyPlaybackState};
 use crate::win_audio::{self, AudioDeviceInfo};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -17,6 +18,25 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivePlatform {
+    AppleMusic,
+    Spotify,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PlatformCache {
+    pub shelves: Vec<ShelfData>,
+    pub top_albums: Vec<CollectionCard>,
+    pub top_playlists: Vec<CollectionCard>,
+    pub top_songs: Vec<AgentTrack>,
+    pub playlists: Vec<CollectionCard>,
+    pub lib_albums: Vec<CollectionCard>,
+    pub lib_songs: Vec<AgentTrack>,
+    pub recent_tracks: Vec<AgentTrack>,
+    pub loaded: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveView {
@@ -44,6 +64,7 @@ pub enum InputField {
     DisplayName,
     AvatarUrl,
     NewPlaylistName,
+    SpotifyClientId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,24 +173,30 @@ pub struct DecodedArt {
 
 pub enum UiMsg {
     HomeLoaded {
+        platform: ActivePlatform,
         shelves: Vec<ShelfData>,
         top_albums: Vec<CollectionCard>,
         top_playlists: Vec<CollectionCard>,
         top_songs: Vec<AgentTrack>,
     },
     LibraryLoaded {
+        platform: ActivePlatform,
         playlists: Vec<CollectionCard>,
         albums: Vec<CollectionCard>,
         songs: Vec<AgentTrack>,
         recent: Vec<AgentTrack>,
     },
     SearchLoaded {
+        platform: ActivePlatform,
         term: String,
         songs: Vec<AgentTrack>,
         artists: Vec<CollectionCard>,
         albums: Vec<CollectionCard>,
         playlists: Vec<CollectionCard>,
     },
+    SpotifyAuthDone(Result<SpotifyAuth, String>),
+    SpotifyPlaybackLoaded(SpotifyPlaybackState),
+    SpotifyDevicesLoaded(Vec<SpotifyDevice>),
     DetailLoaded(CollectionDetail),
     ArtistLoaded(ArtistDetail),
     LyricsLoaded {
@@ -326,6 +353,15 @@ pub struct AppState {
     pub rx: Receiver<UiMsg>,
 
     pub settings: GpuiSettings,
+    pub active_platform: ActivePlatform,
+    pub apple_cache: PlatformCache,
+    pub spotify_cache: PlatformCache,
+    pub spotify_client_id_input: String,
+    pub spotify_auth_in_progress: bool,
+    pub spotify_devices: Vec<SpotifyDevice>,
+    pub spotify_active_device: Option<SpotifyDevice>,
+    pub spotify_device_menu_open: bool,
+    pub last_sp_poll_at: Instant,
     pub active_view: ActiveView,
     pub nav_history: Vec<ActiveView>,
     pub nav_scroll_history: Vec<f32>,
@@ -454,10 +490,41 @@ pub struct AppState {
     pub toast: Option<(String, bool, Instant, Instant)>,
 }
 
+fn empty_playback_snap(volume: f64) -> NativePlaybackSnapshot {
+    NativePlaybackSnapshot {
+        connected: false,
+        agent_pid: None,
+        package_version: None,
+        playing: false,
+        position_sec: 0.0,
+        duration_sec: 0.0,
+        volume,
+        shuffle_mode: 0,
+        repeat_mode: 0,
+        now_playing: None,
+        queue: Vec::new(),
+        sample_rate: None,
+        bit_depth: None,
+        audio_format: None,
+        last_error: None,
+    }
+}
+
 impl AppState {
     pub fn new(rt: tokio::runtime::Handle, rpc: Arc<DiscordRpcState>) -> Self {
         let (tx, rx) = mpsc::channel();
         let loaded_settings = settings::load_settings();
+        spotify_api::init_load_auth();
+        let saved_sp_cid = if !loaded_settings.spotify_client_id.trim().is_empty() {
+            loaded_settings.spotify_client_id.clone()
+        } else {
+            spotify_api::get_auth_snapshot().client_id
+        };
+        let init_platform = if loaded_settings.active_platform == "spotify" {
+            ActivePlatform::Spotify
+        } else {
+            ActivePlatform::AppleMusic
+        };
         let saved_vol = loaded_settings.volume.clamp(0.0, 1.0);
         am_agent::set_initial_volume(saved_vol);
         am_agent::set_audio_quality(&loaded_settings.audio_quality);
@@ -482,6 +549,15 @@ impl AppState {
             tx,
             rx,
             settings: loaded_settings,
+            active_platform: init_platform,
+            apple_cache: PlatformCache::default(),
+            spotify_cache: PlatformCache::default(),
+            spotify_client_id_input: saved_sp_cid,
+            spotify_auth_in_progress: false,
+            spotify_devices: Vec::new(),
+            spotify_active_device: None,
+            spotify_device_menu_open: false,
+            last_sp_poll_at: now - Duration::from_secs(5),
             active_view: ActiveView::Home,
             nav_history: Vec::new(),
             nav_scroll_history: Vec::new(),
@@ -696,6 +772,14 @@ impl AppState {
     }
 
     pub fn target_palette(&self) -> (u32, u32, u32) {
+        if self.active_platform == ActivePlatform::Spotify {
+            let def_ink = if self.settings.light_theme { 0x15803d } else { 0x1db954 };
+            let def_solid = 0x1db954;
+            let def_orb2 = 0x16a34a;
+            if !self.settings.dynamic_accent || self.snap.now_playing.is_none() {
+                return (def_ink, def_solid, def_orb2);
+            }
+        }
         let def_ink = if self.settings.light_theme {
             0x4338ca
         } else {
@@ -757,41 +841,172 @@ impl AppState {
             dirty = true;
             match msg {
                 UiMsg::HomeLoaded {
+                    platform,
                     shelves,
                     top_albums,
                     top_playlists,
                     top_songs,
                 } => {
-                    self.shelves = shelves;
-                    self.top_albums = top_albums;
-                    self.top_playlists = top_playlists;
-                    self.top_songs = top_songs;
-                    self.loading_text = None;
+                    if platform == self.active_platform {
+                        self.shelves = shelves;
+                        self.top_albums = top_albums;
+                        self.top_playlists = top_playlists;
+                        self.top_songs = top_songs;
+                        self.loading_text = None;
+                        match platform {
+                            ActivePlatform::AppleMusic => self.apple_cache.loaded = true,
+                            ActivePlatform::Spotify => self.spotify_cache.loaded = true,
+                        }
+                    } else {
+                        let c = match platform {
+                            ActivePlatform::AppleMusic => &mut self.apple_cache,
+                            ActivePlatform::Spotify => &mut self.spotify_cache,
+                        };
+                        c.shelves = shelves;
+                        c.top_albums = top_albums;
+                        c.top_playlists = top_playlists;
+                        c.top_songs = top_songs;
+                        c.loaded = true;
+                    }
                 }
                 UiMsg::LibraryLoaded {
+                    platform,
                     playlists,
                     albums,
                     songs,
                     recent,
                 } => {
-                    self.playlists = playlists;
-                    self.lib_albums = albums;
-                    self.lib_songs = songs;
-                    self.recent_tracks = recent;
+                    if platform == self.active_platform {
+                        self.playlists = playlists;
+                        self.lib_albums = albums;
+                        self.lib_songs = songs;
+                        self.recent_tracks = recent;
+                    } else {
+                        let c = match platform {
+                            ActivePlatform::AppleMusic => &mut self.apple_cache,
+                            ActivePlatform::Spotify => &mut self.spotify_cache,
+                        };
+                        c.playlists = playlists;
+                        c.lib_albums = albums;
+                        c.lib_songs = songs;
+                        c.recent_tracks = recent;
+                    }
                 }
                 UiMsg::SearchLoaded {
+                    platform,
                     term,
                     songs,
                     artists,
                     albums,
                     playlists,
                 } => {
-                    self.search_term_shown = term;
-                    self.search_songs = songs;
-                    self.search_artists = artists;
-                    self.search_albums = albums;
-                    self.search_playlists = playlists;
-                    self.loading_text = None;
+                    if platform == self.active_platform {
+                        self.search_term_shown = term;
+                        self.search_songs = songs;
+                        self.search_artists = artists;
+                        self.search_albums = albums;
+                        self.search_playlists = playlists;
+                        self.loading_text = None;
+                    }
+                }
+                UiMsg::SpotifyAuthDone(res) => {
+                    self.spotify_auth_in_progress = false;
+                    match res {
+                        Ok(auth) => {
+                            if !auth.user_avatar.is_empty() {
+                                self.ensure_art_loaded(&auth.user_avatar);
+                            }
+                            let now = Instant::now();
+                            self.toast = Some((
+                                format!("已連結 Spotify 帳戶：{}", auth.user_name),
+                                false,
+                                now,
+                                now + Duration::from_secs(4),
+                            ));
+                            self.spotify_cache.loaded = false;
+                            if self.active_platform == ActivePlatform::Spotify {
+                                self.load_home();
+                                self.load_library();
+                                self.poll_spotify_playback_now();
+                                self.refresh_spotify_devices();
+                            }
+                        }
+                        Err(e) => {
+                            let now = Instant::now();
+                            self.toast = Some((
+                                format!("Spotify 登入失敗：{e}"),
+                                true,
+                                now,
+                                now + Duration::from_secs(5),
+                            ));
+                        }
+                    }
+                }
+                UiMsg::SpotifyPlaybackLoaded(sp) => {
+                    if self.active_platform == ActivePlatform::Spotify {
+                        let now = Instant::now();
+                        let prev_id = self
+                            .snap
+                            .now_playing
+                            .as_ref()
+                            .map(|t| t.effective_id().to_string())
+                            .unwrap_or_default();
+                        let next_id = sp
+                            .now_playing
+                            .as_ref()
+                            .map(|t| t.effective_id().to_string())
+                            .unwrap_or_default();
+                        let dragging_seek = matches!(
+                            self.drag_target,
+                            DragTarget::DockSeek | DragTarget::CinemaSeek
+                        );
+                        let dragging_vol = matches!(
+                            self.drag_target,
+                            DragTarget::DockVol | DragTarget::CinemaVol
+                        );
+                        let in_seek_hold = self.seek_hold_until.is_some_and(|u| now < u);
+                        self.snap.connected = sp.active;
+                        self.snap.playing = sp.playing;
+                        self.snap.duration_sec = sp.duration_sec;
+                        self.snap.shuffle_mode = if sp.shuffle { 1 } else { 0 };
+                        self.snap.repeat_mode = sp.repeat_mode;
+                        self.snap.audio_format = if sp.active {
+                            Some("Spotify".to_string())
+                        } else {
+                            None
+                        };
+                        self.snap.bit_depth = None;
+                        self.snap.sample_rate = None;
+                        if !dragging_vol && sp.active {
+                            self.snap.volume = sp.volume;
+                        }
+                        if !dragging_seek && (!in_seek_hold || prev_id != next_id) {
+                            self.snap.position_sec = sp.position_sec;
+                            self.snap_synced_at = now;
+                            self.last_agent_pos_sec = sp.position_sec;
+                        }
+                        self.snap.now_playing = sp.now_playing;
+                        self.spotify_active_device = sp.device;
+                        if !next_id.is_empty() && next_id != self.lyrics_song_id {
+                            if let Some(ref t) = self.snap.now_playing.clone() {
+                                self.fetch_lyrics(
+                                    next_id.clone(),
+                                    next_id.clone(),
+                                    t.title.clone(),
+                                    t.artist.clone(),
+                                    t.duration_ms,
+                                );
+                                self.fetch_song_rating(next_id, t.id.clone());
+                            }
+                        }
+                        self.sync_discord_rpc(false);
+                    }
+                }
+                UiMsg::SpotifyDevicesLoaded(devs) => {
+                    if let Some(act) = devs.iter().find(|d| d.is_active).cloned() {
+                        self.spotify_active_device = Some(act);
+                    }
+                    self.spotify_devices = devs;
                 }
                 UiMsg::DetailLoaded(detail) => {
                     let same = self.active_view == ActiveView::Detail
@@ -896,7 +1111,9 @@ impl AppState {
             }
         }
 
-        if now.duration_since(self.last_poll_at) >= Duration::from_millis(60) {
+        if self.active_platform == ActivePlatform::AppleMusic
+            && now.duration_since(self.last_poll_at) >= Duration::from_millis(60)
+        {
             self.last_poll_at = now;
             let fresh = am_agent::get_snapshot();
             let prev_id = self
@@ -1000,6 +1217,12 @@ impl AppState {
                 self.snap.agent_pid,
             );
             self.sync_discord_rpc(false);
+        } else if self.active_platform == ActivePlatform::Spotify
+            && spotify_api::is_authorized()
+            && now.duration_since(self.last_sp_poll_at) >= Duration::from_millis(1600)
+        {
+            self.last_sp_poll_at = now;
+            self.poll_spotify_playback_now();
         }
 
         dirty
@@ -1207,6 +1430,7 @@ impl AppState {
                 InputField::DisplayName => self.display_name_input.as_str(),
                 InputField::AvatarUrl => self.avatar_url_input.as_str(),
                 InputField::NewPlaylistName => self.new_playlist_input.as_str(),
+                InputField::SpotifyClientId => self.spotify_client_id_input.as_str(),
                 InputField::None => "",
             };
             if !s.is_empty() {
@@ -1514,17 +1738,289 @@ impl AppState {
         }
     }
 
-    // ---- Apple Music API & Playback Controls ----
+    // ---- Dual-Platform Switcher (Apple Music <-> Spotify) ----
 
-    pub fn send_control(&self, action: &str, value: Option<f64>) {
+    pub fn switch_platform(&mut self, target: ActivePlatform) {
+        if self.active_platform == target {
+            return;
+        }
+        // Save outgoing platform cache
+        let outgoing = PlatformCache {
+            shelves: std::mem::take(&mut self.shelves),
+            top_albums: std::mem::take(&mut self.top_albums),
+            top_playlists: std::mem::take(&mut self.top_playlists),
+            top_songs: std::mem::take(&mut self.top_songs),
+            playlists: std::mem::take(&mut self.playlists),
+            lib_albums: std::mem::take(&mut self.lib_albums),
+            lib_songs: std::mem::take(&mut self.lib_songs),
+            recent_tracks: std::mem::take(&mut self.recent_tracks),
+            loaded: match self.active_platform {
+                ActivePlatform::AppleMusic => self.apple_cache.loaded,
+                ActivePlatform::Spotify => self.spotify_cache.loaded,
+            },
+        };
+        match self.active_platform {
+            ActivePlatform::AppleMusic => self.apple_cache = outgoing,
+            ActivePlatform::Spotify => self.spotify_cache = outgoing,
+        }
+
+        // Swap in target platform cache
+        let incoming = match target {
+            ActivePlatform::AppleMusic => std::mem::take(&mut self.apple_cache),
+            ActivePlatform::Spotify => std::mem::take(&mut self.spotify_cache),
+        };
+        let was_loaded = incoming.loaded;
+        self.shelves = incoming.shelves;
+        self.top_albums = incoming.top_albums;
+        self.top_playlists = incoming.top_playlists;
+        self.top_songs = incoming.top_songs;
+        self.playlists = incoming.playlists;
+        self.lib_albums = incoming.lib_albums;
+        self.lib_songs = incoming.lib_songs;
+        self.recent_tracks = incoming.recent_tracks;
+        match target {
+            ActivePlatform::AppleMusic => self.apple_cache.loaded = was_loaded,
+            ActivePlatform::Spotify => self.spotify_cache.loaded = was_loaded,
+        }
+
+        self.active_platform = target;
+        self.settings.active_platform = match target {
+            ActivePlatform::AppleMusic => "apple".to_string(),
+            ActivePlatform::Spotify => "spotify".to_string(),
+        };
+        self.save_settings();
+
+        self.nav_history.clear();
+        self.nav_scroll_history.clear();
+        self.detail = None;
+        self.artist_detail = None;
+        self.track_menu = None;
+        self.spotify_device_menu_open = false;
+        self.search_songs.clear();
+        self.search_artists.clear();
+        self.search_albums.clear();
+        self.search_playlists.clear();
+        self.search_term_shown.clear();
+        self.active_view = ActiveView::Home;
+        self.page_scroll.snap(0.0);
+        self.sidebar_scroll.snap(0.0);
+        if self.immersive_open || self.cinema_mode {
+            self.set_immersive(false);
+        }
+        self.trigger_page_transition(PageTransitionDir::Tab, 0.34);
+
+        match target {
+            ActivePlatform::AppleMusic => {
+                self.snap = am_agent::get_snapshot();
+                self.snap_synced_at = Instant::now();
+                if !was_loaded {
+                    self.loading_text = Some("正在從 Apple Music 同步曲庫…".to_string());
+                    self.load_home();
+                    self.load_library();
+                } else {
+                    self.loading_text = None;
+                }
+            }
+            ActivePlatform::Spotify => {
+                self.snap = empty_playback_snap(self.settings.volume.clamp(0.0, 1.0));
+                self.snap_synced_at = Instant::now();
+                self.lyrics_song_id.clear();
+                self.lyrics_lines.clear();
+                self.lyrics_source.clear();
+                if spotify_api::is_authorized() {
+                    if !was_loaded {
+                        self.loading_text = Some("正在從 Spotify 同步曲庫…".to_string());
+                        self.load_home();
+                        self.load_library();
+                    } else {
+                        self.loading_text = None;
+                    }
+                    self.poll_spotify_playback_now();
+                    self.refresh_spotify_devices();
+                } else {
+                    self.loading_text = None;
+                }
+            }
+        }
+    }
+
+    pub fn start_spotify_login(&mut self) {
+        if self.spotify_auth_in_progress {
+            return;
+        }
+        let cid = self.spotify_client_id_input.trim().to_string();
+        if cid.len() < 16 {
+            let now = Instant::now();
+            self.toast = Some((
+                "請先輸入有效的 Spotify Client ID".to_string(),
+                true,
+                now,
+                now + Duration::from_secs(4),
+            ));
+            return;
+        }
+        self.settings.spotify_client_id = cid.clone();
+        self.save_settings();
+        self.spotify_auth_in_progress = true;
+        let now = Instant::now();
+        self.toast = Some((
+            "已在瀏覽器開啟 Spotify 登入頁，授權完成後會自動返回 Nyx…".to_string(),
+            false,
+            now,
+            now + Duration::from_secs(5),
+        ));
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = spotify_api::start_oauth_pkce(cid).await;
+            let _ = tx.send(UiMsg::SpotifyAuthDone(res));
+        });
+    }
+
+    pub fn logout_spotify(&mut self) {
+        spotify_api::logout();
+        self.spotify_cache = PlatformCache::default();
+        self.spotify_devices.clear();
+        self.spotify_active_device = None;
+        self.spotify_device_menu_open = false;
+        if self.active_platform == ActivePlatform::Spotify {
+            self.shelves.clear();
+            self.top_albums.clear();
+            self.top_songs.clear();
+            self.playlists.clear();
+            self.lib_albums.clear();
+            self.lib_songs.clear();
+            self.recent_tracks.clear();
+            self.snap = empty_playback_snap(self.settings.volume.clamp(0.0, 1.0));
+        }
+        let now = Instant::now();
+        self.toast = Some((
+            "已登出 Spotify 帳戶".to_string(),
+            false,
+            now,
+            now + Duration::from_secs(3),
+        ));
+    }
+
+    pub fn poll_spotify_playback_now(&self) {
+        if !spotify_api::is_authorized() {
+            return;
+        }
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if let Ok(pb) = spotify_api::get_playback_state().await {
+                let _ = tx.send(UiMsg::SpotifyPlaybackLoaded(pb));
+            }
+        });
+    }
+
+    pub fn refresh_spotify_devices(&self) {
+        if !spotify_api::is_authorized() {
+            return;
+        }
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if let Ok(devs) = spotify_api::get_devices().await {
+                let _ = tx.send(UiMsg::SpotifyDevicesLoaded(devs));
+            }
+        });
+    }
+
+    pub fn transfer_spotify_device(&mut self, device_id: String, device_name: String) {
+        self.spotify_device_menu_open = false;
+        let tx = self.tx.clone();
+        let play_now = self.snap.playing;
+        self.rt.spawn(async move {
+            match spotify_api::transfer_playback(&device_id, play_now).await {
+                Ok(_) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("已切換 Spotify 播放裝置至「{device_name}」"),
+                        is_error: false,
+                    });
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    if let Ok(pb) = spotify_api::get_playback_state().await {
+                        let _ = tx.send(UiMsg::SpotifyPlaybackLoaded(pb));
+                    }
+                    if let Ok(devs) = spotify_api::get_devices().await {
+                        let _ = tx.send(UiMsg::SpotifyDevicesLoaded(devs));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("切換裝置失敗：{e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        });
+    }
+
+    // ---- Dual-Platform API & Playback Controls ----
+
+    pub fn send_control(&mut self, action: &str, value: Option<f64>) {
+        if self.active_platform == ActivePlatform::Spotify {
+            let sp_act = if action == "toggle" {
+                let next_play = !self.snap.playing;
+                self.snap.playing = next_play;
+                self.snap_synced_at = Instant::now();
+                if next_play { "play" } else { "pause" }
+            } else {
+                action
+            }
+            .to_string();
+            let tx = self.tx.clone();
+            self.rt.spawn(async move {
+                if let Err(e) = spotify_api::control(&sp_act, value).await {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("Spotify 控制失敗：{e}"),
+                        is_error: true,
+                    });
+                } else {
+                    tokio::time::sleep(Duration::from_millis(320)).await;
+                    if let Ok(pb) = spotify_api::get_playback_state().await {
+                        let _ = tx.send(UiMsg::SpotifyPlaybackLoaded(pb));
+                    }
+                }
+            });
+            return;
+        }
         let act = action.to_string();
         self.rt.spawn(async move {
             let _ = tokio::task::spawn_blocking(move || am_agent::control(&act, value)).await;
         });
     }
 
-    pub fn play_tracks(&self, tracks: Vec<AgentTrack>, start_index: usize, shuffle: bool) {
+    pub fn play_tracks(&mut self, tracks: Vec<AgentTrack>, start_index: usize, shuffle: bool) {
         let tx = self.tx.clone();
+        if self.active_platform == ActivePlatform::Spotify {
+            // Pause Apple Music so both platforms never play simultaneously
+            self.rt.spawn(async {
+                let _ = tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await;
+            });
+            let pref_dev = self.spotify_active_device.as_ref().map(|d| d.id.clone());
+            self.rt.spawn(async move {
+                match spotify_api::play_tracks(&tracks, start_index, shuffle, pref_dev.as_deref()).await {
+                    Ok(_) => {
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        if let Ok(pb) = spotify_api::get_playback_state().await {
+                            let _ = tx.send(UiMsg::SpotifyPlaybackLoaded(pb));
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::Toast {
+                            text: format!("Spotify 播放失敗：{e}"),
+                            is_error: true,
+                        });
+                    }
+                }
+            });
+            return;
+        }
+        // Pause Spotify in background if linked
+        if spotify_api::is_authorized() {
+            self.rt.spawn(async {
+                let _ = spotify_api::control("pause", None).await;
+            });
+        }
         self.rt.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
                 am_agent::play_tracks(tracks, start_index, shuffle, true)
@@ -1542,6 +2038,27 @@ impl AppState {
 
     pub fn play_collection_now(&self, col_type: String, id: String) {
         let tx = self.tx.clone();
+        if self.active_platform == ActivePlatform::Spotify || col_type.starts_with("spotify-") {
+            let pref_dev = self.spotify_active_device.as_ref().map(|d| d.id.clone());
+            self.rt.spawn(async move {
+                let _ = tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await;
+                match spotify_api::play_collection(&col_type, &id, pref_dev.as_deref()).await {
+                    Ok(_) => {
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        if let Ok(pb) = spotify_api::get_playback_state().await {
+                            let _ = tx.send(UiMsg::SpotifyPlaybackLoaded(pb));
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::Toast {
+                            text: format!("Spotify 播放失敗：{e}"),
+                            is_error: true,
+                        });
+                    }
+                }
+            });
+            return;
+        }
         let is_station = col_type == "stations" || col_type == "station" || id.starts_with("ra.");
         if is_station {
             let _ = tx.send(UiMsg::Toast {
@@ -1634,12 +2151,28 @@ impl AppState {
             self.navigate_to(ActiveView::Detail);
         }
         let tx = self.tx.clone();
+        let is_sp = self.active_platform == ActivePlatform::Spotify
+            || card.col_type.starts_with("spotify-");
         let ctype = card.col_type;
         let cid = card.id;
         let fallback_name = card.name;
         let fallback_sub = card.subtitle;
         let fallback_art = card.artwork;
         self.rt.spawn(async move {
+            if is_sp {
+                match spotify_api::fetch_collection_detail(&ctype, &cid).await {
+                    Ok(detail) => {
+                        let _ = tx.send(UiMsg::DetailLoaded(detail));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::Toast {
+                            text: format!("載入失敗：{e}"),
+                            is_error: true,
+                        });
+                    }
+                }
+                return;
+            }
             match am_api::rpc_get_collection_detail(&json!({ "type": ctype, "id": cid })).await {
                 Ok(resp) => {
                     let v = resp.get("detail").unwrap_or(&resp);
@@ -1686,6 +2219,32 @@ impl AppState {
 
     pub fn load_home(&self) {
         let tx = self.tx.clone();
+        let plat = self.active_platform;
+        if plat == ActivePlatform::Spotify {
+            if !spotify_api::is_authorized() {
+                return;
+            }
+            self.rt.spawn(async move {
+                match spotify_api::fetch_home().await {
+                    Ok((shelves, top_albums, top_songs)) => {
+                        let _ = tx.send(UiMsg::HomeLoaded {
+                            platform: ActivePlatform::Spotify,
+                            shelves,
+                            top_albums,
+                            top_playlists: Vec::new(),
+                            top_songs,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::Toast {
+                            text: format!("載入 Spotify 首頁失敗：{e}"),
+                            is_error: true,
+                        });
+                    }
+                }
+            });
+            return;
+        }
         self.rt.spawn(async move {
             let empty = json!({});
             let (home_res, prof) = tokio::join!(
@@ -1732,6 +2291,7 @@ impl AppState {
                 .map(|a| a.iter().filter_map(parse_track).collect())
                 .unwrap_or_default();
             let _ = tx.send(UiMsg::HomeLoaded {
+                platform: ActivePlatform::AppleMusic,
                 shelves,
                 top_albums,
                 top_playlists,
@@ -1742,6 +2302,23 @@ impl AppState {
 
     pub fn load_library(&self) {
         let tx = self.tx.clone();
+        if self.active_platform == ActivePlatform::Spotify {
+            if !spotify_api::is_authorized() {
+                return;
+            }
+            self.rt.spawn(async move {
+                if let Ok((playlists, albums, songs, recent)) = spotify_api::fetch_library().await {
+                    let _ = tx.send(UiMsg::LibraryLoaded {
+                        platform: ActivePlatform::Spotify,
+                        playlists,
+                        albums,
+                        songs,
+                        recent,
+                    });
+                }
+            });
+            return;
+        }
         self.rt.spawn(async move {
             let lib = am_api::rpc_get_library().await.ok();
             let playlists = lib
@@ -1765,6 +2342,7 @@ impl AppState {
                 .map(|a| a.iter().filter_map(parse_track).collect())
                 .unwrap_or_default();
             let _ = tx.send(UiMsg::LibraryLoaded {
+                platform: ActivePlatform::AppleMusic,
                 playlists,
                 albums,
                 songs,
@@ -1781,6 +2359,30 @@ impl AppState {
         self.navigate_to(ActiveView::Search);
         self.loading_text = Some(format!("搜尋「{term}」…"));
         let tx = self.tx.clone();
+        let plat = self.active_platform;
+        if plat == ActivePlatform::Spotify {
+            self.rt.spawn(async move {
+                match spotify_api::search(&term).await {
+                    Ok((songs, artists, albums, playlists)) => {
+                        let _ = tx.send(UiMsg::SearchLoaded {
+                            platform: ActivePlatform::Spotify,
+                            term,
+                            songs,
+                            artists,
+                            albums,
+                            playlists,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::Toast {
+                            text: format!("Spotify 搜尋失敗：{e}"),
+                            is_error: true,
+                        });
+                    }
+                }
+            });
+            return;
+        }
         self.rt.spawn(async move {
             match am_api::rpc_search(&json!({ "term": term })).await {
                 Ok(v) => {
@@ -1805,6 +2407,7 @@ impl AppState {
                         .map(|a| a.iter().filter_map(|x| parse_card(x, "playlists")).collect())
                         .unwrap_or_default();
                     let _ = tx.send(UiMsg::SearchLoaded {
+                        platform: ActivePlatform::AppleMusic,
                         term,
                         songs,
                         artists,
@@ -1852,7 +2455,22 @@ impl AppState {
         }
 
         let tx = self.tx.clone();
+        let is_sp = self.active_platform == ActivePlatform::Spotify;
         self.rt.spawn(async move {
+            if is_sp {
+                match spotify_api::fetch_artist_detail(&clean_name, artist_id.as_deref()).await {
+                    Ok(detail) => {
+                        let _ = tx.send(UiMsg::ArtistLoaded(detail));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::Toast {
+                            text: format!("無法載入 Spotify 藝人頁面：{e}"),
+                            is_error: true,
+                        });
+                    }
+                }
+                return;
+            }
             let params = json!({
                 "artistId": artist_id.unwrap_or_default(),
                 "artistName": clean_name,
@@ -1974,7 +2592,13 @@ impl AppState {
         self.loved_song_id = song_id.clone();
         self.is_loved = self.loved_ids.contains(&song_id) || self.loved_ids.contains(&catalog_id);
         let tx = self.tx.clone();
+        let is_sp = self.active_platform == ActivePlatform::Spotify;
         self.rt.spawn(async move {
+            if is_sp {
+                let loved = spotify_api::check_saved_track(&song_id).await;
+                let _ = tx.send(UiMsg::SongRatingLoaded { song_id, loved });
+                return;
+            }
             let params = if !catalog_id.is_empty() {
                 json!({ "catalogId": catalog_id, "id": song_id })
             } else {
@@ -2019,13 +2643,19 @@ impl AppState {
             self.is_loved = next;
         }
         let tx = self.tx.clone();
+        let is_sp = self.active_platform == ActivePlatform::Spotify || track.kind == "spotify-track";
         self.rt.spawn(async move {
-            let params = if !catalog_id.is_empty() {
-                json!({ "catalogId": catalog_id, "id": song_id })
+            let res: Result<(), String> = if is_sp {
+                spotify_api::set_saved_track(&song_id, next).await
             } else {
-                json!({ "id": song_id })
+                let params = if !catalog_id.is_empty() {
+                    json!({ "catalogId": catalog_id, "id": song_id })
+                } else {
+                    json!({ "id": song_id })
+                };
+                am_api::rpc_set_song_rating(&params, next).await.map(|_| ())
             };
-            match am_api::rpc_set_song_rating(&params, next).await {
+            match res {
                 Ok(_) => {
                     let _ = tx.send(UiMsg::Toast {
                         text: if next {
@@ -2087,18 +2717,24 @@ impl AppState {
     ) {
         self.track_menu = None;
         let tx = self.tx.clone();
+        let is_sp = self.active_platform == ActivePlatform::Spotify || track.kind == "spotify-track";
         let title = track.title.clone();
         let cid = track.catalog_id.clone();
         let tid = track.id.clone();
         let kind = track.kind.clone();
         self.rt.spawn(async move {
-            let params = json!({
-                "playlistId": playlist_id,
-                "catalogId": cid,
-                "id": tid,
-                "type": kind,
-            });
-            match am_api::rpc_add_to_playlist(&params).await {
+            let res: Result<(), String> = if is_sp {
+                spotify_api::add_track_to_playlist(&playlist_id, &tid).await
+            } else {
+                let params = json!({
+                    "playlistId": playlist_id,
+                    "catalogId": cid,
+                    "id": tid,
+                    "type": kind,
+                });
+                am_api::rpc_add_to_playlist(&params).await.map(|_| ())
+            };
+            match res {
                 Ok(_) => {
                     let _ = tx.send(UiMsg::Toast {
                         text: format!("已將「{title}」加入「{playlist_name}」"),
@@ -2134,7 +2770,30 @@ impl AppState {
         self.new_playlist_input.clear();
         self.focused_input = InputField::None;
         let tx = self.tx.clone();
+        let is_sp = self.active_platform == ActivePlatform::Spotify;
         self.rt.spawn(async move {
+            if is_sp {
+                match spotify_api::create_playlist(&name, pending.as_ref().map(|t| t.id.as_str())).await {
+                    Ok(card_opt) => {
+                        if let Some(card) = card_opt {
+                            let _ = tx.send(UiMsg::PlaylistCreated(card));
+                        }
+                        let msg = if let Some(ref tr) = pending {
+                            format!("已建立 Spotify 歌單「{name}」並加入「{}」", tr.title)
+                        } else {
+                            format!("已建立 Spotify 歌單「{name}」")
+                        };
+                        let _ = tx.send(UiMsg::Toast { text: msg, is_error: false });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::Toast {
+                            text: format!("建立 Spotify 歌單失敗：{e}"),
+                            is_error: true,
+                        });
+                    }
+                }
+                return;
+            }
             let mut params = json!({ "name": name });
             if let Some(ref tr) = pending {
                 params["trackId"] = json!(tr.id);
@@ -2178,13 +2837,19 @@ impl AppState {
     ) {
         self.track_menu = None;
         let tx = self.tx.clone();
+        let is_sp = self.active_platform == ActivePlatform::Spotify || col_type.starts_with("spotify-");
         self.rt.spawn(async move {
-            let params = json!({
-                "type": col_type,
-                "id": id,
-                "catalogId": catalog_id,
-            });
-            match am_api::rpc_add_to_library(&params).await {
+            let res: Result<(), String> = if is_sp {
+                spotify_api::add_to_library(&col_type, &id).await
+            } else {
+                let params = json!({
+                    "type": col_type,
+                    "id": id,
+                    "catalogId": catalog_id,
+                });
+                am_api::rpc_add_to_library(&params).await.map(|_| ())
+            };
+            match res {
                 Ok(_) => {
                     let _ = tx.send(UiMsg::Toast {
                         text: format!("已將「{label}」加入資料庫"),
@@ -2204,11 +2869,16 @@ impl AppState {
     pub fn queue_track_action(&mut self, track: AgentTrack, play_next: bool) {
         self.track_menu = None;
         let tx = self.tx.clone();
+        let is_sp = self.active_platform == ActivePlatform::Spotify || track.kind == "spotify-track";
         let title = track.title.clone();
         self.rt.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || am_agent::queue_track(track, play_next))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
+            let res = if is_sp {
+                spotify_api::queue_track(&track.id).await
+            } else {
+                tokio::task::spawn_blocking(move || am_agent::queue_track(track, play_next))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+            };
             match res {
                 Ok(_) => {
                     let _ = tx.send(UiMsg::Toast {

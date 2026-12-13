@@ -10,9 +10,10 @@ use crate::gpu::{color_rgba, GlassParams, GpuEngine};
 use crate::icons::{draw_icon, Icon};
 use crate::physics::{cjk_stroke_attenuation, lerp, lerp_clamped, RectF};
 use crate::state::{
-    format_ms, format_time, rgb_f32_to_u32, ActiveView, AppState, CollectionCard, DragTarget,
-    FlightTarget, ImmersiveTab, InputField, PageTransitionDir,
+    format_ms, format_time, rgb_f32_to_u32, ActivePlatform, ActiveView, AppState, CollectionCard,
+    DragTarget, FlightTarget, ImmersiveTab, InputField, PageTransitionDir,
 };
+use crate::spotify_api;
 use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -29,6 +30,8 @@ const TOPBAR_H: f32 = 44.0;
 const HEART_PINK: u32 = 0xfb7185;
 const GREEN_OK: u32 = 0x30d158;
 const RED_ERR: u32 = 0xf43f5e;
+const APPLE_RED: u32 = 0xfa2d48;
+const SPOTIFY_GREEN: u32 = 0x1db954;
 
 #[derive(Clone, Debug)]
 pub enum UiAction {
@@ -106,6 +109,14 @@ pub enum UiAction {
     ToggleSoundCheck,
     ToggleCloseToTray,
     ApplyProfile,
+    SwitchPlatform(ActivePlatform),
+    StartSpotifyLogin,
+    LogoutSpotify,
+    OpenExternalUrl(String),
+    ToggleSpotifyDeviceMenu,
+    CloseSpotifyDeviceMenu,
+    RefreshSpotifyDevices,
+    TransferSpotifyDevice(String, String),
 }
 
 #[derive(Clone, Debug)]
@@ -622,6 +633,9 @@ pub fn render_frame(
     if state.create_playlist_modal.is_some() {
         render_create_playlist_modal(gpu, state, pal, w, h, &mut frame);
     }
+    if state.spotify_device_menu_open {
+        render_spotify_device_menu(gpu, state, pal, w, h, &mut frame);
+    }
 
     // ---- LAYER 4: Toast Notification ----
     if let Some((ref msg, is_err, started, until)) = state.toast {
@@ -738,8 +752,58 @@ fn render_topbar(
         rx -= 4.0;
     }
 
-    // Lossless / AAC live audio quality badge + waveform icon
-    if state.snap.connected && state.snap.now_playing.is_some() {
+    // Platform-aware topbar status pill:
+    // - Spotify: clickable Spotify Connect Device Switcher pill
+    // - Apple Music: live Lossless / Hi-Res / AAC audio quality badge + waveform icon
+    if state.active_platform == ActivePlatform::Spotify {
+        if spotify_api::is_authorized() {
+            let dev_name = state
+                .spotify_active_device
+                .as_ref()
+                .map(|d| d.name.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("選擇播放裝置");
+            let pill_txt = format!("{dev_name} ▾");
+            let pw = (pill_txt.chars().count() as f32 * 7.6 + 34.0).clamp(112.0, 224.0);
+            let pr = RectF::new(rx - pw - 6.0, 10.0, pw, 24.0);
+            let hov = pr.contains(mx, my) || state.spotify_device_menu_open;
+            let bg = if hov {
+                color_rgba(SPOTIFY_GREEN, if pal.is_light { 0.22 } else { 0.30 } * alpha)
+            } else {
+                color_rgba(SPOTIFY_GREEN, if pal.is_light { 0.13 } else { 0.18 } * alpha)
+            };
+            gpu.fill_squircle(pr, 12.0, bg);
+            gpu.stroke_squircle(
+                pr,
+                12.0,
+                color_rgba(SPOTIFY_GREEN, if hov { 0.72 } else { 0.42 } * alpha),
+                1.0,
+            );
+            let dot_col = if state.spotify_active_device.is_some() {
+                color_rgba(SPOTIFY_GREEN, alpha)
+            } else {
+                pal.text_muted
+            };
+            gpu.fill_squircle(RectF::new(pr.x + 10.0, pr.y + 8.5, 7.0, 7.0), 3.5, dot_col);
+            let mut tc = if pal.is_light {
+                color_rgba(0x0d5c2b, alpha)
+            } else {
+                color_rgba(0xbef7cf, alpha)
+            };
+            tc.a = alpha;
+            gpu.draw_text(
+                &pill_txt,
+                RectF::new(pr.x + 22.0, pr.y, pr.w - 30.0, pr.h),
+                11.0,
+                600,
+                tc,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            frame.push_hit(pr, UiAction::ToggleSpotifyDeviceMenu, true);
+        }
+    } else if state.snap.connected && state.snap.now_playing.is_some() {
         rx -= 30.0;
         let mut ac = pal.accent_ink;
         ac.a *= alpha;
@@ -831,8 +895,63 @@ fn render_sidebar_content(
         false,
     );
 
+    // Dual-Platform Segmented Switcher (`Apple Music` | `Spotify`)
+    let sw_r = RectF::new(14.0, 46.0, sb.w - 28.0, 32.0);
+    gpu.fill_squircle(sw_r, 10.0, pal.input_bg);
+    gpu.stroke_squircle(sw_r, 10.0, pal.border_subtle, 1.0);
+    let seg_w = (sw_r.w - 6.0) * 0.5;
+    let seg_h = sw_r.h - 6.0;
+    let segs = [
+        (
+            RectF::new(sw_r.x + 3.0, sw_r.y + 3.0, seg_w, seg_h),
+            ActivePlatform::AppleMusic,
+            "Apple",
+            APPLE_RED,
+        ),
+        (
+            RectF::new(sw_r.x + 3.0 + seg_w, sw_r.y + 3.0, seg_w, seg_h),
+            ActivePlatform::Spotify,
+            "Spotify",
+            SPOTIFY_GREEN,
+        ),
+    ];
+    for (sr, plat, lbl, brand_hex) in segs {
+        let active = state.active_platform == plat;
+        let hov = sr.contains(mx, my);
+        if active {
+            gpu.fill_squircle(
+                sr,
+                7.5,
+                color_rgba(
+                    brand_hex,
+                    if pal.is_light { 0.16 } else { 0.24 } * alpha,
+                ),
+            );
+            gpu.stroke_squircle(sr, 7.5, color_rgba(brand_hex, 0.52 * alpha), 1.0);
+        } else if hov {
+            gpu.fill_squircle(sr, 7.5, pal.hover_wash);
+        }
+        let dot_a = if active { 0.96 } else if hov { 0.72 } else { 0.42 };
+        gpu.fill_squircle(
+            RectF::new(sr.x + 12.0, sr.y + (sr.h - 6.5) * 0.5, 6.5, 6.5),
+            3.25,
+            color_rgba(brand_hex, dot_a * alpha),
+        );
+        gpu.draw_text(
+            lbl,
+            RectF::new(sr.x + 22.0, sr.y, sr.w - 26.0, sr.h),
+            12.0,
+            if active { 700 } else { 500 },
+            if active { pal.text_primary } else { pal.text_secondary },
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        frame.push_hit(sr, UiAction::SwitchPlatform(plat), true);
+    }
+
     // Search Input Pill
-    let search_r = RectF::new(14.0, 50.0, sb.w - 28.0, 34.0);
+    let search_r = RectF::new(14.0, 86.0, sb.w - 28.0, 34.0);
     let focused = state.focused_input == InputField::Search;
     gpu.fill_squircle(search_r, 10.0, pal.input_bg);
     gpu.stroke_squircle(
@@ -927,7 +1046,7 @@ fn render_sidebar_content(
     );
 
     // Scrollable Sidebar Nav + Playlists area (stops cleanly above bottom User Pill)
-    let list_r = RectF::new(0.0, 94.0, sb.w, (sb.h - 168.0).max(80.0));
+    let list_r = RectF::new(0.0, 128.0, sb.w, (sb.h - 202.0).max(80.0));
     frame.sidebar_scroll_rect = list_r;
 
     gpu.push_clip(list_r);
@@ -1124,18 +1243,33 @@ fn render_sidebar_user_pill(
         extra_glow: if hov { 0.8 } else { 0.0 },
     });
 
-    let auth = am_api::get_auth_snapshot();
-    let label = if !state.settings.display_name.trim().is_empty() {
-        state.settings.display_name.trim().to_string()
-    } else if !auth.user_name.is_empty() {
-        auth.user_name.clone()
+    let (label, avatar_src, plat_dot) = if state.active_platform == ActivePlatform::Spotify {
+        let sp = spotify_api::get_auth_snapshot();
+        if spotify_api::is_authorized() {
+            let nm = if !sp.user_name.is_empty() {
+                sp.user_name
+            } else {
+                "Spotify".to_string()
+            };
+            (nm, sp.user_avatar, SPOTIFY_GREEN)
+        } else {
+            ("連結 Spotify".to_string(), String::new(), SPOTIFY_GREEN)
+        }
     } else {
-        "Apple Music".to_string()
-    };
-    let avatar_src = if !state.settings.avatar_url.trim().is_empty() {
-        state.settings.avatar_url.trim().to_string()
-    } else {
-        auth.user_avatar.clone()
+        let auth = am_api::get_auth_snapshot();
+        let nm = if !state.settings.display_name.trim().is_empty() {
+            state.settings.display_name.trim().to_string()
+        } else if !auth.user_name.is_empty() {
+            auth.user_name.clone()
+        } else {
+            "Apple Music".to_string()
+        };
+        let av = if !state.settings.avatar_url.trim().is_empty() {
+            state.settings.avatar_url.trim().to_string()
+        } else {
+            auth.user_avatar.clone()
+        };
+        (nm, av, APPLE_RED)
     };
     if !avatar_src.is_empty() {
         state.ensure_art_loaded(&avatar_src);
@@ -1159,6 +1293,15 @@ fn render_sidebar_user_pill(
         );
     }
     gpu.stroke_squircle(av_r, 15.0, pal.border_bright, 1.0);
+    // Tiny platform status badge on avatar corner
+    let dot_r = RectF::new(av_r.right() - 8.0, av_r.bottom() - 8.0, 9.0, 9.0);
+    gpu.fill_squircle(dot_r, 4.5, color_rgba(plat_dot, 1.0));
+    gpu.stroke_squircle(
+        dot_r,
+        4.5,
+        color_rgba(if pal.is_light { 0xffffff } else { 0x101016 }, 0.95),
+        1.4,
+    );
     gpu.draw_text(
         &label,
         RectF::new(av_r.right() + 10.0, pill.y, pill.w - 58.0, pill.h),
@@ -1186,6 +1329,15 @@ fn render_main_stage(
     let mut y = stage.y + 26.0 - state.page_scroll.pos;
     if !state.nav_history.is_empty() {
         y += 34.0;
+    }
+
+    if state.active_platform == ActivePlatform::Spotify
+        && !spotify_api::is_authorized()
+        && state.active_view != ActiveView::Settings
+    {
+        render_spotify_login_stage(gpu, state, pal, stage, frame);
+        state.page_scroll_max = 0.0;
+        return;
     }
 
     match state.active_view {
@@ -2298,6 +2450,271 @@ fn render_track_rows(
     y0 + (tracks.len() as f32) * pitch
 }
 
+fn render_spotify_login_stage(
+    gpu: &mut GpuEngine,
+    state: &AppState,
+    pal: Palette,
+    stage: RectF,
+    frame: &mut UiFrame,
+) {
+    let cw = (stage.w - 64.0).clamp(360.0, 560.0);
+    let ch = 416.0f32;
+    let cx = stage.x + (stage.w - cw) * 0.5;
+    let cy = (stage.y + ((stage.h - 110.0 - ch) * 0.45).max(26.0)).max(stage.y + 24.0);
+    let card = RectF::new(cx, cy, cw, ch);
+
+    gpu.draw_directional_shadow(card, 20.0, 0.90, pal.is_light, Some([0.11, 0.72, 0.33]), pal.alpha);
+    gpu.fill_squircle(card, 20.0, pal.card_bg);
+    gpu.stroke_squircle(
+        card,
+        20.0,
+        color_rgba(SPOTIFY_GREEN, if pal.is_light { 0.32 } else { 0.38 } * pal.alpha),
+        1.2,
+    );
+
+    let px = card.x + 28.0;
+    let pw = card.w - 56.0;
+    let mut y = card.y + 26.0;
+
+    // Emerald badge pill
+    let badge = RectF::new(px, y, 212.0, 24.0);
+    gpu.fill_squircle(
+        badge,
+        12.0,
+        color_rgba(SPOTIFY_GREEN, if pal.is_light { 0.14 } else { 0.22 } * pal.alpha),
+    );
+    gpu.fill_squircle(
+        RectF::new(badge.x + 10.0, badge.y + 8.5, 7.0, 7.0),
+        3.5,
+        color_rgba(SPOTIFY_GREEN, pal.alpha),
+    );
+    gpu.draw_text(
+        "Spotify Web API · OAuth PKCE",
+        RectF::new(badge.x + 22.0, badge.y, badge.w - 28.0, badge.h),
+        11.0,
+        600,
+        color_rgba(if pal.is_light { 0x0d5c2b } else { 0x86efac }, pal.alpha),
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    y += 36.0;
+
+    // Title & Subtitle
+    gpu.draw_text(
+        "連結你的 Spotify 帳戶",
+        RectF::new(px, y, pw, 30.0),
+        22.0,
+        700,
+        pal.text_primary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    y += 34.0;
+    gpu.draw_text(
+        "免密碼、免 Client Secret，瀏覽器授權後即可與 Apple Music 0ms 雙平台無縫切換，並透過 Spotify Connect 跨裝置控制播放。",
+        RectF::new(px, y, pw, 40.0),
+        12.5,
+        400,
+        pal.text_secondary,
+        true,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    y += 50.0;
+
+    // Step 1 box
+    let s1 = RectF::new(px, y, pw, 94.0);
+    gpu.fill_squircle(s1, 12.0, pal.input_bg);
+    gpu.stroke_squircle(s1, 12.0, pal.border_subtle, 1.0);
+    gpu.draw_text(
+        "1. 前往 Spotify Developer Dashboard 建立 App，於 Redirect URIs 加入：",
+        RectF::new(s1.x + 14.0, s1.y + 12.0, s1.w - 28.0, 20.0),
+        12.0,
+        600,
+        pal.text_primary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    let uri_r = RectF::new(s1.x + 14.0, s1.y + 38.0, (s1.w - 224.0).max(150.0), 34.0);
+    gpu.fill_squircle(
+        uri_r,
+        8.0,
+        color_rgba(if pal.is_light { 0x0f172a } else { 0xffffff }, 0.05 * pal.alpha),
+    );
+    gpu.stroke_squircle(uri_r, 8.0, pal.border_subtle, 0.8);
+    draw_selectable_text(
+        gpu,
+        state,
+        pal,
+        frame,
+        "sp:redirect_uri",
+        spotify_api::REDIRECT_URI,
+        uri_r.inset(10.0, 0.0),
+        11.5,
+        500,
+        pal.text_secondary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+    );
+    let copy_r = RectF::new(uri_r.right() + 8.0, s1.y + 38.0, 76.0, 34.0);
+    let dash_r = RectF::new(copy_r.right() + 8.0, s1.y + 38.0, 104.0, 34.0);
+    for (br, lbl, act) in [
+        (copy_r, "複製網址", UiAction::CopyText(spotify_api::REDIRECT_URI.to_string())),
+        (dash_r, "開啟 Dashboard", UiAction::OpenExternalUrl(spotify_api::DASHBOARD_URL.to_string())),
+    ] {
+        let hov = br.contains(state.mouse_x, state.mouse_y);
+        gpu.fill_squircle(br, 8.0, if hov { pal.card_hover } else { pal.card_bg });
+        gpu.stroke_squircle(br, 8.0, pal.border_bright, 1.0);
+        gpu.draw_text(
+            lbl,
+            br,
+            11.5,
+            600,
+            pal.text_primary,
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(br, act, true);
+    }
+    y += 108.0;
+
+    // Step 2: Client ID input
+    gpu.draw_text(
+        "2. 貼上你的 App Client ID（32 碼英數字）：",
+        RectF::new(px, y, pw, 20.0),
+        12.5,
+        600,
+        pal.text_primary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    y += 26.0;
+    let in_r = RectF::new(px, y, pw, 38.0);
+    let foc = state.focused_input == InputField::SpotifyClientId;
+    gpu.fill_squircle(in_r, 10.0, pal.input_bg);
+    gpu.stroke_squircle(
+        in_r,
+        10.0,
+        if foc { color_rgba(SPOTIFY_GREEN, pal.alpha) } else { pal.border_bright },
+        if foc { 1.5 } else { 1.0 },
+    );
+    let text_r = in_r.inset(12.0, 0.0);
+    let val = &state.spotify_client_id_input;
+    let sel_id = fnv1a64("input:spotify_cid", 1, 0);
+    if foc && state.input_all_selected && !val.is_empty() {
+        let hl = color_rgba(SPOTIFY_GREEN, if pal.is_light { 0.28 } else { 0.42 });
+        gpu.draw_text_selection_highlight(
+            val,
+            text_r,
+            13.0,
+            400,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            0,
+            val.encode_utf16().count(),
+            hl,
+        );
+    } else if let Some(ref sel) = state.text_selection {
+        if sel.id == sel_id && sel.anchor != sel.caret && !val.is_empty() {
+            let hl = color_rgba(SPOTIFY_GREEN, if pal.is_light { 0.28 } else { 0.42 });
+            gpu.draw_text_selection_highlight(
+                val,
+                text_r,
+                13.0,
+                400,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                sel.anchor,
+                sel.caret,
+                hl,
+            );
+        }
+    }
+    let disp = if val.is_empty() {
+        if foc { "" } else { "例如：a1b2c3d4e5f678901234567890abcdef" }
+    } else {
+        val.as_str()
+    };
+    gpu.draw_text(
+        disp,
+        text_r,
+        13.0,
+        400,
+        if val.is_empty() { pal.text_muted } else { pal.text_primary },
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    if foc && !state.input_all_selected {
+        gpu.draw_text_caret(
+            val,
+            text_r,
+            13.0,
+            400,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            val.encode_utf16().count(),
+            color_rgba(SPOTIFY_GREEN, pal.alpha),
+        );
+    }
+    frame.push_hit(in_r, UiAction::FocusInput(InputField::SpotifyClientId), true);
+    frame.push_selectable(
+        sel_id,
+        text_r,
+        val,
+        13.0,
+        400,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+    y += 50.0;
+
+    // Login CTA Button
+    let cta_r = RectF::new(px, y, pw, 42.0);
+    let cta_hov = cta_r.contains(state.mouse_x, state.mouse_y);
+    let cta_bg = if state.spotify_auth_in_progress {
+        color_rgba(SPOTIFY_GREEN, 0.55 * pal.alpha)
+    } else if cta_hov {
+        color_rgba(0x1ed760, pal.alpha)
+    } else {
+        color_rgba(SPOTIFY_GREEN, pal.alpha)
+    };
+    gpu.fill_squircle(cta_r, 12.0, cta_bg);
+    gpu.draw_text(
+        if state.spotify_auth_in_progress {
+            "等待瀏覽器完成 Spotify 授權…"
+        } else {
+            "透過瀏覽器登入 Spotify"
+        },
+        cta_r,
+        14.0,
+        700,
+        color_rgba(0x08170d, pal.alpha),
+        false,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        false,
+    );
+    frame.push_hit(cta_r, UiAction::StartSpotifyLogin, true);
+    y += 52.0;
+
+    gpu.draw_text(
+        "提示：Spotify 跨裝置播控需 Premium 帳戶，並於任一裝置開啟 Spotify（桌面／手機／網頁皆可）。",
+        RectF::new(px, y, pw, 22.0),
+        11.0,
+        400,
+        pal.text_muted,
+        false,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        false,
+    );
+}
+
 fn render_settings_view(
     gpu: &mut GpuEngine,
     state: &AppState,
@@ -2431,6 +2848,203 @@ fn render_settings_view(
     );
     frame.push_hit(apply_r, UiAction::ApplyProfile, true);
     y += 126.0;
+
+    // Spotify Dual-Platform Account & Connect card
+    let sp_authed = spotify_api::is_authorized();
+    let sp_auth = spotify_api::get_auth_snapshot();
+    let sp_card_h = 114.0f32;
+    let sp_r = RectF::new(x0, y, cw, sp_card_h);
+    gpu.fill_squircle(sp_r, 16.0, pal.card_bg);
+    gpu.stroke_squircle(
+        sp_r,
+        16.0,
+        if sp_authed {
+            color_rgba(SPOTIFY_GREEN, 0.36 * pal.alpha)
+        } else {
+            pal.border_subtle
+        },
+        1.0,
+    );
+    gpu.fill_squircle(
+        RectF::new(sp_r.x + 18.0, sp_r.y + 21.0, 8.0, 8.0),
+        4.0,
+        color_rgba(SPOTIFY_GREEN, pal.alpha),
+    );
+    gpu.draw_text(
+        "Spotify 雙平台整合（OAuth PKCE · Spotify Connect）",
+        RectF::new(sp_r.x + 32.0, sp_r.y + 14.0, cw - 50.0, 22.0),
+        13.5,
+        600,
+        color_rgba(if pal.is_light { 0x0d5c2b } else { 0x6ee7b7 }, pal.alpha),
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    if sp_authed {
+        let who = if sp_auth.user_name.is_empty() {
+            "Spotify 使用者".to_string()
+        } else if sp_auth.product.is_empty() {
+            sp_auth.user_name.clone()
+        } else {
+            format!("{} ({})", sp_auth.user_name, sp_auth.product)
+        };
+        let dev_txt = state
+            .spotify_active_device
+            .as_ref()
+            .map(|d| format!("目前裝置：{}", d.name))
+            .unwrap_or_else(|| "尚未偵測到作用中的 Spotify 裝置".to_string());
+        gpu.draw_text(
+            &format!("已連結：{who}"),
+            RectF::new(sp_r.x + 18.0, sp_r.y + 46.0, cw - 290.0, 22.0),
+            13.5,
+            600,
+            pal.text_primary,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        gpu.draw_text(
+            &dev_txt,
+            RectF::new(sp_r.x + 18.0, sp_r.y + 70.0, cw - 290.0, 18.0),
+            12.0,
+            400,
+            pal.text_muted,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        let b_out = RectF::new(sp_r.right() - 82.0, sp_r.y + 50.0, 64.0, 34.0);
+        let b_dev = RectF::new(b_out.x - 102.0, sp_r.y + 50.0, 94.0, 34.0);
+        gpu.fill_squircle(b_dev, 9.0, pal.input_bg);
+        gpu.stroke_squircle(b_dev, 9.0, pal.border_bright, 1.0);
+        gpu.draw_text(
+            "播放裝置",
+            b_dev,
+            12.5,
+            600,
+            pal.text_primary,
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(b_dev, UiAction::ToggleSpotifyDeviceMenu, true);
+
+        gpu.fill_squircle(b_out, 9.0, color_rgba(RED_ERR, 0.16 * pal.alpha));
+        gpu.stroke_squircle(b_out, 9.0, color_rgba(RED_ERR, 0.45 * pal.alpha), 1.0);
+        gpu.draw_text(
+            "登出",
+            b_out,
+            12.5,
+            600,
+            color_rgba(RED_ERR, pal.alpha),
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(b_out, UiAction::LogoutSpotify, true);
+    } else {
+        let cid_w = (cw - 318.0).max(160.0);
+        let cid_r = RectF::new(sp_r.x + 18.0, sp_r.y + 48.0, cid_w, 36.0);
+        let dash_r = RectF::new(cid_r.right() + 8.0, sp_r.y + 48.0, 94.0, 36.0);
+        let copy_r = RectF::new(dash_r.right() + 8.0, sp_r.y + 48.0, 76.0, 36.0);
+        let go_r = RectF::new(copy_r.right() + 8.0, sp_r.y + 48.0, 96.0, 36.0);
+
+        let foc = state.focused_input == InputField::SpotifyClientId;
+        gpu.fill_squircle(cid_r, 9.0, pal.input_bg);
+        gpu.stroke_squircle(
+            cid_r,
+            9.0,
+            if foc { color_rgba(SPOTIFY_GREEN, pal.alpha) } else { pal.border_subtle },
+            if foc { 1.4 } else { 1.0 },
+        );
+        let text_r = cid_r.inset(10.0, 0.0);
+        let val = &state.spotify_client_id_input;
+        let sel_id = fnv1a64("input:settings_spotify_cid", 1, 0);
+        if foc && state.input_all_selected && !val.is_empty() {
+            let hl = color_rgba(SPOTIFY_GREEN, if pal.is_light { 0.28 } else { 0.42 });
+            gpu.draw_text_selection_highlight(
+                val,
+                text_r,
+                12.5,
+                400,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                0,
+                val.encode_utf16().count(),
+                hl,
+            );
+        }
+        let disp = if val.is_empty() {
+            if foc { "" } else { "Spotify App Client ID…" }
+        } else {
+            val.as_str()
+        };
+        gpu.draw_text(
+            disp,
+            text_r,
+            12.5,
+            400,
+            if val.is_empty() { pal.text_muted } else { pal.text_primary },
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        if foc && !state.input_all_selected {
+            gpu.draw_text_caret(
+                val,
+                text_r,
+                12.5,
+                400,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                val.encode_utf16().count(),
+                color_rgba(SPOTIFY_GREEN, pal.alpha),
+            );
+        }
+        frame.push_hit(cid_r, UiAction::FocusInput(InputField::SpotifyClientId), true);
+        frame.push_selectable(
+            sel_id,
+            text_r,
+            val,
+            12.5,
+            400,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
+
+        for (br, lbl, act) in [
+            (dash_r, "Dashboard", UiAction::OpenExternalUrl(spotify_api::DASHBOARD_URL.to_string())),
+            (copy_r, "複製回呼", UiAction::CopyText(spotify_api::REDIRECT_URI.to_string())),
+        ] {
+            gpu.fill_squircle(br, 9.0, pal.input_bg);
+            gpu.stroke_squircle(br, 9.0, pal.border_subtle, 1.0);
+            gpu.draw_text(
+                lbl,
+                br,
+                12.0,
+                600,
+                pal.text_secondary,
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            );
+            frame.push_hit(br, act, true);
+        }
+        gpu.fill_squircle(go_r, 9.0, color_rgba(SPOTIFY_GREEN, pal.alpha));
+        gpu.draw_text(
+            if state.spotify_auth_in_progress { "授權中…" } else { "連結 Spotify" },
+            go_r,
+            12.5,
+            700,
+            color_rgba(0x08170d, pal.alpha),
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(go_r, UiAction::StartSpotifyLogin, true);
+    }
+    y += sp_card_h + 18.0;
 
     // Appearance & Motion toggles card
     let card_r = RectF::new(x0, y, cw, 868.0);
@@ -3645,12 +4259,23 @@ fn render_cinema_overlay(
 
     // Bottom Audio Device + Queue/Lyrics Panel Toggle Row
     let foot_y = vol_y + 34.0;
-    let dev_ic = if state.audio_device.kind == "headphones" {
+    let is_sp = state.active_platform == ActivePlatform::Spotify;
+    let dev_r = RectF::new(left_x, foot_y, (deck_w - 82.0).max(120.0), 28.0);
+    let dev_hov = is_sp && dev_r.contains(mx, my);
+    if dev_hov {
+        gpu.fill_squircle(dev_r, 8.0, color_rgba(SPOTIFY_GREEN, 0.16 * cin_t));
+    }
+    let dev_ic = if state.audio_device.kind == "headphones" && !is_sp {
         Icon::Headphones
     } else {
         Icon::Speaker
     };
-    gpu.set_brush(tm);
+    let dev_col = if is_sp {
+        color_rgba(SPOTIFY_GREEN, (if dev_hov { 1.0 } else { 0.85 }) * cin_t)
+    } else {
+        tm
+    };
+    gpu.set_brush(dev_col);
     draw_icon(
         &gpu.dc,
         &gpu.d2d_factory,
@@ -3661,7 +4286,17 @@ fn render_cinema_overlay(
         14.0,
         &gpu.brush.clone().into(),
     );
-    let dev_lbl = if state.audio_device.name.is_empty() {
+    let dev_lbl_owned: String;
+    let dev_lbl = if is_sp {
+        let name = state
+            .spotify_active_device
+            .as_ref()
+            .map(|d| d.name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("選擇播放裝置");
+        dev_lbl_owned = format!("Spotify Connect · {name} ▾");
+        dev_lbl_owned.as_str()
+    } else if state.audio_device.name.is_empty() {
         "系統音訊輸出"
     } else {
         state.audio_device.name.as_str()
@@ -3670,12 +4305,15 @@ fn render_cinema_overlay(
         dev_lbl,
         RectF::new(left_x + 24.0, foot_y, deck_w - 106.0, 28.0),
         12.0,
-        400,
-        tm,
+        if is_sp { 600 } else { 400 },
+        if is_sp { dev_col } else { tm },
         false,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         false,
     );
+    if is_sp && spotify_api::is_authorized() {
+        frame.push_hit(dev_r, UiAction::ToggleSpotifyDeviceMenu, true);
+    }
     let b_lyr = RectF::new(left_x + deck_w - 32.0, foot_y, 32.0, 28.0);
     let b_que = RectF::new(b_lyr.x - 38.0, foot_y, 32.0, 28.0);
     for (r, ic, tab) in [
@@ -4927,6 +5565,173 @@ fn render_create_playlist_modal(
     frame.push_hit(ok_r, UiAction::SubmitCreatePlaylist, true);
 }
 
+fn render_spotify_device_menu(
+    gpu: &mut GpuEngine,
+    state: &AppState,
+    pal: Palette,
+    w: f32,
+    h: f32,
+    frame: &mut UiFrame,
+) {
+    let mx = state.mouse_x;
+    let my = state.mouse_y;
+    frame.push_hit(
+        RectF::new(0.0, 0.0, w, h),
+        UiAction::CloseSpotifyDeviceMenu,
+        false,
+    );
+
+    let devs = &state.spotify_devices;
+    let menu_w = 292.0f32;
+    let header_h = 44.0f32;
+    let row_h = 42.0f32;
+    let body_h = if devs.is_empty() {
+        66.0
+    } else {
+        (devs.len().min(6) as f32) * row_h + 8.0
+    };
+    let menu_h = header_h + body_h + 10.0;
+
+    let (px, py) = if state.cinema_mode {
+        (56.0f32, (h - menu_h - 86.0).clamp(54.0, (h - menu_h - 16.0).max(54.0)))
+    } else {
+        ((w - menu_w - 116.0).clamp(16.0, (w - menu_w - 16.0).max(16.0)), 48.0)
+    };
+    let mr = RectF::new(px, py, menu_w, menu_h);
+
+    gpu.draw_directional_shadow(mr, 16.0, 0.90, pal.is_light, None, 1.0);
+    gpu.draw_liquid_glass(GlassParams {
+        rect: mr,
+        radius: 16.0,
+        is_light: pal.is_light,
+        tint_rgb: pal.glass_tint_rgb,
+        tint_strength: if pal.is_light { 0.74 } else { 0.80 },
+        refraction_px: 10.0,
+        dispersion_px: 1.2,
+        accent_rgb: [0.11, 0.72, 0.33],
+        accent_mix: 0.18,
+        extra_glow: 0.12,
+    });
+    gpu.fill_squircle(
+        mr,
+        16.0,
+        color_rgba(
+            if pal.is_light { 0xffffff } else { 0x11151a },
+            if pal.is_light { 0.86 } else { 0.82 },
+        ),
+    );
+    gpu.stroke_squircle(mr, 16.0, color_rgba(SPOTIFY_GREEN, 0.42), 1.0);
+    frame.push_hit(mr, UiAction::Occlude, false);
+
+    // Header + Refresh button
+    gpu.draw_text(
+        "Spotify Connect 裝置",
+        RectF::new(mr.x + 14.0, mr.y + 10.0, menu_w - 94.0, 24.0),
+        13.0,
+        700,
+        pal.text_primary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    let ref_r = RectF::new(mr.right() - 74.0, mr.y + 9.0, 60.0, 26.0);
+    let ref_hov = ref_r.contains(mx, my);
+    gpu.fill_squircle(ref_r, 8.0, if ref_hov { pal.hover_wash } else { pal.input_bg });
+    gpu.stroke_squircle(ref_r, 8.0, pal.border_subtle, 0.9);
+    gpu.draw_text(
+        "重新整理",
+        ref_r,
+        11.0,
+        600,
+        pal.text_secondary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        false,
+    );
+    frame.push_hit(ref_r, UiAction::RefreshSpotifyDevices, true);
+
+    gpu.fill_squircle(
+        RectF::new(mr.x + 12.0, mr.y + header_h - 1.0, menu_w - 24.0, 1.0),
+        0.5,
+        pal.border_subtle,
+    );
+
+    if devs.is_empty() {
+        gpu.draw_text(
+            "找不到作用中的 Spotify 裝置\n請先在電腦、手機或網頁版開啟 Spotify",
+            RectF::new(mr.x + 16.0, mr.y + header_h + 12.0, menu_w - 32.0, 48.0),
+            12.0,
+            400,
+            pal.text_muted,
+            true,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+    } else {
+        let mut cy = mr.y + header_h + 6.0;
+        for d in devs.iter().take(6) {
+            let rr = RectF::new(mr.x + 8.0, cy, menu_w - 16.0, row_h - 4.0);
+            let hov = rr.contains(mx, my);
+            if d.is_active {
+                gpu.fill_squircle(
+                    rr,
+                    10.0,
+                    color_rgba(SPOTIFY_GREEN, if pal.is_light { 0.14 } else { 0.22 }),
+                );
+            } else if hov {
+                gpu.fill_squircle(rr, 10.0, pal.hover_wash);
+            }
+            gpu.fill_squircle(
+                RectF::new(rr.x + 12.0, rr.y + (rr.h - 8.0) * 0.5, 8.0, 8.0),
+                4.0,
+                if d.is_active { color_rgba(SPOTIFY_GREEN, 1.0) } else { pal.text_muted },
+            );
+            gpu.draw_text(
+                &d.name,
+                RectF::new(rr.x + 28.0, rr.y + 4.0, rr.w - 84.0, 17.0),
+                12.5,
+                if d.is_active { 700 } else { 500 },
+                if d.is_active {
+                    color_rgba(if pal.is_light { 0x0d5c2b } else { 0x86efac }, 1.0)
+                } else {
+                    pal.text_primary
+                },
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            gpu.draw_text(
+                &d.device_type,
+                RectF::new(rr.x + 28.0, rr.y + 20.0, rr.w - 84.0, 14.0),
+                10.5,
+                400,
+                pal.text_muted,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            if d.is_active {
+                gpu.draw_text(
+                    "使用中",
+                    RectF::new(rr.right() - 56.0, rr.y, 46.0, rr.h),
+                    11.0,
+                    600,
+                    color_rgba(SPOTIFY_GREEN, 1.0),
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    false,
+                );
+            }
+            frame.push_hit(
+                rr,
+                UiAction::TransferSpotifyDevice(d.id.clone(), d.name.clone()),
+                true,
+            );
+            cy += row_h;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_slider(
     gpu: &mut GpuEngine,
@@ -5214,5 +6019,18 @@ pub fn handle_action(
                 now + std::time::Duration::from_secs(3),
             ));
         }
+        UiAction::SwitchPlatform(plat) => state.switch_platform(plat),
+        UiAction::StartSpotifyLogin => state.start_spotify_login(),
+        UiAction::LogoutSpotify => state.logout_spotify(),
+        UiAction::OpenExternalUrl(url) => spotify_api::open_url_in_browser(&url),
+        UiAction::ToggleSpotifyDeviceMenu => {
+            state.spotify_device_menu_open = !state.spotify_device_menu_open;
+            if state.spotify_device_menu_open {
+                state.refresh_spotify_devices();
+            }
+        }
+        UiAction::CloseSpotifyDeviceMenu => state.spotify_device_menu_open = false,
+        UiAction::RefreshSpotifyDevices => state.refresh_spotify_devices(),
+        UiAction::TransferSpotifyDevice(id, name) => state.transfer_spotify_device(id, name),
     }
 }

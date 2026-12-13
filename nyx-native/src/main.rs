@@ -23,13 +23,14 @@ mod icons;
 mod lyrics_ext;
 mod physics;
 mod sound_check;
+mod spotify_api;
 mod squircle;
 mod state;
 mod ui;
 
 use crate::discord_rpc::DiscordRpcState;
 use crate::gpu::GpuEngine;
-use crate::state::{AppState, DragTarget, ImmersiveTab, InputField, TextSelection};
+use crate::state::{ActivePlatform, AppState, DragTarget, ImmersiveTab, InputField, TextSelection};
 use crate::ui::{SelectableText, UiAction, UiFrame};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -101,7 +102,7 @@ fn add_tray_icon(hwnd: HWND, icon: HICON) {
         hIcon: icon,
         ..Default::default()
     };
-    let tip = "Nyx — Apple Music";
+    let tip = "Nyx — Apple Music & Spotify";
     for (i, u) in tip.encode_utf16().take(127).enumerate() {
         nid.szTip[i] = u;
     }
@@ -260,6 +261,7 @@ impl WindowCtx {
             InputField::DisplayName => Some(&mut self.state.display_name_input),
             InputField::AvatarUrl => Some(&mut self.state.avatar_url_input),
             InputField::NewPlaylistName => Some(&mut self.state.new_playlist_input),
+            InputField::SpotifyClientId => Some(&mut self.state.spotify_client_id_input),
         }
     }
 }
@@ -750,6 +752,8 @@ unsafe extern "system" fn wnd_proc(
                     if ctx.state.focused_input == InputField::NewPlaylistName {
                         ctx.state.focused_input = InputField::None;
                     }
+                } else if ctx.state.spotify_device_menu_open {
+                    ctx.state.spotify_device_menu_open = false;
                 } else if ctx.state.track_menu.is_some() {
                     ctx.state.track_menu = None;
                 } else if ctx.state.cinema_mode {
@@ -806,6 +810,7 @@ unsafe extern "system" fn wnd_proc(
                             ui::handle_action(&mut ctx.state, UiAction::ApplyProfile, 0.0, 0.0, hwnd);
                         }
                         InputField::NewPlaylistName => ctx.state.submit_create_playlist(),
+                        InputField::SpotifyClientId => ctx.state.start_spotify_login(),
                         InputField::None => {}
                     }
                     ctx.dirty = true;
@@ -1123,6 +1128,10 @@ fn main() {
     let app_state = AppState::new(rt.handle().clone(), rpc);
     app_state.load_home();
     app_state.load_library();
+    if app_state.active_platform == ActivePlatform::Spotify && spotify_api::is_authorized() {
+        app_state.poll_spotify_playback_now();
+        app_state.refresh_spotify_devices();
+    }
 
     let mut ctx = Box::new(WindowCtx {
         hwnd,

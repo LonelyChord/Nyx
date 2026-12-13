@@ -43,6 +43,14 @@ pub struct GpuiSettings {
     pub sound_check: bool,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    #[serde(default = "default_platform")]
+    pub active_platform: String,
+    #[serde(default)]
+    pub spotify_client_id: String,
+}
+
+fn default_platform() -> String {
+    "apple".to_string()
 }
 
 fn default_volume() -> f64 {
@@ -94,6 +102,8 @@ impl Default for GpuiSettings {
             audio_quality: default_audio_quality(),
             sound_check: false,
             close_to_tray: true,
+            active_platform: default_platform(),
+            spotify_client_id: String::new(),
         }
     }
 }
