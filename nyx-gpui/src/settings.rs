@@ -25,6 +25,18 @@ pub struct GpuiSettings {
     pub display_name: String,
     #[serde(default)]
     pub avatar_url: String,
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
+    #[serde(default = "default_english_font")]
+    pub english_font: String,
+}
+
+fn default_font_family() -> String {
+    "noto-sans".to_string()
+}
+
+fn default_english_font() -> String {
+    "plus-jakarta".to_string()
 }
 
 fn default_true() -> bool {
@@ -47,6 +59,8 @@ impl Default for GpuiSettings {
             lyrics_size: 28.0,
             display_name: String::new(),
             avatar_url: String::new(),
+            font_family: default_font_family(),
+            english_font: default_english_font(),
         }
     }
 }

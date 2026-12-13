@@ -52,7 +52,8 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection,
+    IDWriteFontSetBuilder1, IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT,
@@ -222,6 +223,10 @@ pub struct GpuEngine {
     pub dc: ID2D1DeviceContext,
     pub d2d_target: ID2D1Bitmap1,
     pub dwrite: IDWriteFactory,
+    pub dwrite5: Option<IDWriteFactory5>,
+    pub custom_font_col: Option<IDWriteFontCollection>,
+    pub active_cjk_family: String,
+    pub active_en_family: Option<String>,
     pub tnum_typography: IDWriteTypography,
     pub brush: ID2D1SolidColorBrush,
     pub karaoke_sweep_dark: ID2D1LinearGradientBrush,
@@ -619,6 +624,10 @@ impl GpuEngine {
             dc,
             d2d_target,
             dwrite,
+            dwrite5: None,
+            custom_font_col: None,
+            active_cjk_family: "Noto Sans TC".to_string(),
+            active_en_family: Some("Plus Jakarta Sans".to_string()),
             tnum_typography,
             brush,
             karaoke_sweep_dark,
@@ -1488,7 +1497,157 @@ impl GpuEngine {
         }
     }
 
-    // ---- DirectWrite Text & Hardware Gaussian-Blurred Lyrics ----
+    // ---- DirectWrite Private Font Collection & Mixed CJK/Latin Typography ----
+
+    /// Loads all cached `.ttf` / `.otf` font files from `dir` into an isolated in-process
+    /// DirectWrite `IDWriteFontCollection` (zero system font registry pollution!) and invalidates caches.
+    pub fn reload_custom_fonts(&mut self, dir: &std::path::Path) {
+        if self.dwrite5.is_none() {
+            self.dwrite5 = self.dwrite.cast::<IDWriteFactory5>().ok();
+        }
+        let Some(ref dw5) = self.dwrite5 else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut files = Vec::new();
+        for e in entries.flatten() {
+            let p = e.path();
+            if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+                if ext.eq_ignore_ascii_case("ttf") || ext.eq_ignore_ascii_case("otf") {
+                    if std::fs::metadata(&p).map(|m| m.len() > 4096).unwrap_or(false) {
+                        files.push(p);
+                    }
+                }
+            }
+        }
+        if files.is_empty() {
+            return;
+        }
+        unsafe {
+            let Ok(builder_base) = dw5.CreateFontSetBuilder() else {
+                return;
+            };
+            let Ok(builder): windows::core::Result<IDWriteFontSetBuilder1> = builder_base.cast() else {
+                return;
+            };
+            let mut added = 0usize;
+            for path in &files {
+                let h = HSTRING::from(path.as_os_str());
+                if let Ok(ff) = self.dwrite.CreateFontFileReference(PCWSTR(h.as_ptr()), None) {
+                    if builder.AddFontFile(&ff).is_ok() {
+                        added += 1;
+                    }
+                }
+            }
+            if added == 0 {
+                return;
+            }
+            if let Ok(font_set) = builder.CreateFontSet() {
+                if let Ok(col1) = dw5.CreateFontCollectionFromFontSet(&font_set) {
+                    if let Ok(col) = col1.cast::<IDWriteFontCollection>() {
+                        self.custom_font_col = Some(col);
+                        self.text_formats.clear();
+                        self.text_layouts.clear();
+                        self.blurred_lyrics.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    fn custom_collection_has(&self, family: &str) -> bool {
+        let Some(ref col) = self.custom_font_col else {
+            return false;
+        };
+        let h = HSTRING::from(family);
+        let mut idx = 0u32;
+        let mut exists = windows::core::BOOL(0);
+        unsafe {
+            col.FindFamilyName(PCWSTR(h.as_ptr()), &mut idx, &mut exists).is_ok() && exists.as_bool()
+        }
+    }
+
+    /// Updates active CJK & Latin/digit font presets; clears layout/blur caches only when changed.
+    pub fn set_font_preset(&mut self, cjk_preset: &str, en_preset: &str) {
+        let cjk = match cjk_preset {
+            "zen-maru" => "Zen Maru Gothic",
+            "noto-serif" => "Noto Serif TC",
+            "system" => "Segoe UI Variable Text",
+            _ => "Noto Sans TC",
+        };
+        let en = match en_preset {
+            "plus-jakarta" => Some("Plus Jakarta Sans"),
+            "inter" => Some("Inter"),
+            _ => None,
+        };
+        if self.active_cjk_family != cjk || self.active_en_family.as_deref() != en {
+            self.active_cjk_family = cjk.to_string();
+            self.active_en_family = en.map(String::from);
+            self.text_formats.clear();
+            self.text_layouts.clear();
+            self.blurred_lyrics.clear();
+        }
+    }
+
+    /// Applies sleek geometric Latin/digit font (`Plus Jakarta Sans` / `Inter`) to ASCII/Latin runs
+    /// inside mixed CJK+English strings while keeping CJK characters in the active CJK font!
+    fn apply_latin_font_runs(&self, layout: &IDWriteTextLayout, wide: &[u16]) {
+        let Some(ref en_fam) = self.active_en_family else {
+            return;
+        };
+        if !self.custom_collection_has(en_fam) {
+            return;
+        }
+        let Some(ref col) = self.custom_font_col else {
+            return;
+        };
+        let en_h = HSTRING::from(en_fam.as_str());
+        let n = wide.len();
+        let mut i = 0usize;
+        while i < n {
+            // Skip non-Latin/non-ASCII characters
+            let c = wide[i];
+            let is_lat = |ch: u16| (ch >= 0x0021 && ch <= 0x024F) || ch == 0x2019 || ch == 0x2013;
+            let is_alnum = |ch: u16| {
+                (ch >= b'0' as u16 && ch <= b'9' as u16)
+                    || (ch >= b'A' as u16 && ch <= b'Z' as u16)
+                    || (ch >= b'a' as u16 && ch <= b'z' as u16)
+                    || (ch >= 0x00C0 && ch <= 0x024F)
+            };
+            if is_lat(c) {
+                let start = i;
+                let mut has_alnum = is_alnum(c);
+                i += 1;
+                while i < n {
+                    let ch = wide[i];
+                    if is_lat(ch) {
+                        if is_alnum(ch) {
+                            has_alnum = true;
+                        }
+                        i += 1;
+                    } else if ch == b' ' as u16 && i + 1 < n && is_lat(wide[i + 1]) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if has_alnum {
+                    let range = DWRITE_TEXT_RANGE {
+                        startPosition: start as u32,
+                        length: (i - start) as u32,
+                    };
+                    unsafe {
+                        let _ = layout.SetFontCollection(col, range);
+                        let _ = layout.SetFontFamilyName(PCWSTR(en_h.as_ptr()), range);
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
 
     pub fn text_format(
         &mut self,
@@ -1501,13 +1660,27 @@ impl GpuEngine {
         if let Some(f) = self.text_formats.get(&key) {
             return Some(f.clone());
         }
-        let family = HSTRING::from("Segoe UI Variable Text");
+        // Use private custom font collection if the active CJK font is loaded there (e.g. Zen Maru Gothic),
+        // otherwise gracefully fall back to system Noto Sans TC / Noto Serif TC / Segoe UI!
+        let (family_name, use_custom) = if self.custom_collection_has(&self.active_cjk_family) {
+            (self.active_cjk_family.as_str(), true)
+        } else if self.active_cjk_family == "Zen Maru Gothic" {
+            ("Noto Sans TC", false)
+        } else {
+            (self.active_cjk_family.as_str(), false)
+        };
+        let family = HSTRING::from(family_name);
         let locale = HSTRING::from("zh-TW");
+        let font_col = if use_custom {
+            self.custom_font_col.as_ref()
+        } else {
+            None
+        };
         let fmt = unsafe {
             self.dwrite
                 .CreateTextFormat(
                     PCWSTR(family.as_ptr()),
-                    None,
+                    font_col,
                     DWRITE_FONT_WEIGHT(weight as i32),
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
@@ -1604,6 +1777,7 @@ impl GpuEngine {
             }) else {
                 return;
             };
+            self.apply_latin_font_runs(&l, &wide);
             if tabular {
                 unsafe {
                     let _ = l.SetTypography(
@@ -1652,6 +1826,7 @@ impl GpuEngine {
                 .CreateTextLayout(&wide, &fmt, w_q as f32, 400.0)
                 .ok()?
         };
+        self.apply_latin_font_runs(&layout, &wide);
         let mut metrics = Default::default();
         unsafe {
             layout.GetMetrics(&mut metrics).ok()?;

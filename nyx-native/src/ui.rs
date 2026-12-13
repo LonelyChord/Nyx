@@ -70,6 +70,8 @@ pub enum UiAction {
     ToggleKaraoke,
     ToggleDiscordRpc,
     AdjustLyricsSize(f32),
+    SetFontFamily(String),
+    SetEnglishFont(String),
     ApplyProfile,
 }
 
@@ -262,6 +264,12 @@ pub fn render_frame(
             gpu.upload_art_rgba(item.url, item.width, item.height, &item.rgba);
         }
     }
+    if state.reload_fonts_flag {
+        state.reload_fonts_flag = false;
+        let dir = AppState::fonts_cache_dir();
+        gpu.reload_custom_fonts(&dir);
+    }
+    gpu.set_font_preset(&state.settings.font_family, &state.settings.english_font);
     if state.clear_blur_lyrics_flag {
         state.clear_blur_lyrics_flag = false;
         gpu.clear_blurred_lyrics_cache();
@@ -1578,7 +1586,7 @@ fn render_settings_view(
     y += 126.0;
 
     // Appearance & Motion toggles card
-    let card_r = RectF::new(x0, y, cw, 430.0);
+    let card_r = RectF::new(x0, y, cw, 548.0);
     gpu.fill_squircle(card_r, 16.0, pal.card_bg);
     gpu.stroke_squircle(card_r, 16.0, pal.border_subtle, 1.0);
     let mut ry = card_r.y + 18.0;
@@ -1623,6 +1631,103 @@ fn render_settings_view(
             false,
         );
         frame.push_hit(r, UiAction::SetLightTheme(target_light), true);
+    }
+    ry += 58.0;
+
+    // CJK Font preset selector
+    gpu.draw_text(
+        "中／日文主字體",
+        RectF::new(card_r.x + 18.0, ry, 220.0, 22.0),
+        14.0,
+        600,
+        pal.text_primary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    gpu.draw_text(
+        "即時切換思源黑體、圓體風格（Zen Maru）或思源宋體",
+        RectF::new(card_r.x + 18.0, ry + 22.0, 340.0, 18.0),
+        12.0,
+        400,
+        pal.text_muted,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    let cjk_opts = [
+        ("noto-sans", "思源黑體", 76.0f32),
+        ("zen-maru", "圓體風格", 76.0f32),
+        ("noto-serif", "思源宋體", 76.0f32),
+        ("system", "系統預設", 76.0f32),
+    ];
+    let mut fx = card_r.right() - 18.0;
+    for &(id, lbl, bw) in cjk_opts.iter().rev() {
+        fx -= bw;
+        let r = RectF::new(fx, ry + 4.0, bw, 32.0);
+        let active = state.settings.font_family == id;
+        gpu.fill_squircle(r, 9.0, if active { pal.accent_soft } else { pal.input_bg });
+        gpu.stroke_squircle(r, 9.0, if active { pal.accent_ink } else { pal.border_subtle }, 1.2);
+        gpu.draw_text(
+            lbl,
+            r,
+            12.0,
+            600,
+            if active { pal.text_primary } else { pal.text_secondary },
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(r, UiAction::SetFontFamily(id.to_string()), true);
+        fx -= 6.0;
+    }
+    ry += 58.0;
+
+    // English / Numeric mixed font selector
+    gpu.draw_text(
+        "英文／數字混排字體",
+        RectF::new(card_r.x + 18.0, ry, 220.0, 22.0),
+        14.0,
+        600,
+        pal.text_primary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    gpu.draw_text(
+        "自動為英文歌名、藝人與時間碼套用幾何無襯線字體",
+        RectF::new(card_r.x + 18.0, ry + 22.0, 340.0, 18.0),
+        12.0,
+        400,
+        pal.text_muted,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    let en_opts = [
+        ("plus-jakarta", "Plus Jakarta", 96.0f32),
+        ("inter", "Inter", 68.0f32),
+        ("follow", "跟隨主字體", 82.0f32),
+    ];
+    let mut ex = card_r.right() - 18.0;
+    for &(id, lbl, bw) in en_opts.iter().rev() {
+        ex -= bw;
+        let r = RectF::new(ex, ry + 4.0, bw, 32.0);
+        let active = state.settings.english_font == id;
+        gpu.fill_squircle(r, 9.0, if active { pal.accent_soft } else { pal.input_bg });
+        gpu.stroke_squircle(r, 9.0, if active { pal.accent_ink } else { pal.border_subtle }, 1.2);
+        gpu.draw_text(
+            lbl,
+            r,
+            12.0,
+            600,
+            if active { pal.text_primary } else { pal.text_secondary },
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(r, UiAction::SetEnglishFont(id.to_string()), true);
+        ex -= 6.0;
     }
     ry += 58.0;
 
@@ -1704,7 +1809,7 @@ fn render_settings_view(
         false,
     );
 
-    y + 450.0
+    y + 568.0
 }
 
 // ---- Immersive Lyrics & Queue Overlay (Mainline Nyx Canonical Two-Column Layout) ----
@@ -3196,6 +3301,20 @@ pub fn handle_action(
             state.settings.lyrics_size = (state.settings.lyrics_size + delta).clamp(20.0, 40.0);
             state.clear_blur_lyrics_flag = true;
             state.save_settings();
+        }
+        UiAction::SetFontFamily(fam) => {
+            state.settings.font_family = fam;
+            state.clear_blur_lyrics_flag = true;
+            state.reload_fonts_flag = true;
+            state.save_settings();
+            state.ensure_fonts_for_settings(true);
+        }
+        UiAction::SetEnglishFont(en) => {
+            state.settings.english_font = en;
+            state.clear_blur_lyrics_flag = true;
+            state.reload_fonts_flag = true;
+            state.save_settings();
+            state.ensure_fonts_for_settings(true);
         }
         UiAction::ApplyProfile => {
             state.settings.display_name = state.display_name_input.trim().to_string();

@@ -141,6 +141,7 @@ pub enum UiMsg {
     },
     ArtDecoded(DecodedArt),
     ProfileSynced,
+    FontsReady,
     Toast {
         text: String,
         is_error: bool,
@@ -383,6 +384,7 @@ pub struct AppState {
     pub art_decode_requested: HashSet<String>,
     pub pending_gpu_art: Vec<DecodedArt>,
     pub clear_blur_lyrics_flag: bool,
+    pub reload_fonts_flag: bool,
 
     // Discord RPC dedupe
     last_rpc_key: String,
@@ -504,6 +506,7 @@ impl AppState {
             art_decode_requested: HashSet::new(),
             pending_gpu_art: Vec::new(),
             clear_blur_lyrics_flag: false,
+            reload_fonts_flag: true,
             last_rpc_key: String::new(),
             last_rpc_pos: 0.0,
             last_rpc_at: None,
@@ -511,6 +514,7 @@ impl AppState {
         };
 
         state.load_home();
+        state.ensure_fonts_for_settings(false);
         if am_api::is_authorized() {
             state.load_library();
         }
@@ -746,6 +750,9 @@ impl AppState {
                     if !av.is_empty() {
                         self.ensure_art_loaded(&av);
                     }
+                }
+                UiMsg::FontsReady => {
+                    self.reload_fonts_flag = true;
                 }
                 UiMsg::Toast { text, is_error } => {
                     let now = Instant::now();
@@ -1734,6 +1741,96 @@ impl AppState {
             duration_sec: self.snap.duration_sec,
             position_sec: pos,
             playing: self.snap.playing,
+        });
+    }
+
+    pub fn fonts_cache_dir() -> PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let dir = base.join("Nyx").join("fonts");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// Downloads & disk-caches Google Fonts TTFs for the selected CJK / Latin presets
+    /// into `%LOCALAPPDATA%\Nyx\fonts\` and hot-reloads DirectWrite with zero restart!
+    pub fn ensure_fonts_for_settings(&self, notify_toast: bool) {
+        let mut wanted: Vec<(&'static str, &'static str)> = Vec::new();
+        match self.settings.english_font.as_str() {
+            "plus-jakarta" => wanted.push((
+                "PlusJakartaSans-VF.ttf",
+                "https://raw.githubusercontent.com/google/fonts/main/ofl/plusjakartasans/PlusJakartaSans%5Bwght%5D.ttf",
+            )),
+            "inter" => wanted.push((
+                "Inter-VF.ttf",
+                "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf",
+            )),
+            _ => {}
+        }
+        if self.settings.font_family == "zen-maru" {
+            wanted.push((
+                "ZenMaruGothic-Regular.ttf",
+                "https://raw.githubusercontent.com/google/fonts/main/ofl/zenmarugothic/ZenMaruGothic-Regular.ttf",
+            ));
+            wanted.push((
+                "ZenMaruGothic-Medium.ttf",
+                "https://raw.githubusercontent.com/google/fonts/main/ofl/zenmarugothic/ZenMaruGothic-Medium.ttf",
+            ));
+            wanted.push((
+                "ZenMaruGothic-Bold.ttf",
+                "https://raw.githubusercontent.com/google/fonts/main/ofl/zenmarugothic/ZenMaruGothic-Bold.ttf",
+            ));
+        }
+
+        let dir = Self::fonts_cache_dir();
+        let missing: Vec<(&'static str, &'static str)> = wanted
+            .into_iter()
+            .filter(|(name, _)| {
+                !fs::metadata(dir.join(name))
+                    .map(|m| m.len() > 4096)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        if notify_toast {
+            let _ = tx.send(UiMsg::Toast {
+                text: "正在下載並套用字體…".to_string(),
+                is_error: false,
+            });
+        }
+        self.rt.spawn(async move {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(25))
+                .build()
+                .unwrap_or_default();
+            let mut any_ok = false;
+            for (name, url) in missing {
+                let dst = dir.join(name);
+                let tmp = dir.join(format!("{name}.tmp"));
+                if let Ok(resp) = client.get(url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(bytes) = resp.bytes().await {
+                            if bytes.len() > 4096 && fs::write(&tmp, &bytes).is_ok() {
+                                let _ = fs::rename(&tmp, &dst);
+                                any_ok = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if any_ok {
+                let _ = tx.send(UiMsg::FontsReady);
+                if notify_toast {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: "字體已下載並即時套用".to_string(),
+                        is_error: false,
+                    });
+                }
+            }
         });
     }
 
