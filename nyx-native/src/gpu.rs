@@ -1,0 +1,1628 @@
+// Native Direct3D 11 + DirectComposition + Direct2D 1.1 + DirectWrite GPU Engine
+// for Nyx Native (240Hz lock, FP16 384x384 Aurora, True Optical Liquid Glass HLSL,
+// Zero-Top-Halo Directional Shadows, and Hardware Gaussian-Blurred Lyrics Cache).
+
+#![allow(dead_code)]
+
+use crate::icons::create_round_stroke_style;
+use crate::physics::RectF;
+use crate::squircle::create_squircle_geometry;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::time::Instant;
+use windows::core::{Interface, HSTRING, PCSTR, PCWSTR};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F,
+    D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    CLSID_D2D1GaussianBlur, D2D1CreateFactory, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Effect, ID2D1Factory1, ID2D1PathGeometry, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+    D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::{
+    ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
+    ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
+    D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_MAP_WRITE_DISCARD, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC,
+    D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+use windows_numerics::{Matrix3x2, Vector2};
+
+const SHADERS_HLSL: &str = include_str!("shaders.hlsl");
+const AURORA_SIZE: u32 = 384;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RectCB {
+    pub rect_ndc: [f32; 4],
+    pub uv_rect: [f32; 4],
+    pub p0: [f32; 4],
+    pub p1: [f32; 4],
+    pub p2: [f32; 4],
+    pub p3: [f32; 4],
+    pub p4: [f32; 4],
+    pub p5: [f32; 4],
+}
+
+pub struct GpuTarget {
+    pub tex: ID3D11Texture2D,
+    pub rtv: ID3D11RenderTargetView,
+    pub srv: ID3D11ShaderResourceView,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GlassParams {
+    pub rect: RectF,
+    pub radius: f32,
+    pub is_light: bool,
+    pub tint_rgb: [f32; 3],
+    pub tint_strength: f32,
+    pub refraction_px: f32,
+    pub dispersion_px: f32,
+    pub accent_rgb: [f32; 3],
+    pub accent_mix: f32,
+    pub extra_glow: f32,
+}
+
+#[inline]
+pub fn color_rgba(hex_rgb: u32, alpha: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: ((hex_rgb >> 16) & 0xff) as f32 / 255.0,
+        g: ((hex_rgb >> 8) & 0xff) as f32 / 255.0,
+        b: (hex_rgb & 0xff) as f32 / 255.0,
+        a: alpha.clamp(0.0, 1.0),
+    }
+}
+
+#[inline]
+pub fn rgb_f32(hex_rgb: u32) -> [f32; 3] {
+    [
+        ((hex_rgb >> 16) & 0xff) as f32 / 255.0,
+        ((hex_rgb >> 8) & 0xff) as f32 / 255.0,
+        (hex_rgb & 0xff) as f32 / 255.0,
+    ]
+}
+
+fn compile_shader(entry: &str, target: &str) -> Result<ID3DBlob, String> {
+    let entry_c = std::ffi::CString::new(entry).unwrap();
+    let target_c = std::ffi::CString::new(target).unwrap();
+    let mut code: Option<ID3DBlob> = None;
+    let mut errs: Option<ID3DBlob> = None;
+    let hr = unsafe {
+        D3DCompile(
+            SHADERS_HLSL.as_ptr() as *const c_void,
+            SHADERS_HLSL.len(),
+            PCSTR(b"shaders.hlsl\0".as_ptr()),
+            None,
+            None,
+            PCSTR(entry_c.as_ptr() as *const u8),
+            PCSTR(target_c.as_ptr() as *const u8),
+            0,
+            0,
+            &mut code,
+            Some(&mut errs),
+        )
+    };
+    if let Err(e) = hr {
+        let msg = if let Some(eb) = errs {
+            let ptr = unsafe { eb.GetBufferPointer() } as *const u8;
+            let len = unsafe { eb.GetBufferSize() };
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            String::from_utf8_lossy(slice).into_owned()
+        } else {
+            e.to_string()
+        };
+        return Err(format!("HLSL compile error ({entry}/{target}): {msg}"));
+    }
+    code.ok_or_else(|| format!("HLSL blob missing for {entry}"))
+}
+
+fn create_gpu_target(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> windows::core::Result<GpuTarget> {
+    let w = width.max(1);
+    let h = height.max(1);
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))? };
+    let tex = tex.unwrap();
+    let mut rtv = None;
+    unsafe { device.CreateRenderTargetView(&tex, None, Some(&mut rtv))? };
+    let mut srv = None;
+    unsafe { device.CreateShaderResourceView(&tex, None, Some(&mut srv))? };
+    Ok(GpuTarget {
+        tex,
+        rtv: rtv.unwrap(),
+        srv: srv.unwrap(),
+        width: w,
+        height: h,
+    })
+}
+
+pub struct CachedBlurLyric {
+    pub bmp: ID2D1Bitmap1,
+    pub width: f32,
+    pub height: f32,
+}
+
+pub struct GpuEngine {
+    pub device: ID3D11Device,
+    pub ctx: ID3D11DeviceContext,
+    pub swap_chain: IDXGISwapChain1,
+    pub back_buffer: ID3D11Texture2D,
+    pub back_rtv: ID3D11RenderTargetView,
+
+    pub dcomp_device: IDCompositionDevice,
+    pub dcomp_target: IDCompositionTarget,
+    pub dcomp_visual: IDCompositionVisual,
+
+    pub d2d_factory: ID2D1Factory1,
+    pub d2d_device: ID2D1Device,
+    pub dc: ID2D1DeviceContext,
+    pub d2d_target: ID2D1Bitmap1,
+    pub dwrite: IDWriteFactory,
+    pub tnum_typography: IDWriteTypography,
+    pub brush: ID2D1SolidColorBrush,
+    pub round_stroke: ID2D1StrokeStyle,
+    pub blur_effect: ID2D1Effect,
+
+    // HLSL Shaders & States
+    vs_rect: ID3D11VertexShader,
+    ps_aurora: ID3D11PixelShader,
+    ps_blur: ID3D11PixelShader,
+    ps_aurora_present: ID3D11PixelShader,
+    ps_liquid_glass: ID3D11PixelShader,
+    ps_cover_shadow: ID3D11PixelShader,
+    cb_rect: ID3D11Buffer,
+    sampler_linear: ID3D11SamplerState,
+    blend_premul: ID3D11BlendState,
+    blend_replace: ID3D11BlendState,
+
+    // Offscreen GPU Render Targets
+    aurora_cur: GpuTarget,
+    aurora_prev: GpuTarget,
+    aurora_tmp: GpuTarget,
+    backdrop_full_copy: GpuTarget,
+    backdrop_half_a: GpuTarget,
+    backdrop_half_b: GpuTarget,
+    last_aurora_art_url: String,
+    last_aurora_light: bool,
+    last_aurora_tick: Instant,
+    aurora_fade_start: Instant,
+
+    // Caches
+    pub art_bitmaps: HashMap<String, ID2D1Bitmap1>,
+    pub art_brushes: HashMap<String, ID2D1BitmapBrush1>,
+    pub art_srvs: HashMap<String, ID3D11ShaderResourceView>,
+    text_formats: HashMap<(u32, u32, bool, u8), IDWriteTextFormat>,
+    text_layouts: HashMap<u64, (IDWriteTextLayout, f32, f32)>,
+    squircle_cache: HashMap<(i32, i32, i32), ID2D1PathGeometry>,
+    blurred_lyrics: HashMap<(u64, u32), CachedBlurLyric>,
+
+    pub width_px: u32,
+    pub height_px: u32,
+    pub dpr: f32,
+    d2d_active: bool,
+    clip_stack: Vec<RectF>,
+}
+
+impl GpuEngine {
+    pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpr: f32) -> Result<Self, String> {
+        let w = width_px.max(1);
+        let h = height_px.max(1);
+        let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let mut device = None;
+        let mut ctx = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&feature_levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut ctx),
+            )
+            .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
+        }
+        let device = device.unwrap();
+        let ctx = ctx.unwrap();
+
+        let dxgi_device: IDXGIDevice = device.cast().map_err(|e| e.to_string())?;
+        let adapter = unsafe { dxgi_device.GetAdapter().map_err(|e| e.to_string())? };
+        let dxgi_factory: IDXGIFactory2 =
+            unsafe { adapter.GetParent().map_err(|e| e.to_string())? };
+
+        let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 3,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: 0,
+        };
+        let swap_chain = unsafe {
+            dxgi_factory
+                .CreateSwapChainForComposition(&device, &sc_desc, None)
+                .map_err(|e| format!("CreateSwapChainForComposition failed: {e}"))?
+        };
+
+        // DirectComposition binding
+        let dcomp_device: IDCompositionDevice = unsafe {
+            DCompositionCreateDevice(&dxgi_device)
+                .map_err(|e| format!("DCompositionCreateDevice failed: {e}"))?
+        };
+        let dcomp_target = unsafe {
+            dcomp_device
+                .CreateTargetForHwnd(hwnd, true)
+                .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?
+        };
+        let dcomp_visual = unsafe {
+            dcomp_device
+                .CreateVisual()
+                .map_err(|e| format!("CreateVisual failed: {e}"))?
+        };
+        unsafe {
+            dcomp_visual
+                .SetContent(&swap_chain)
+                .map_err(|e| e.to_string())?;
+            dcomp_target
+                .SetRoot(&dcomp_visual)
+                .map_err(|e| e.to_string())?;
+            dcomp_device.Commit().map_err(|e| e.to_string())?;
+        }
+
+        // Direct2D 1.1 & DirectWrite
+        let d2d_factory: ID2D1Factory1 = unsafe {
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                .map_err(|e| format!("D2D1CreateFactory failed: {e}"))?
+        };
+        let d2d_device = unsafe {
+            d2d_factory
+                .CreateDevice(&dxgi_device)
+                .map_err(|e| format!("D2D CreateDevice failed: {e}"))?
+        };
+        let dc = unsafe {
+            d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .map_err(|e| format!("D2D CreateDeviceContext failed: {e}"))?
+        };
+        unsafe {
+            dc.SetDpi(96.0 * dpr, 96.0 * dpr);
+            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        }
+
+        let dwrite: IDWriteFactory = unsafe {
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?
+        };
+        let tnum_typography = unsafe {
+            let typo = dwrite.CreateTypography().map_err(|e| e.to_string())?;
+            typo.AddFontFeature(DWRITE_FONT_FEATURE {
+                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                parameter: 1,
+            })
+            .map_err(|e| e.to_string())?;
+            typo
+        };
+
+        let brush = unsafe {
+            dc.CreateSolidColorBrush(&color_rgba(0xffffff, 1.0), None)
+                .map_err(|e| e.to_string())?
+        };
+        let round_stroke = create_round_stroke_style(&d2d_factory).map_err(|e| e.to_string())?;
+        let blur_effect = unsafe {
+            let eff = dc
+                .CreateEffect(&CLSID_D2D1GaussianBlur)
+                .map_err(|e| format!("CreateEffect GaussianBlur failed: {e}"))?;
+            let opt = D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32;
+            let _ = eff.SetValue(
+                D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
+                windows::Win32::Graphics::Direct2D::D2D1_PROPERTY_TYPE_ENUM,
+                &opt.to_ne_bytes(),
+            );
+            let bm = D2D1_BORDER_MODE_SOFT.0 as u32;
+            let _ = eff.SetValue(
+                D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                windows::Win32::Graphics::Direct2D::D2D1_PROPERTY_TYPE_ENUM,
+                &bm.to_ne_bytes(),
+            );
+            eff
+        };
+
+        // Compile HLSL shaders
+        let vs_blob = compile_shader("VS_Rect", "vs_5_0")?;
+        let ps_aur_blob = compile_shader("PS_Aurora", "ps_5_0")?;
+        let ps_blur_blob = compile_shader("PS_Blur", "ps_5_0")?;
+        let ps_pres_blob = compile_shader("PS_AuroraPresent", "ps_5_0")?;
+        let ps_glass_blob = compile_shader("PS_LiquidGlass", "ps_5_0")?;
+        let ps_shd_blob = compile_shader("PS_DirectionalCoverShadow", "ps_5_0")?;
+
+        let blob_bytes = |b: &ID3DBlob| -> &[u8] {
+            unsafe {
+                std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize())
+            }
+        };
+
+        let mut vs_rect = None;
+        let mut ps_aurora = None;
+        let mut ps_blur = None;
+        let mut ps_aurora_present = None;
+        let mut ps_liquid_glass = None;
+        let mut ps_cover_shadow = None;
+        unsafe {
+            device
+                .CreateVertexShader(blob_bytes(&vs_blob), None, Some(&mut vs_rect))
+                .map_err(|e| e.to_string())?;
+            device
+                .CreatePixelShader(blob_bytes(&ps_aur_blob), None, Some(&mut ps_aurora))
+                .map_err(|e| e.to_string())?;
+            device
+                .CreatePixelShader(blob_bytes(&ps_blur_blob), None, Some(&mut ps_blur))
+                .map_err(|e| e.to_string())?;
+            device
+                .CreatePixelShader(blob_bytes(&ps_pres_blob), None, Some(&mut ps_aurora_present))
+                .map_err(|e| e.to_string())?;
+            device
+                .CreatePixelShader(blob_bytes(&ps_glass_blob), None, Some(&mut ps_liquid_glass))
+                .map_err(|e| e.to_string())?;
+            device
+                .CreatePixelShader(blob_bytes(&ps_shd_blob), None, Some(&mut ps_cover_shadow))
+                .map_err(|e| e.to_string())?;
+        }
+
+        // Constant buffer
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: size_of::<RectCB>() as u32,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        let mut cb_rect = None;
+        unsafe {
+            device
+                .CreateBuffer(&cb_desc, None, Some(&mut cb_rect))
+                .map_err(|e| e.to_string())?;
+        }
+
+        // Linear clamp sampler
+        let samp_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let mut sampler_linear = None;
+        unsafe {
+            device
+                .CreateSamplerState(&samp_desc, Some(&mut sampler_linear))
+                .map_err(|e| e.to_string())?;
+        }
+
+        // Premultiplied alpha blend state & replace blend state
+        let mut bd_premul = D3D11_BLEND_DESC::default();
+        bd_premul.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D11_BLEND_ONE,
+            DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ONE,
+            DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let mut blend_premul = None;
+        unsafe {
+            device
+                .CreateBlendState(&bd_premul, Some(&mut blend_premul))
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut bd_rep = D3D11_BLEND_DESC::default();
+        bd_rep.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        let mut blend_replace = None;
+        unsafe {
+            device
+                .CreateBlendState(&bd_rep, Some(&mut blend_replace))
+                .map_err(|e| e.to_string())?;
+        }
+
+        // Backbuffer & D2D render target
+        let (back_buffer, back_rtv, d2d_target) =
+            Self::bind_backbuffer(&device, &swap_chain, &dc, dpr)?;
+
+        // Offscreen FP16 Aurora targets + Half-Res Backdrop Liquid Glass targets
+        let aurora_cur = create_gpu_target(
+            &device,
+            AURORA_SIZE,
+            AURORA_SIZE,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        )
+        .map_err(|e| e.to_string())?;
+        let aurora_prev = create_gpu_target(
+            &device,
+            AURORA_SIZE,
+            AURORA_SIZE,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        )
+        .map_err(|e| e.to_string())?;
+        let aurora_tmp = create_gpu_target(
+            &device,
+            AURORA_SIZE,
+            AURORA_SIZE,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        )
+        .map_err(|e| e.to_string())?;
+        let backdrop_full_copy =
+            create_gpu_target(&device, w, h, DXGI_FORMAT_B8G8R8A8_UNORM)
+                .map_err(|e| e.to_string())?;
+        let hw = (w / 2).max(1);
+        let hh = (h / 2).max(1);
+        let backdrop_half_a =
+            create_gpu_target(&device, hw, hh, DXGI_FORMAT_B8G8R8A8_UNORM)
+                .map_err(|e| e.to_string())?;
+        let backdrop_half_b =
+            create_gpu_target(&device, hw, hh, DXGI_FORMAT_B8G8R8A8_UNORM)
+                .map_err(|e| e.to_string())?;
+
+        let now = Instant::now();
+        Ok(Self {
+            device,
+            ctx,
+            swap_chain,
+            back_buffer,
+            back_rtv,
+            dcomp_device,
+            dcomp_target,
+            dcomp_visual,
+            d2d_factory,
+            d2d_device,
+            dc,
+            d2d_target,
+            dwrite,
+            tnum_typography,
+            brush,
+            round_stroke,
+            blur_effect,
+            vs_rect: vs_rect.unwrap(),
+            ps_aurora: ps_aurora.unwrap(),
+            ps_blur: ps_blur.unwrap(),
+            ps_aurora_present: ps_aurora_present.unwrap(),
+            ps_liquid_glass: ps_liquid_glass.unwrap(),
+            ps_cover_shadow: ps_cover_shadow.unwrap(),
+            cb_rect: cb_rect.unwrap(),
+            sampler_linear: sampler_linear.unwrap(),
+            blend_premul: blend_premul.unwrap(),
+            blend_replace: blend_replace.unwrap(),
+            aurora_cur,
+            aurora_prev,
+            aurora_tmp,
+            backdrop_full_copy,
+            backdrop_half_a,
+            backdrop_half_b,
+            last_aurora_art_url: String::new(),
+            last_aurora_light: false,
+            last_aurora_tick: now - std::time::Duration::from_secs(1),
+            aurora_fade_start: now - std::time::Duration::from_secs(2),
+            art_bitmaps: HashMap::new(),
+            art_brushes: HashMap::new(),
+            art_srvs: HashMap::new(),
+            text_formats: HashMap::new(),
+            text_layouts: HashMap::with_capacity(256),
+            squircle_cache: HashMap::new(),
+            blurred_lyrics: HashMap::new(),
+            width_px: w,
+            height_px: h,
+            dpr,
+            d2d_active: false,
+            clip_stack: Vec::with_capacity(4),
+        })
+    }
+
+    fn bind_backbuffer(
+        device: &ID3D11Device,
+        swap_chain: &IDXGISwapChain1,
+        dc: &ID2D1DeviceContext,
+        dpr: f32,
+    ) -> Result<(ID3D11Texture2D, ID3D11RenderTargetView, ID2D1Bitmap1), String> {
+        let back_buffer: ID3D11Texture2D = unsafe {
+            swap_chain
+                .GetBuffer(0)
+                .map_err(|e| format!("GetBuffer(0) failed: {e}"))?
+        };
+        let mut back_rtv = None;
+        unsafe {
+            device
+                .CreateRenderTargetView(&back_buffer, None, Some(&mut back_rtv))
+                .map_err(|e| e.to_string())?;
+        }
+        let surface: IDXGISurface = back_buffer.cast().map_err(|e| e.to_string())?;
+        let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0 * dpr,
+            dpiY: 96.0 * dpr,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let d2d_target = unsafe {
+            dc.CreateBitmapFromDxgiSurface(&surface, Some(&bmp_props))
+                .map_err(|e| format!("CreateBitmapFromDxgiSurface failed: {e}"))?
+        };
+        unsafe {
+            dc.SetTarget(&d2d_target);
+            dc.SetDpi(96.0 * dpr, 96.0 * dpr);
+        }
+        Ok((back_buffer, back_rtv.unwrap(), d2d_target))
+    }
+
+    pub fn resize(&mut self, width_px: u32, height_px: u32, dpr: f32) -> Result<(), String> {
+        let w = width_px.max(1);
+        let h = height_px.max(1);
+        if w == self.width_px && h == self.height_px && (dpr - self.dpr).abs() < 0.001 {
+            return Ok(());
+        }
+        self.end_d2d();
+        unsafe {
+            self.dc.SetTarget(None);
+            self.ctx.OMSetRenderTargets(None, None);
+        }
+        // Temporarily drop references to old backbuffer before ResizeBuffers
+        // Create dummy placeholders? Even cleaner: drop old targets via Option?
+        // Instead we recreate via swap_chain after clearing target:
+        self.d2d_target = unsafe {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                ..Default::default()
+            };
+            self.dc
+                .CreateBitmap(D2D_SIZE_U { width: 1, height: 1 }, None, 0, &props)
+                .map_err(|e| e.to_string())?
+        };
+        let dummy_t =
+            create_gpu_target(&self.device, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM).map_err(|e| e.to_string())?;
+        self.back_buffer = dummy_t.tex;
+        self.back_rtv = dummy_t.rtv;
+        unsafe {
+            self.ctx.Flush();
+            self.swap_chain
+                .ResizeBuffers(3, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())
+                .map_err(|e| format!("ResizeBuffers failed: {e}"))?;
+        }
+        let (bb, rtv, d2d_t) = Self::bind_backbuffer(&self.device, &self.swap_chain, &self.dc, dpr)?;
+        self.back_buffer = bb;
+        self.back_rtv = rtv;
+        self.d2d_target = d2d_t;
+        self.backdrop_full_copy =
+            create_gpu_target(&self.device, w, h, DXGI_FORMAT_B8G8R8A8_UNORM)
+                .map_err(|e| e.to_string())?;
+        let hw = (w / 2).max(1);
+        let hh = (h / 2).max(1);
+        self.backdrop_half_a =
+            create_gpu_target(&self.device, hw, hh, DXGI_FORMAT_B8G8R8A8_UNORM)
+                .map_err(|e| e.to_string())?;
+        self.backdrop_half_b =
+            create_gpu_target(&self.device, hw, hh, DXGI_FORMAT_B8G8R8A8_UNORM)
+                .map_err(|e| e.to_string())?;
+        self.width_px = w;
+        self.height_px = h;
+        self.dpr = dpr;
+        self.squircle_cache.clear();
+        self.blurred_lyrics.clear();
+        unsafe {
+            let _ = self.dcomp_device.Commit();
+        }
+        Ok(())
+    }
+
+    pub fn width_dip(&self) -> f32 {
+        self.width_px as f32 / self.dpr.max(0.5)
+    }
+
+    pub fn height_dip(&self) -> f32 {
+        self.height_px as f32 / self.dpr.max(0.5)
+    }
+
+    pub fn begin_d2d(&mut self) {
+        if !self.d2d_active {
+            unsafe {
+                self.dc.SetTarget(&self.d2d_target);
+                self.dc.BeginDraw();
+                for r in &self.clip_stack {
+                    self.dc.PushAxisAlignedClip(
+                        &D2D_RECT_F {
+                            left: r.x,
+                            top: r.y,
+                            right: r.right(),
+                            bottom: r.bottom(),
+                        },
+                        windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    );
+                }
+            }
+            self.d2d_active = true;
+        }
+    }
+
+    pub fn end_d2d(&mut self) {
+        if self.d2d_active {
+            unsafe {
+                for _ in 0..self.clip_stack.len() {
+                    self.dc.PopAxisAlignedClip();
+                }
+                let _ = self.dc.EndDraw(None, None);
+            }
+            self.d2d_active = false;
+        }
+    }
+
+    pub fn push_clip(&mut self, rect: RectF) {
+        self.clip_stack.push(rect);
+        if self.d2d_active {
+            unsafe {
+                self.dc.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: rect.x,
+                        top: rect.y,
+                        right: rect.right(),
+                        bottom: rect.bottom(),
+                    },
+                    windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+            }
+        }
+    }
+
+    pub fn pop_clip(&mut self) {
+        if self.clip_stack.pop().is_some() && self.d2d_active {
+            unsafe {
+                self.dc.PopAxisAlignedClip();
+            }
+        }
+    }
+
+    fn write_cb(&self, cb: &RectCB) {
+        unsafe {
+            let mut mapped = std::mem::zeroed();
+            if self
+                .ctx
+                .Map(&self.cb_rect, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .is_ok()
+            {
+                std::ptr::copy_nonoverlapping(cb as *const RectCB, mapped.pData as *mut RectCB, 1);
+                self.ctx.Unmap(&self.cb_rect, 0);
+            }
+        }
+    }
+
+    fn draw_hlsl_quad(
+        &self,
+        rtv: &ID3D11RenderTargetView,
+        vp_w: u32,
+        vp_h: u32,
+        ps: &ID3D11PixelShader,
+        srvs: &[Option<ID3D11ShaderResourceView>],
+        cb: &RectCB,
+        blend: bool,
+    ) {
+        self.write_cb(cb);
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: vp_w as f32,
+            Height: vp_h as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        unsafe {
+            let rtvs = [Some(rtv.clone())];
+            self.ctx.OMSetRenderTargets(Some(&rtvs), None);
+            self.ctx.RSSetViewports(Some(&[vp]));
+            self.ctx
+                .OMSetBlendState(if blend { &self.blend_premul } else { &self.blend_replace }, None, 0xffffffff);
+            self.ctx
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            self.ctx.IASetInputLayout(None);
+            self.ctx.VSSetShader(&self.vs_rect, None);
+            self.ctx.PSSetShader(ps, None);
+            let cbs = [Some(self.cb_rect.clone())];
+            self.ctx.VSSetConstantBuffers(0, Some(&cbs));
+            self.ctx.PSSetConstantBuffers(0, Some(&cbs));
+            let samps = [Some(self.sampler_linear.clone())];
+            self.ctx.PSSetSamplers(0, Some(&samps));
+            if !srvs.is_empty() {
+                self.ctx.PSSetShaderResources(0, Some(srvs));
+            }
+            self.ctx.Draw(4, 0);
+            // Unbind SRVs so textures can be bound as RTV in subsequent passes
+            let null_srvs: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+            self.ctx.PSSetShaderResources(0, Some(&null_srvs));
+        }
+    }
+
+    /// Uploads a decoded RGBA8 image (converted to premultiplied BGRA8) to BOTH Direct2D and D3D11 SRV.
+    pub fn upload_art_rgba(&mut self, key: String, w: u32, h: u32, rgba: &[u8]) {
+        if w == 0 || h == 0 || rgba.len() < (w * h * 4) as usize {
+            return;
+        }
+        // Prevent unbounded GPU cache growth
+        if self.art_bitmaps.len() > 140 {
+            self.art_bitmaps.clear();
+            self.art_brushes.clear();
+            self.art_srvs.clear();
+        }
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for (src, dst) in rgba.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+            let a = src[3] as u32;
+            dst[0] = ((src[2] as u32 * a) / 255) as u8;
+            dst[1] = ((src[1] as u32 * a) / 255) as u8;
+            dst[2] = ((src[0] as u32 * a) / 255) as u8;
+            dst[3] = src[3];
+        }
+
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        if let Ok(bmp) = unsafe {
+            self.dc.CreateBitmap(
+                D2D_SIZE_U { width: w, height: h },
+                Some(bgra.as_ptr() as *const c_void),
+                w * 4,
+                &props,
+            )
+        } {
+            let bprops = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+            };
+            if let Ok(brush) = unsafe { self.dc.CreateBitmapBrush(&bmp, Some(&bprops), None) } {
+                self.art_brushes.insert(key.clone(), brush);
+            }
+            self.art_bitmaps.insert(key.clone(), bmp);
+        }
+
+        // Also upload as D3D11 SRV for FP16 Aurora shader
+        let tdesc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: bgra.as_ptr() as *const c_void,
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex = None;
+        if unsafe { self.device.CreateTexture2D(&tdesc, Some(&init), Some(&mut tex)) }.is_ok() {
+            if let Some(t) = tex {
+                let mut srv = None;
+                if unsafe { self.device.CreateShaderResourceView(&t, None, Some(&mut srv)) }.is_ok()
+                {
+                    if let Some(s) = srv {
+                        self.art_srvs.insert(key, s);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Updates the 384x384 FP16 living rotating aurora at 30 Hz (AM-Light architecture)
+    /// and presents it with TPDF dithering + borderless Squircle window mask at full 240 Hz!
+    pub fn render_aurora_backdrop(
+        &mut self,
+        art_url: &str,
+        phase: f32,
+        is_light: bool,
+        ambient_on: bool,
+        cinema_t: f32,
+        accent1: [f32; 3],
+        accent2: [f32; 3],
+        window_radius_dip: f32,
+    ) {
+        self.end_d2d();
+        let now = Instant::now();
+        let art_changed = art_url != self.last_aurora_art_url || is_light != self.last_aurora_light;
+        let should_update_fp16 =
+            art_changed || now.duration_since(self.last_aurora_tick).as_millis() >= 33;
+
+        if art_changed {
+            // Snapshot current aurora into aurora_prev for smooth 700ms crossfade
+            unsafe {
+                self.ctx
+                    .CopyResource(&self.aurora_prev.tex, &self.aurora_cur.tex);
+            }
+            self.last_aurora_art_url = art_url.to_string();
+            self.last_aurora_light = is_light;
+            self.aurora_fade_start = now;
+        }
+
+        if ambient_on && should_update_fp16 {
+            self.last_aurora_tick = now;
+            let art_srv = self.art_srvs.get(art_url).cloned();
+            let has_art = if art_srv.is_some() { 1.0 } else { 0.0 };
+
+            // Pass 1: Synthesize rotating multi-current aurora into aurora_tmp
+            let cb_aur = RectCB {
+                rect_ndc: [-1.0, 1.0, 1.0, -1.0],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                p0: [phase, if is_light { 1.0 } else { 0.0 }, has_art, 1.0],
+                p1: [accent1[0], accent1[1], accent1[2], 1.0],
+                p2: [accent2[0], accent2[1], accent2[2], 1.0],
+                ..Default::default()
+            };
+            self.draw_hlsl_quad(
+                &self.aurora_tmp.rtv,
+                AURORA_SIZE,
+                AURORA_SIZE,
+                &self.ps_aurora,
+                &[art_srv],
+                &cb_aur,
+                false,
+            );
+
+            // Pass 2 & 3: Wide separable Gaussian blur (2 iterations for silky liquid aurora clouds!)
+            let inv = 1.0 / (AURORA_SIZE as f32);
+            for &rad in &[3.2f32, 6.0f32] {
+                let cb_h = RectCB {
+                    rect_ndc: [-1.0, 1.0, 1.0, -1.0],
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    p0: [inv, 0.0, rad, 0.0],
+                    ..Default::default()
+                };
+                self.draw_hlsl_quad(
+                    &self.aurora_cur.rtv,
+                    AURORA_SIZE,
+                    AURORA_SIZE,
+                    &self.ps_blur,
+                    &[Some(self.aurora_tmp.srv.clone())],
+                    &cb_h,
+                    false,
+                );
+                let cb_v = RectCB {
+                    rect_ndc: [-1.0, 1.0, 1.0, -1.0],
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    p0: [0.0, inv, rad, 0.0],
+                    ..Default::default()
+                };
+                self.draw_hlsl_quad(
+                    &self.aurora_tmp.rtv,
+                    AURORA_SIZE,
+                    AURORA_SIZE,
+                    &self.ps_blur,
+                    &[Some(self.aurora_cur.srv.clone())],
+                    &cb_v,
+                    false,
+                );
+            }
+            // Final blurred aurora sits in aurora_tmp -> copy into aurora_cur
+            unsafe {
+                self.ctx
+                    .CopyResource(&self.aurora_cur.tex, &self.aurora_tmp.tex);
+            }
+        }
+
+        // Present to main SwapChain backbuffer with TPDF dithering + Apple Squircle window mask
+        let fade_raw = (now.duration_since(self.aurora_fade_start).as_secs_f32() / 0.72).clamp(0.0, 1.0);
+        let fade_t = 1.0 - (1.0 - fade_raw).powi(3);
+        let cb_pres = RectCB {
+            rect_ndc: [-1.0, 1.0, 1.0, -1.0],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            p0: [
+                fade_t,
+                if is_light { 1.0 } else { 0.0 },
+                cinema_t,
+                window_radius_dip * self.dpr,
+            ],
+            p1: [
+                self.width_px as f32,
+                self.height_px as f32,
+                if ambient_on { 1.0 } else { 0.0 },
+                0.0,
+            ],
+            ..Default::default()
+        };
+        self.draw_hlsl_quad(
+            &self.back_rtv,
+            self.width_px,
+            self.height_px,
+            &self.ps_aurora_present,
+            &[
+                Some(self.aurora_cur.srv.clone()),
+                Some(self.aurora_prev.srv.clone()),
+            ],
+            &cb_pres,
+            false,
+        );
+    }
+
+    /// Captures the live rendered SwapChain backbuffer and runs a fast half-resolution
+    /// separable Gaussian blur so subsequent `draw_liquid_glass(...)` calls refract real scrolling content!
+    pub fn capture_and_blur_backdrop(&mut self) {
+        self.end_d2d();
+        unsafe {
+            self.ctx
+                .CopyResource(&self.backdrop_full_copy.tex, &self.back_buffer);
+        }
+        let hw = self.backdrop_half_a.width;
+        let hh = self.backdrop_half_a.height;
+        let inv_w = 1.0 / (hw as f32);
+        let inv_h = 1.0 / (hh as f32);
+
+        // Downsample + Horizontal blur pass 1
+        let cb_h1 = RectCB {
+            rect_ndc: [-1.0, 1.0, 1.0, -1.0],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            p0: [inv_w, 0.0, 1.85, 0.0],
+            ..Default::default()
+        };
+        self.draw_hlsl_quad(
+            &self.backdrop_half_b.rtv,
+            hw,
+            hh,
+            &self.ps_blur,
+            &[Some(self.backdrop_full_copy.srv.clone())],
+            &cb_h1,
+            false,
+        );
+        // Vertical blur pass 1
+        let cb_v1 = RectCB {
+            rect_ndc: [-1.0, 1.0, 1.0, -1.0],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            p0: [0.0, inv_h, 1.85, 0.0],
+            ..Default::default()
+        };
+        self.draw_hlsl_quad(
+            &self.backdrop_half_a.rtv,
+            hw,
+            hh,
+            &self.ps_blur,
+            &[Some(self.backdrop_half_b.srv.clone())],
+            &cb_v1,
+            false,
+        );
+        // Second wide pass for creamy macOS/AM-Light optical glass diffusion
+        let cb_h2 = RectCB {
+            rect_ndc: [-1.0, 1.0, 1.0, -1.0],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            p0: [inv_w, 0.0, 2.8, 0.0],
+            ..Default::default()
+        };
+        self.draw_hlsl_quad(
+            &self.backdrop_half_b.rtv,
+            hw,
+            hh,
+            &self.ps_blur,
+            &[Some(self.backdrop_half_a.srv.clone())],
+            &cb_h2,
+            false,
+        );
+        let cb_v2 = RectCB {
+            rect_ndc: [-1.0, 1.0, 1.0, -1.0],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            p0: [0.0, inv_h, 2.8, 0.0],
+            ..Default::default()
+        };
+        self.draw_hlsl_quad(
+            &self.backdrop_half_a.rtv,
+            hw,
+            hh,
+            &self.ps_blur,
+            &[Some(self.backdrop_half_b.srv.clone())],
+            &cb_v2,
+            false,
+        );
+    }
+
+    fn rect_dip_to_ndc(&self, r: RectF) -> [f32; 4] {
+        let vw = self.width_dip().max(1.0);
+        let vh = self.height_dip().max(1.0);
+        let x0 = (r.x / vw) * 2.0 - 1.0;
+        let x1 = ((r.x + r.w) / vw) * 2.0 - 1.0;
+        let y0 = 1.0 - (r.y / vh) * 2.0;
+        let y1 = 1.0 - ((r.y + r.h) / vh) * 2.0;
+        [x0, y0, x1, y1]
+    }
+
+    /// Renders an AM-Light Optical Liquid Glass capsule refracting the captured backdrop.
+    pub fn draw_liquid_glass(&mut self, p: GlassParams) {
+        self.end_d2d();
+        let pad = 2.0;
+        let draw_rect = RectF::new(p.rect.x - pad, p.rect.y - pad, p.rect.w + pad * 2.0, p.rect.h + pad * 2.0);
+        let cb = RectCB {
+            rect_ndc: self.rect_dip_to_ndc(draw_rect),
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            p0: [
+                p.rect.x * self.dpr,
+                p.rect.y * self.dpr,
+                p.rect.w * self.dpr,
+                p.rect.h * self.dpr,
+            ],
+            p1: [
+                p.radius * self.dpr,
+                self.width_px as f32,
+                self.height_px as f32,
+                self.dpr,
+            ],
+            p2: [
+                if p.is_light { 1.0 } else { 0.0 },
+                p.tint_strength,
+                p.refraction_px,
+                p.dispersion_px,
+            ],
+            p3: [p.tint_rgb[0], p.tint_rgb[1], p.tint_rgb[2], p.extra_glow],
+            p4: [p.accent_rgb[0], p.accent_rgb[1], p.accent_rgb[2], p.accent_mix],
+            ..Default::default()
+        };
+        self.draw_hlsl_quad(
+            &self.back_rtv,
+            self.width_px,
+            self.height_px,
+            &self.ps_liquid_glass,
+            &[
+                Some(self.backdrop_half_a.srv.clone()),
+                Some(self.backdrop_full_copy.srv.clone()),
+            ],
+            &cb,
+            true,
+        );
+    }
+
+    /// Renders AM-Light's zero-top-halo directional elevation shadow underneath a cover or capsule.
+    pub fn draw_directional_shadow(
+        &mut self,
+        cover_rect: RectF,
+        radius: f32,
+        scale: f32,
+        is_light: bool,
+        accent_rgb: Option<[f32; 3]>,
+        opacity: f32,
+    ) {
+        if opacity <= 0.01 {
+            return;
+        }
+        self.end_d2d();
+        let pad_x = 58.0 * scale;
+        let pad_top = 8.0 * scale;
+        let pad_bot = 88.0 * scale;
+        let quad = RectF::new(
+            cover_rect.x - pad_x,
+            cover_rect.y - pad_top,
+            cover_rect.w + pad_x * 2.0,
+            cover_rect.h + pad_top + pad_bot,
+        );
+        let (has_acc, acc) = match accent_rgb {
+            Some(c) => (1.0, c),
+            None => (0.0, [0.0; 3]),
+        };
+        let cb = RectCB {
+            rect_ndc: self.rect_dip_to_ndc(quad),
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            p0: [
+                cover_rect.x * self.dpr,
+                cover_rect.y * self.dpr,
+                cover_rect.w * self.dpr,
+                cover_rect.h * self.dpr,
+            ],
+            p1: [
+                radius * self.dpr,
+                scale * self.dpr,
+                if is_light { 1.0 } else { 0.0 },
+                has_acc,
+            ],
+            p2: [acc[0], acc[1], acc[2], opacity],
+            ..Default::default()
+        };
+        self.draw_hlsl_quad(
+            &self.back_rtv,
+            self.width_px,
+            self.height_px,
+            &self.ps_cover_shadow,
+            &[],
+            &cb,
+            true,
+        );
+    }
+
+    // ---- Direct2D Squircle & Drawing Helpers ----
+
+    pub fn get_squircle(&mut self, w: f32, h: f32, r: f32) -> Option<ID2D1PathGeometry> {
+        let key = ((w * 2.0).round() as i32, (h * 2.0).round() as i32, (r * 2.0).round() as i32);
+        if let Some(g) = self.squircle_cache.get(&key) {
+            return Some(g.clone());
+        }
+        if self.squircle_cache.len() > 160 {
+            self.squircle_cache.clear();
+        }
+        let geom = create_squircle_geometry(&self.d2d_factory, RectF::new(0.0, 0.0, w, h), r).ok()?;
+        self.squircle_cache.insert(key, geom.clone());
+        Some(geom)
+    }
+
+    pub fn set_brush(&self, color: D2D1_COLOR_F) {
+        unsafe {
+            self.brush.SetColor(&color);
+        }
+    }
+
+    pub fn fill_squircle(&mut self, rect: RectF, radius: f32, color: D2D1_COLOR_F) {
+        self.begin_d2d();
+        let Some(geom) = self.get_squircle(rect.w, rect.h, radius) else {
+            return;
+        };
+        self.set_brush(color);
+        unsafe {
+            let mut prev = Matrix3x2::default();
+            self.dc.GetTransform(&mut prev);
+            self.dc.SetTransform(&Matrix3x2::translation(rect.x, rect.y));
+            self.dc.FillGeometry(&geom, &self.brush, None);
+            self.dc.SetTransform(&prev);
+        }
+    }
+
+    pub fn stroke_squircle(&mut self, rect: RectF, radius: f32, color: D2D1_COLOR_F, stroke_w: f32) {
+        self.begin_d2d();
+        let Some(geom) = self.get_squircle(rect.w, rect.h, radius) else {
+            return;
+        };
+        self.set_brush(color);
+        unsafe {
+            let mut prev = Matrix3x2::default();
+            self.dc.GetTransform(&mut prev);
+            self.dc.SetTransform(&Matrix3x2::translation(rect.x, rect.y));
+            self.dc.DrawGeometry(&geom, &self.brush, stroke_w, None);
+            self.dc.SetTransform(&prev);
+        }
+    }
+
+    /// Draws an artwork bitmap cleanly clipped inside an Apple continuous-curvature Squircle!
+    /// Uses a cached `ID2D1BitmapBrush1` with ObjectFit::Cover matrix: ZERO `PushLayer`, SINGLE GPU draw call!
+    pub fn draw_squircle_artwork(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        art_url: &str,
+        placeholder: D2D1_COLOR_F,
+        opacity: f32,
+    ) {
+        self.begin_d2d();
+        let brush_and_bmp = self
+            .art_brushes
+            .get(art_url)
+            .cloned()
+            .zip(self.art_bitmaps.get(art_url).cloned());
+        let Some(geom) = self.get_squircle(rect.w, rect.h, radius) else {
+            return;
+        };
+        unsafe {
+            let mut prev = Matrix3x2::default();
+            self.dc.GetTransform(&mut prev);
+            self.dc.SetTransform(&Matrix3x2::translation(rect.x, rect.y));
+            if let Some((brush, bmp)) = brush_and_bmp {
+                let bsz = bmp.GetSize();
+                let scale = (rect.w / bsz.width.max(1.0)).max(rect.h / bsz.height.max(1.0));
+                let tx = (rect.w - bsz.width * scale) * 0.5;
+                let ty = (rect.h - bsz.height * scale) * 0.5;
+                let mat = Matrix3x2 {
+                    M11: scale,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: scale,
+                    M31: tx,
+                    M32: ty,
+                };
+                brush.SetTransform(&mat);
+                brush.SetOpacity(opacity);
+                self.dc.FillGeometry(&geom, &brush, None);
+            } else {
+                self.set_brush(placeholder);
+                self.dc.FillGeometry(&geom, &self.brush, None);
+            }
+            self.dc.SetTransform(&prev);
+        }
+    }
+
+    // ---- DirectWrite Text & Hardware Gaussian-Blurred Lyrics ----
+
+    pub fn text_format(
+        &mut self,
+        size_px: f32,
+        weight: u32,
+        wrap: bool,
+        align: DWRITE_TEXT_ALIGNMENT,
+    ) -> Option<IDWriteTextFormat> {
+        let key = ((size_px * 10.0).round() as u32, weight, wrap, align.0 as u8);
+        if let Some(f) = self.text_formats.get(&key) {
+            return Some(f.clone());
+        }
+        let family = HSTRING::from("Segoe UI Variable Text");
+        let locale = HSTRING::from("zh-TW");
+        let fmt = unsafe {
+            self.dwrite
+                .CreateTextFormat(
+                    PCWSTR(family.as_ptr()),
+                    None,
+                    DWRITE_FONT_WEIGHT(weight as i32),
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size_px,
+                    PCWSTR(locale.as_ptr()),
+                )
+                .ok()?
+        };
+        unsafe {
+            let _ = fmt.SetWordWrapping(if wrap {
+                DWRITE_WORD_WRAPPING_WRAP
+            } else {
+                DWRITE_WORD_WRAPPING_NO_WRAP
+            });
+            let _ = fmt.SetTextAlignment(align);
+            let _ = fmt.SetParagraphAlignment(if wrap {
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+            } else {
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            });
+            if !wrap {
+                let ellipsis = self.dwrite.CreateEllipsisTrimmingSign(&fmt).ok();
+                let trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = fmt.SetTrimming(&trim, ellipsis.as_ref());
+            }
+        }
+        self.text_formats.insert(key, fmt.clone());
+        Some(fmt)
+    }
+
+    #[inline]
+    fn layout_cache_key(
+        text: &str,
+        w_q: u32,
+        h_q: u32,
+        size_q: u32,
+        weight: u32,
+        flags: u32,
+    ) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        mix(&mut h, w_q as u64);
+        mix(&mut h, h_q as u64);
+        mix(&mut h, size_q as u64);
+        mix(&mut h, weight as u64);
+        mix(&mut h, flags as u64);
+        for &b in text.as_bytes() {
+            mix(&mut h, b as u64);
+        }
+        h
+    }
+
+    pub fn draw_text(
+        &mut self,
+        text: &str,
+        rect: RectF,
+        size_px: f32,
+        weight: u32,
+        color: D2D1_COLOR_F,
+        wrap: bool,
+        align: DWRITE_TEXT_ALIGNMENT,
+        tabular: bool,
+    ) {
+        if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        self.begin_d2d();
+        let w_q = rect.w.round() as u32;
+        let h_q = rect.h.round() as u32;
+        let s_q = (size_px * 10.0).round() as u32;
+        let flags = (wrap as u32) | ((tabular as u32) << 1) | ((align.0 as u32) << 2);
+        let key = Self::layout_cache_key(text, w_q, h_q, s_q, weight, flags);
+
+        let layout = if let Some((l, _, _)) = self.text_layouts.get(&key) {
+            l.clone()
+        } else {
+            if self.text_layouts.len() > 768 {
+                self.text_layouts.clear();
+            }
+            let Some(fmt) = self.text_format(size_px, weight, wrap, align) else {
+                return;
+            };
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let Ok(l) = (unsafe {
+                self.dwrite
+                    .CreateTextLayout(&wide, &fmt, w_q as f32, h_q as f32)
+            }) else {
+                return;
+            };
+            if tabular {
+                unsafe {
+                    let _ = l.SetTypography(
+                        &self.tnum_typography,
+                        DWRITE_TEXT_RANGE {
+                            startPosition: 0,
+                            length: wide.len() as u32,
+                        },
+                    );
+                }
+            }
+            self.text_layouts.insert(key, (l.clone(), 0.0, 0.0));
+            l
+        };
+        self.set_brush(color);
+        unsafe {
+            self.dc.DrawTextLayout(
+                Vector2 { X: rect.x, Y: rect.y },
+                &layout,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+        }
+    }
+
+    pub fn create_lyric_layout(
+        &mut self,
+        text: &str,
+        max_w: f32,
+        font_px: f32,
+        weight: u32,
+    ) -> Option<(IDWriteTextLayout, f32, f32)> {
+        let w_q = max_w.max(80.0).round() as u32;
+        let s_q = (font_px * 10.0).round() as u32;
+        let key = Self::layout_cache_key(text, w_q, 400, s_q, weight, 0x8000_0001);
+        if let Some(hit) = self.text_layouts.get(&key) {
+            return Some(hit.clone());
+        }
+        if self.text_layouts.len() > 768 {
+            self.text_layouts.clear();
+        }
+        let fmt = self.text_format(font_px, weight, true, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let layout = unsafe {
+            self.dwrite
+                .CreateTextLayout(&wide, &fmt, w_q as f32, 400.0)
+                .ok()?
+        };
+        let mut metrics = Default::default();
+        unsafe {
+            layout.GetMetrics(&mut metrics).ok()?;
+        }
+        let res = (layout, metrics.widthIncludingTrailingWhitespace, metrics.height);
+        self.text_layouts.insert(key, res.clone());
+        Some(res)
+    }
+
+    /// Draws an inactive lyric line with TRUE Direct2D Hardware Gaussian Blur cached as a GPU bitmap!
+    /// Zero per-frame blur cost: caches by `(hash(text, max_w, font_px, is_light), quantized_sigma)`.
+    pub fn draw_blurred_lyric_line(
+        &mut self,
+        cache_key: u64,
+        text: &str,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        font_px: f32,
+        sigma: f32,
+        color: D2D1_COLOR_F,
+    ) {
+        self.begin_d2d();
+        let q_sigma = ((sigma.clamp(0.0, 5.5) * 2.0).round() as u32).max(1);
+        let sigma_f = (q_sigma as f32) * 0.5;
+        let pad = (sigma_f * 3.0).ceil() + 4.0;
+
+        if !self.blurred_lyrics.contains_key(&(cache_key, q_sigma)) {
+            if self.blurred_lyrics.len() > 140 {
+                self.blurred_lyrics.clear();
+            }
+            if let Some((layout, _lw, lh)) = self.create_lyric_layout(text, max_w, font_px, 700) {
+                let bw_dip = (max_w + pad * 2.0).ceil();
+                let bh_dip = (lh + pad * 2.0).ceil();
+                let bw_px = ((bw_dip * self.dpr).ceil() as u32).clamp(4, 2048);
+                let bh_px = ((bh_dip * self.dpr).ceil() as u32).clamp(4, 1024);
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0 * self.dpr,
+                    dpiY: 96.0 * self.dpr,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                    ..Default::default()
+                };
+                if let (Ok(raw_bmp), Ok(blur_bmp)) = unsafe {
+                    (
+                        self.dc.CreateBitmap(D2D_SIZE_U { width: bw_px, height: bh_px }, None, 0, &props),
+                        self.dc.CreateBitmap(D2D_SIZE_U { width: bw_px, height: bh_px }, None, 0, &props),
+                    )
+                } {
+                    // End current frame target, render crisp white text -> raw_bmp, run hardware GaussianBlur -> blur_bmp!
+                    self.end_d2d();
+                    unsafe {
+                        // Step A: draw solid white text into raw_bmp
+                        self.dc.SetTarget(&raw_bmp);
+                        self.dc.BeginDraw();
+                        self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                        self.brush.SetColor(&D2D1_COLOR_F {
+                            r: color.r,
+                            g: color.g,
+                            b: color.b,
+                            a: 1.0,
+                        });
+                        self.dc.DrawTextLayout(
+                            Vector2 { X: pad, Y: pad },
+                            &layout,
+                            &self.brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                        );
+                        let _ = self.dc.EndDraw(None, None);
+
+                        // Step B: run GPU CLSID_D2D1GaussianBlur -> blur_bmp
+                        self.blur_effect.SetInput(0, &raw_bmp, true);
+                        let _ = self.blur_effect.SetValue(
+                            D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                            windows::Win32::Graphics::Direct2D::D2D1_PROPERTY_TYPE_FLOAT,
+                            &sigma_f.to_ne_bytes(),
+                        );
+                        self.dc.SetTarget(&blur_bmp);
+                        self.dc.BeginDraw();
+                        self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                        if let Ok(out_img) = self.blur_effect.GetOutput() {
+                            self.dc.DrawImage(
+                                &out_img,
+                                None,
+                                None,
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                            );
+                        }
+                        let _ = self.dc.EndDraw(None, None);
+                        self.dc.SetTarget(&self.d2d_target);
+                    }
+                    self.begin_d2d();
+                    self.blurred_lyrics.insert(
+                        (cache_key, q_sigma),
+                        CachedBlurLyric {
+                            bmp: blur_bmp,
+                            width: bw_dip,
+                            height: bh_dip,
+                        },
+                    );
+                }
+            }
+        }
+
+        if let Some(entry) = self.blurred_lyrics.get(&(cache_key, q_sigma)) {
+            let dst = D2D_RECT_F {
+                left: x - pad,
+                top: y - pad,
+                right: x - pad + entry.width,
+                bottom: y - pad + entry.height,
+            };
+            unsafe {
+                self.dc.DrawBitmap(
+                    &entry.bmp,
+                    Some(&dst),
+                    color.a,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
+    pub fn clear_blurred_lyrics_cache(&mut self) {
+        self.blurred_lyrics.clear();
+    }
+
+    /// Presents the frame to DirectComposition (triple-buffered FLIP_SEQUENTIAL, 240Hz-ready).
+    /// Note: DirectComposition visual tree is committed at init & resize ONLY (zero per-frame DWM IPC!).
+    /// Returns `(end_d2d_ms, present_ms)` for telemetry.
+    pub fn present(&mut self, vsync: bool) -> (f64, f64) {
+        let t0 = Instant::now();
+        self.end_d2d();
+        let d2d_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        unsafe {
+            let _ = self.swap_chain.Present(if vsync { 1 } else { 0 }, DXGI_PRESENT(0));
+        }
+        let pres_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        (d2d_ms, pres_ms)
+    }
+}

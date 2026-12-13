@@ -2,6 +2,7 @@
 src-tauri/target/
 src-tauri/gen/schemas/
 nyx-gpui/target/
+nyx-native/target/
 
 # Signing keys & updater signatures (never commit!)
 *.key

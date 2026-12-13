@@ -1,0 +1,785 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![allow(dead_code)]
+
+#[path = "../../src-tauri/src/bplist.rs"]
+mod bplist;
+#[path = "../../src-tauri/src/amp_compat.rs"]
+mod amp_compat;
+#[path = "../../src-tauri/src/am_agent.rs"]
+mod am_agent;
+#[path = "../../src-tauri/src/am_api.rs"]
+mod am_api;
+#[path = "../../src-tauri/src/discord_rpc.rs"]
+mod discord_rpc;
+#[path = "../../nyx-gpui/src/art_cache.rs"]
+mod art_cache;
+#[path = "../../nyx-gpui/src/settings.rs"]
+mod settings;
+#[path = "../../nyx-gpui/src/win_audio.rs"]
+mod win_audio;
+
+mod gpu;
+mod icons;
+mod physics;
+mod squircle;
+mod state;
+mod ui;
+
+use crate::discord_rpc::DiscordRpcState;
+use crate::gpu::GpuEngine;
+use crate::state::{AppState, DragTarget, ImmersiveTab, InputField};
+use crate::ui::{UiAction, UiFrame};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::mem::size_of;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ScreenToClient, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, OpenClipboard,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
+    VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SPACE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetWindowLongPtrW, GetWindowRect, IsIconic, IsZoomed, LoadCursorW, LoadIconW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterClassExW,
+    SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND,
+    MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_ALLINPUT, SIZE_MINIMIZED,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
+};
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+const CF_UNICODETEXT: u32 = 13;
+
+fn app_data_dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join("com.bocchi.applemusic.custom");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn fps_log_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join("Nyx");
+    let _ = fs::create_dir_all(&dir);
+    dir.join("native_fps_diag.log")
+}
+
+fn read_clipboard_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return None;
+        }
+        let result = (|| {
+            let h = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let ptr = GlobalLock(windows::Win32::Foundation::HGLOBAL(h.0 as _)) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 && len < 4096 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let s = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(h.0 as _));
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+struct WindowCtx {
+    hwnd: HWND,
+    state: AppState,
+    last_frame: UiFrame,
+    dpr: f32,
+    dirty: bool,
+    pending_resize: Option<(u32, u32)>,
+    hover_hand: bool,
+    tracking_leave: bool,
+    should_quit: bool,
+}
+
+impl WindowCtx {
+    fn active_input_mut(&mut self) -> Option<&mut String> {
+        match self.state.focused_input {
+            InputField::None => None,
+            InputField::Search => Some(&mut self.state.search_query),
+            InputField::DisplayName => Some(&mut self.state.display_name_input),
+            InputField::AvatarUrl => Some(&mut self.state.avatar_url_input),
+        }
+    }
+}
+
+#[inline]
+fn signed_x(lparam: LPARAM) -> i32 {
+    (lparam.0 & 0xffff) as i16 as i32
+}
+
+#[inline]
+fn signed_y(lparam: LPARAM) -> i32 {
+    ((lparam.0 >> 16) & 0xffff) as i16 as i32
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowCtx;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let ctx = &mut *ptr;
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+
+        WM_PAINT => {
+            // DirectComposition presents on our main loop; validate update region to avoid infinite WM_PAINT.
+            let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
+            let _ = windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
+            let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+            ctx.dirty = true;
+            LRESULT(0)
+        }
+
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 {
+                if IsZoomed(hwnd).as_bool() {
+                    let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                        params.rgrc[0] = mi.rcWork;
+                    }
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_NCHITTEST => {
+            let sx = signed_x(lparam);
+            let sy = signed_y(lparam);
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            let border = (7.0 * ctx.dpr).round() as i32;
+
+            if !IsZoomed(hwnd).as_bool() {
+                let left = sx < wr.left + border;
+                let right = sx >= wr.right - border;
+                let top = sy < wr.top + border;
+                let bottom = sy >= wr.bottom - border;
+                if top && left {
+                    return LRESULT(HTTOPLEFT as isize);
+                }
+                if top && right {
+                    return LRESULT(HTTOPRIGHT as isize);
+                }
+                if bottom && left {
+                    return LRESULT(HTBOTTOMLEFT as isize);
+                }
+                if bottom && right {
+                    return LRESULT(HTBOTTOMRIGHT as isize);
+                }
+                if left {
+                    return LRESULT(HTLEFT as isize);
+                }
+                if right {
+                    return LRESULT(HTRIGHT as isize);
+                }
+                if top {
+                    return LRESULT(HTTOP as isize);
+                }
+                if bottom {
+                    return LRESULT(HTBOTTOM as isize);
+                }
+            }
+
+            let mut pt = POINT { x: sx, y: sy };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let x = pt.x as f32 / ctx.dpr;
+            let y = pt.y as f32 / ctx.dpr;
+
+            if ctx.last_frame.drag_caption_rect.contains(x, y) {
+                let interactive = ctx
+                    .last_frame
+                    .hit_test(x, y)
+                    .map(|h| !matches!(h.action, UiAction::None | UiAction::Occlude))
+                    .unwrap_or(false);
+                if !interactive {
+                    return LRESULT(HTCAPTION as isize);
+                }
+            }
+            LRESULT(HTCLIENT as isize)
+        }
+
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xffff) as u32 == HTCLIENT {
+                let cur_id = if ctx.hover_hand { IDC_HAND } else { IDC_ARROW };
+                if let Ok(cur) = LoadCursorW(None, cur_id) {
+                    SetCursor(Some(cur));
+                }
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_SIZE => {
+            if wparam.0 as u32 != SIZE_MINIMIZED {
+                let w = (lparam.0 & 0xffff) as u32;
+                let h = ((lparam.0 >> 16) & 0xffff) as u32;
+                if w > 0 && h > 0 {
+                    ctx.pending_resize = Some((w, h));
+                    ctx.dirty = true;
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam.0 >> 16) & 0xffff) as u32;
+            if new_dpi >= 48 {
+                ctx.dpr = new_dpi as f32 / 96.0;
+            }
+            let suggested = &*(lparam.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            let mut cr = RECT::default();
+            if GetClientRect(hwnd, &mut cr).is_ok() {
+                let w = (cr.right - cr.left).max(1) as u32;
+                let h = (cr.bottom - cr.top).max(1) as u32;
+                ctx.pending_resize = Some((w, h));
+            }
+            ctx.dirty = true;
+            LRESULT(0)
+        }
+
+        WM_MOUSEMOVE => {
+            if !ctx.tracking_leave {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tme).is_ok() {
+                    ctx.tracking_leave = true;
+                }
+            }
+            let x = signed_x(lparam) as f32 / ctx.dpr;
+            let y = signed_y(lparam) as f32 / ctx.dpr;
+            ctx.state.mouse_x = x;
+            ctx.state.mouse_y = y;
+
+            if ctx.state.drag_target != DragTarget::None {
+                let target = ctx.state.drag_target;
+                ctx.state.apply_slider_x(target, x);
+                ctx.hover_hand = true;
+            } else {
+                ctx.hover_hand = ctx
+                    .last_frame
+                    .hit_test(x, y)
+                    .map(|h| h.cursor_hand)
+                    .unwrap_or(false);
+            }
+            ctx.dirty = true;
+            LRESULT(0)
+        }
+
+        WM_MOUSELEAVE => {
+            ctx.tracking_leave = false;
+            ctx.state.mouse_x = -1000.0;
+            ctx.state.mouse_y = -1000.0;
+            ctx.state.hovered_lyric_idx = None;
+            ctx.hover_hand = false;
+            ctx.dirty = true;
+            LRESULT(0)
+        }
+
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let _ = SetFocus(Some(hwnd));
+            let x = signed_x(lparam) as f32 / ctx.dpr;
+            let y = signed_y(lparam) as f32 / ctx.dpr;
+            ctx.state.mouse_x = x;
+            ctx.state.mouse_y = y;
+            let action = ctx
+                .last_frame
+                .hit_test(x, y)
+                .map(|h| h.action.clone())
+                .unwrap_or(UiAction::None);
+            ui::handle_action(&mut ctx.state, action, x, hwnd);
+            ctx.dirty = true;
+            LRESULT(0)
+        }
+
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            if ctx.state.drag_target != DragTarget::None {
+                let _ = ReleaseCapture();
+                ctx.state.finish_drag();
+            }
+            if ctx.state.play_pressed {
+                ctx.state.play_pressed = false;
+            }
+            ctx.dirty = true;
+            LRESULT(0)
+        }
+
+        WM_MOUSEWHEEL => {
+            let raw_delta = ((wparam.0 >> 16) & 0xffff) as i16 as f32;
+            let step = -(raw_delta / 120.0) * 108.0;
+            let x = ctx.state.mouse_x;
+            let y = ctx.state.mouse_y;
+
+            let in_overlay = ctx.state.imm_anim > 0.5 || ctx.state.cinema_anim > 0.5;
+            if in_overlay && ctx.last_frame.lyrics_rect.contains(x, y) {
+                let showing_lyrics = ctx.state.immersive_tab == ImmersiveTab::Lyrics
+                    && (!ctx.state.cinema_mode || !ctx.state.cinema_right_collapsed);
+                if showing_lyrics {
+                    let next = (ctx.state.lyrics_scroll_spring.target + step).clamp(0.0, 20000.0);
+                    ctx.state.lyrics_scroll_spring.set_target(next);
+                    ctx.state.manual_lyrics_scroll_until =
+                        Some(Instant::now() + Duration::from_secs(3));
+                } else {
+                    let max_s = ctx.state.queue_scroll_max.max(0.0);
+                    let next = (ctx.state.queue_scroll.target + step).clamp(0.0, max_s);
+                    ctx.state.queue_scroll.set_target(next);
+                }
+            } else if ctx.state.cinema_anim < 0.5
+                && ctx.last_frame.sidebar_scroll_rect.contains(x, y)
+            {
+                let max_s = ctx.state.sidebar_scroll_max.max(0.0);
+                let next = (ctx.state.sidebar_scroll.target + step).clamp(0.0, max_s);
+                ctx.state.sidebar_scroll.set_target(next);
+            } else if !in_overlay {
+                let max_s = ctx.state.page_scroll_max.max(0.0);
+                let next = (ctx.state.page_scroll.target + step).clamp(0.0, max_s);
+                ctx.state.page_scroll.set_target(next);
+            }
+            ctx.dirty = true;
+            LRESULT(0)
+        }
+
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                if !ch.is_control() {
+                    if let Some(buf) = ctx.active_input_mut() {
+                        if buf.len() < 512 {
+                            buf.push(ch);
+                            ctx.dirty = true;
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+
+            if vk == VK_ESCAPE.0 {
+                if ctx.state.cinema_mode {
+                    ctx.state.set_cinema(false);
+                } else if ctx.state.immersive_open {
+                    ctx.state.set_immersive(false);
+                } else {
+                    ctx.state.focused_input = InputField::None;
+                }
+                ctx.dirty = true;
+                return LRESULT(0);
+            }
+
+            if ctx.state.focused_input != InputField::None {
+                if vk == VK_BACK.0 {
+                    if let Some(buf) = ctx.active_input_mut() {
+                        buf.pop();
+                        ctx.dirty = true;
+                    }
+                    return LRESULT(0);
+                }
+                if vk == VK_RETURN.0 {
+                    match ctx.state.focused_input {
+                        InputField::Search => ctx.state.run_search(),
+                        InputField::DisplayName | InputField::AvatarUrl => {
+                            ui::handle_action(&mut ctx.state, UiAction::ApplyProfile, 0.0, hwnd);
+                        }
+                        InputField::None => {}
+                    }
+                    ctx.dirty = true;
+                    return LRESULT(0);
+                }
+                if ctrl && vk == b'V' as u16 {
+                    if let Some(text) = read_clipboard_text(hwnd) {
+                        let clean: String = text
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(512)
+                            .collect();
+                        if let Some(buf) = ctx.active_input_mut() {
+                            buf.push_str(&clean);
+                            ctx.dirty = true;
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                if ctrl && vk == b'U' as u16 {
+                    if let Some(buf) = ctx.active_input_mut() {
+                        buf.clear();
+                        ctx.dirty = true;
+                    }
+                    return LRESULT(0);
+                }
+            } else if vk == VK_SPACE.0 {
+                ctx.state.send_control("toggle", None);
+                ctx.dirty = true;
+                return LRESULT(0);
+            }
+
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+
+        WM_DESTROY => {
+            ctx.should_quit = true;
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+struct FpsTracker {
+    enabled: bool,
+    log_path: PathBuf,
+    win_start: Instant,
+    last_frame: Option<Instant>,
+    frames: u32,
+    gap_sum_ms: f64,
+    gap_max_ms: f64,
+    ui_sum_ms: f64,
+    d2d_sum_ms: f64,
+    pres_sum_ms: f64,
+    dwm_sum_ms: f64,
+}
+
+impl FpsTracker {
+    fn new() -> Self {
+        let enabled = std::env::var("NYX_FPS_LOG")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            || std::env::args().any(|a| a == "--fps-log");
+        let log_path = fps_log_path();
+        if enabled {
+            let _ = fs::write(&log_path, "=== Nyx Native 240Hz Telemetry ===\n");
+        }
+        Self {
+            enabled,
+            log_path,
+            win_start: Instant::now(),
+            last_frame: None,
+            frames: 0,
+            gap_sum_ms: 0.0,
+            gap_max_ms: 0.0,
+            ui_sum_ms: 0.0,
+            d2d_sum_ms: 0.0,
+            pres_sum_ms: 0.0,
+            dwm_sum_ms: 0.0,
+        }
+    }
+
+    fn record(&mut self, mode: &str, ui_ms: f64, d2d_ms: f64, pres_ms: f64, dwm_ms: f64) {
+        if !self.enabled {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.last_frame {
+            let gap = now.duration_since(prev).as_secs_f64() * 1000.0;
+            if gap < 250.0 {
+                self.gap_sum_ms += gap;
+                if gap > self.gap_max_ms {
+                    self.gap_max_ms = gap;
+                }
+            }
+        }
+        self.last_frame = Some(now);
+        self.frames += 1;
+        self.ui_sum_ms += ui_ms;
+        self.d2d_sum_ms += d2d_ms;
+        self.pres_sum_ms += pres_ms;
+        self.dwm_sum_ms += dwm_ms;
+
+        let elapsed = now.duration_since(self.win_start).as_secs_f64();
+        if elapsed >= 1.0 && self.frames > 0 {
+            let n = self.frames as f64;
+            let fps = n / elapsed;
+            let avg_gap = if self.frames > 1 {
+                self.gap_sum_ms / (self.frames - 1) as f64
+            } else {
+                0.0
+            };
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.log_path) {
+                let _ = writeln!(
+                    f,
+                    "mode={mode} fps={fps:.1} gap={avg_gap:.2}ms(max {:.2}) ui={:.2}ms d2d={:.2}ms pres={:.2}ms dwm={:.2}ms",
+                    self.gap_max_ms,
+                    self.ui_sum_ms / n,
+                    self.d2d_sum_ms / n,
+                    self.pres_sum_ms / n,
+                    self.dwm_sum_ms / n,
+                );
+            }
+            self.win_start = now;
+            self.frames = 0;
+            self.gap_sum_ms = 0.0;
+            self.gap_max_ms = 0.0;
+            self.ui_sum_ms = 0.0;
+            self.d2d_sum_ms = 0.0;
+            self.pres_sum_ms = 0.0;
+            self.dwm_sum_ms = 0.0;
+        }
+    }
+}
+
+fn current_mode_label(state: &AppState) -> &'static str {
+    if state.cinema_mode {
+        "cinema"
+    } else if state.immersive_open {
+        "immersive"
+    } else {
+        match state.active_view {
+            crate::state::ActiveView::Home => "home",
+            crate::state::ActiveView::Discover => "discover",
+            crate::state::ActiveView::Search => "search",
+            crate::state::ActiveView::Detail => "detail",
+            crate::state::ActiveView::Settings => "settings",
+            _ => "library",
+        }
+    }
+}
+
+fn main() {
+    // 1. Per-Monitor V2 DPI Awareness & 1ms OS timer resolution
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = timeBeginPeriod(1);
+    }
+
+    // 2. Process-wide COM Security MUST run BEFORE any D3D11/D2D/DComp/Win32 COM calls
+    //    so MSIX AppContainer AMPLibraryAgent.exe can deliver reverse playback delegate callbacks!
+    am_agent::init_process_com_security();
+    am_api::init_storage_dir(app_data_dir());
+
+    // 3. Background tokio runtime + Discord RPC
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("Failed to create tokio runtime");
+    let rpc = Arc::new(DiscordRpcState::spawn());
+
+    // 4. Create Borderless DirectComposition Win32 Window
+    let hinstance = unsafe { GetModuleHandleW(None).unwrap() };
+    let class_name = w!("NyxNativeWindowClass");
+    let icon = unsafe { LoadIconW(Some(hinstance.into()), PCWSTR(1 as *const u16)).ok() };
+    let cursor = unsafe { LoadCursorW(None, IDC_ARROW).ok() };
+
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: hinstance.into(),
+        hIcon: icon.unwrap_or_default(),
+        hIconSm: icon.unwrap_or_default(),
+        hCursor: cursor.unwrap_or_default(),
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    unsafe {
+        RegisterClassExW(&wc);
+    }
+
+    // Determine primary monitor work area for centered 1280x840 DIP launch
+    let mon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = GetMonitorInfoW(mon, &mut mi);
+    }
+    let work = mi.rcWork;
+    let init_w = 1280i32.min(work.right - work.left - 40).max(960);
+    let init_h = 840i32.min(work.bottom - work.top - 40).max(660);
+    let init_x = work.left + ((work.right - work.left - init_w) / 2);
+    let init_y = work.top + ((work.bottom - work.top - init_h) / 2);
+
+    let style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            class_name,
+            w!("Nyx"),
+            style,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+        .expect("Failed to create Win32 window")
+    };
+
+    // Disable Windows 11 circular corner clipping so our Apple Continuous-Curvature Squircle owns the silhouette!
+    unsafe {
+        let pref = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const std::ffi::c_void,
+            size_of::<windows::Win32::Graphics::Dwm::DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+    }
+
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let dpr = if dpi >= 48 { dpi as f32 / 96.0 } else { 1.0 };
+    let mut cr = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut cr);
+    }
+    let cw = (cr.right - cr.left).max(1) as u32;
+    let ch = (cr.bottom - cr.top).max(1) as u32;
+
+    let mut gpu = GpuEngine::new(hwnd, cw, ch, dpr).expect("Failed to initialize GPU engine");
+    let app_state = AppState::new(rt.handle().clone(), rpc);
+    app_state.load_home();
+    app_state.load_library();
+
+    let mut ctx = Box::new(WindowCtx {
+        hwnd,
+        state: app_state,
+        last_frame: UiFrame::default(),
+        dpr,
+        dirty: true,
+        pending_resize: None,
+        hover_hand: false,
+        tracking_leave: false,
+        should_quit: false,
+    });
+
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *ctx as *mut WindowCtx) as isize);
+    }
+
+    // Render first frame before showing window so there is ZERO white/black startup flash!
+    {
+        let is_max = unsafe { IsZoomed(hwnd).as_bool() };
+        ctx.last_frame = ui::render_frame(&mut gpu, &mut ctx.state, is_max);
+        gpu.present(false);
+        ctx.dirty = false;
+    }
+
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+
+    let mut fps_tracker = FpsTracker::new();
+    let mut msg = MSG::default();
+
+    // 5. Native 240Hz DwmFlush VSync Event & Render Loop (0% idle CPU when paused)
+    loop {
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                    ctx.should_quit = true;
+                    break;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if ctx.should_quit {
+            break;
+        }
+
+        if let Some((rw, rh)) = ctx.pending_resize.take() {
+            let _ = gpu.resize(rw, rh, ctx.dpr);
+            ctx.dirty = true;
+        }
+
+        let poll_dirty = ctx.state.poll_updates();
+        let animating = ctx.state.step_animations();
+        let minimized = unsafe { IsIconic(hwnd).as_bool() };
+
+        if !minimized && (ctx.dirty || poll_dirty || animating) {
+            ctx.dirty = false;
+            let is_max = unsafe { IsZoomed(hwnd).as_bool() };
+            let t0 = Instant::now();
+            ctx.last_frame = ui::render_frame(&mut gpu, &mut ctx.state, is_max);
+            let ui_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let (d2d_ms, pres_ms) = gpu.present(animating);
+            fps_tracker.record(current_mode_label(&ctx.state), ui_ms, d2d_ms, pres_ms, 0.0);
+        } else {
+            // Truly idle (paused & settled): block in OS kernel up to 50ms until any Win32 input arrives -> 0.0% CPU!
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(None, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        }
+    }
+
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let _ = timeEndPeriod(1);
+    }
+}

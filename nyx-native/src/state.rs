@@ -1,0 +1,1601 @@
+// Application State, Async Apple Music API / Artwork Decoder, Monotonic 240Hz Playhead,
+// and Persistent Settings for Nyx Native.
+
+#![allow(dead_code)]
+
+use crate::am_agent::{self, AgentTrack, NativePlaybackSnapshot};
+use crate::am_api::{self, LyricLine, TimedWord};
+use crate::art_cache;
+use crate::discord_rpc::{DiscordActivityPayload, DiscordRpcState, DEFAULT_DISCORD_APP_ID};
+use crate::physics::{AnimTrack, EaseKind, RectF, Spring1D, SPRING_LYRIC_BLUR, SPRING_LYRIC_FOCUS, SPRING_LYRIC_SCROLL, SPRING_PAGE_SCROLL, SPRING_PRESS_IN, SPRING_PRESS_OUT};
+use crate::settings::{self, GpuiSettings};
+use crate::win_audio::{self, AudioDeviceInfo};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveView {
+    Home,
+    Discover,
+    Search,
+    Recent,
+    Songs,
+    Albums,
+    Detail,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImmersiveTab {
+    Lyrics,
+    Queue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputField {
+    None,
+    Search,
+    DisplayName,
+    AvatarUrl,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragTarget {
+    None,
+    DockSeek,
+    DockVol,
+    CinemaSeek,
+    CinemaVol,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlightTarget {
+    ImmersiveCover,
+    DockCover,
+    CinemaCover,
+    DetailHero,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArtworkFlight {
+    pub from_rect: RectF,
+    pub from_radius: f32,
+    pub to_radius: f32,
+    pub artwork_url: String,
+    pub target: FlightTarget,
+    pub track: AnimTrack,
+}
+
+#[derive(Clone, Debug)]
+pub struct CollectionCard {
+    pub id: String,
+    pub col_type: String,
+    pub name: String,
+    pub subtitle: String,
+    pub artwork: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShelfData {
+    pub title: String,
+    pub items: Vec<CollectionCard>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CollectionDetail {
+    pub id: String,
+    pub col_type: String,
+    pub name: String,
+    pub subtitle: String,
+    pub artwork: String,
+    pub tracks: Vec<AgentTrack>,
+}
+
+pub struct DecodedArt {
+    pub url: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+pub enum UiMsg {
+    HomeLoaded {
+        shelves: Vec<ShelfData>,
+        top_albums: Vec<CollectionCard>,
+        top_playlists: Vec<CollectionCard>,
+        top_songs: Vec<AgentTrack>,
+    },
+    LibraryLoaded {
+        playlists: Vec<CollectionCard>,
+        albums: Vec<CollectionCard>,
+        songs: Vec<AgentTrack>,
+        recent: Vec<AgentTrack>,
+    },
+    SearchLoaded {
+        term: String,
+        songs: Vec<AgentTrack>,
+        albums: Vec<CollectionCard>,
+        playlists: Vec<CollectionCard>,
+    },
+    DetailLoaded(CollectionDetail),
+    LyricsLoaded {
+        song_id: String,
+        lines: Vec<LyricLine>,
+    },
+    SongRatingLoaded {
+        song_id: String,
+        loved: bool,
+    },
+    ArtDecoded(DecodedArt),
+    Toast {
+        text: String,
+        is_error: bool,
+    },
+}
+
+fn parse_card(v: &Value, default_type: &str) -> Option<CollectionCard> {
+    let id = v.get("id").and_then(Value::as_str)?.to_string();
+    let name = v.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+    if id.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some(CollectionCard {
+        id,
+        col_type: v
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or(default_type)
+            .to_string(),
+        name,
+        subtitle: v
+            .get("subtitle")
+            .or_else(|| v.get("artist"))
+            .or_else(|| v.get("curator"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        artwork: v
+            .get("artwork")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+fn parse_track(v: &Value) -> Option<AgentTrack> {
+    let id = v.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    let title = v
+        .get("title")
+        .or_else(|| v.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let art = v
+        .get("artwork")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let art_sm = v
+        .get("artworkSmall")
+        .and_then(Value::as_str)
+        .unwrap_or(&art)
+        .to_string();
+    Some(AgentTrack {
+        id: id.clone(),
+        catalog_id: v
+            .get("catalogId")
+            .and_then(Value::as_str)
+            .unwrap_or(&id)
+            .to_string(),
+        title,
+        artist: v
+            .get("artist")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        album: v
+            .get("album")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        artwork: art,
+        artwork_small: art_sm,
+        bg_color: v
+            .get("bgColor")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        duration_ms: v
+            .get("durationMs")
+            .or_else(|| v.get("durationMillis"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        kind: v
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("songs")
+            .to_string(),
+        audio_traits: v
+            .get("audioTraits")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
+
+pub fn format_time(sec: f64) -> String {
+    let s = sec.max(0.0).floor() as u64;
+    let m = s / 60;
+    let rem = s % 60;
+    format!("{m}:{rem:02}")
+}
+
+pub fn format_ms(ms: u64) -> String {
+    format_time((ms as f64) / 1000.0)
+}
+
+fn rgb_u32_to_f32(c: u32) -> [f32; 3] {
+    [
+        ((c >> 16) & 0xff) as f32 / 255.0,
+        ((c >> 8) & 0xff) as f32 / 255.0,
+        (c & 0xff) as f32 / 255.0,
+    ]
+}
+
+pub fn rgb_f32_to_u32(c: [f32; 3]) -> u32 {
+    let r = (c[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+    (r << 16) | (g << 8) | b
+}
+
+pub struct AppState {
+    pub rt: tokio::runtime::Handle,
+    pub rpc: Arc<DiscordRpcState>,
+    pub tx: Sender<UiMsg>,
+    pub rx: Receiver<UiMsg>,
+
+    pub settings: GpuiSettings,
+    pub active_view: ActiveView,
+    pub nav_history: Vec<ActiveView>,
+    pub focused_input: InputField,
+    pub search_query: String,
+    pub display_name_input: String,
+    pub avatar_url_input: String,
+    pub audio_device: AudioDeviceInfo,
+    pub loading_text: Option<String>,
+
+    // Content data
+    pub shelves: Vec<ShelfData>,
+    pub top_albums: Vec<CollectionCard>,
+    pub top_playlists: Vec<CollectionCard>,
+    pub top_songs: Vec<AgentTrack>,
+    pub playlists: Vec<CollectionCard>,
+    pub lib_albums: Vec<CollectionCard>,
+    pub lib_songs: Vec<AgentTrack>,
+    pub recent_tracks: Vec<AgentTrack>,
+    pub search_term_shown: String,
+    pub search_songs: Vec<AgentTrack>,
+    pub search_albums: Vec<CollectionCard>,
+    pub search_playlists: Vec<CollectionCard>,
+    pub detail: Option<CollectionDetail>,
+
+    // Playback & Monotonic 240Hz Clock
+    pub snap: NativePlaybackSnapshot,
+    pub snap_synced_at: Instant,
+    pub last_agent_pos_sec: f64,
+    pub last_poll_at: Instant,
+    pub scrub_preview_sec: Option<f64>,
+    pub seek_hold_until: Option<Instant>,
+    pub last_vol_ipc_at: Instant,
+    pub loved_song_id: String,
+    pub is_loved: bool,
+    pub pre_mute_volume: f64,
+    pub show_remaining_time: bool,
+
+    // Immersive / Cinema / Lyrics state
+    pub immersive_open: bool,
+    pub cinema_mode: bool,
+    pub cinema_right_collapsed: bool,
+    pub immersive_tab: ImmersiveTab,
+    pub lyrics_song_id: String,
+    pub lyrics_lines: Vec<LyricLine>,
+    pub lyrics_loading: bool,
+    pub lyric_focus_springs: Vec<Spring1D>,
+    pub lyric_blur_springs: Vec<Spring1D>,
+    pub lyrics_scroll_spring: Spring1D,
+    pub lyrics_scroll_initialized: bool,
+    pub manual_lyrics_scroll_until: Option<Instant>,
+    pub hovered_lyric_idx: Option<usize>,
+
+    // Page & Sidebar scrolling (smooth 240Hz Spring1D!)
+    pub page_scroll: Spring1D,
+    pub page_scroll_max: f32,
+    pub sidebar_scroll: Spring1D,
+    pub sidebar_scroll_max: f32,
+    pub queue_scroll: Spring1D,
+    pub queue_scroll_max: f32,
+
+    // Continuity FLIP & Springs
+    pub last_frame_at: Instant,
+    pub imm_track: AnimTrack,
+    pub cinema_track: AnimTrack,
+    pub cinema_collapse_track: AnimTrack,
+    pub imm_tab_pill_track: AnimTrack,
+    pub imm_anim: f32,
+    pub cinema_anim: f32,
+    pub cinema_collapse_anim: f32,
+    pub imm_tab_pill_anim: f32,
+    pub artwork_flight: Option<ArtworkFlight>,
+    pub play_press_spring: Spring1D,
+    pub play_pressed: bool,
+    pub fluid_phase: f32,
+
+    // Smooth Dynamic Jewel Accent
+    pub accent_ink_cur: [f32; 3],
+    pub accent_solid_cur: [f32; 3],
+    pub orb2_cur: [f32; 3],
+
+    // Cached layout rects for FLIP & sliders
+    pub rect_dock_cover: Option<RectF>,
+    pub rect_imm_cover: Option<RectF>,
+    pub rect_cin_cover: Option<RectF>,
+    pub rect_detail_hero: Option<RectF>,
+    pub rect_dock_seek: Option<RectF>,
+    pub rect_dock_vol: Option<RectF>,
+    pub rect_cin_seek: Option<RectF>,
+    pub rect_cin_vol: Option<RectF>,
+    pub card_rects: HashMap<String, RectF>,
+
+    // Pointer interaction
+    pub mouse_x: f32,
+    pub mouse_y: f32,
+    pub drag_target: DragTarget,
+
+    // Async Artwork Decode Deduplication
+    pub art_decode_requested: HashSet<String>,
+    pub pending_gpu_art: Vec<DecodedArt>,
+    pub clear_blur_lyrics_flag: bool,
+
+    // Discord RPC dedupe
+    last_rpc_key: String,
+    last_rpc_pos: f64,
+    last_rpc_at: Option<Instant>,
+
+    // Toast
+    pub toast: Option<(String, bool, Instant, Instant)>,
+}
+
+impl AppState {
+    pub fn new(rt: tokio::runtime::Handle, rpc: Arc<DiscordRpcState>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let snap = am_agent::get_snapshot();
+        let init_pos = snap.position_sec;
+        let loaded_settings = settings::load_settings();
+        let init_name = loaded_settings.display_name.clone();
+        let init_avatar = loaded_settings.avatar_url.clone();
+        let audio_device = win_audio::get_default_output_device();
+        let def_ink = if loaded_settings.light_theme {
+            0x4338ca
+        } else {
+            0x818cf8
+        };
+        let def_solid = 0x4f46e5;
+        let now = Instant::now();
+
+        let state = Self {
+            rt,
+            rpc,
+            tx,
+            rx,
+            settings: loaded_settings,
+            active_view: ActiveView::Home,
+            nav_history: Vec::new(),
+            focused_input: InputField::None,
+            search_query: String::new(),
+            display_name_input: init_name,
+            avatar_url_input: init_avatar,
+            audio_device,
+            loading_text: Some("正在從 Apple Music 同步曲庫…".to_string()),
+            shelves: Vec::new(),
+            top_albums: Vec::new(),
+            top_playlists: Vec::new(),
+            top_songs: Vec::new(),
+            playlists: Vec::new(),
+            lib_albums: Vec::new(),
+            lib_songs: Vec::new(),
+            recent_tracks: Vec::new(),
+            search_term_shown: String::new(),
+            search_songs: Vec::new(),
+            search_albums: Vec::new(),
+            search_playlists: Vec::new(),
+            detail: None,
+            snap,
+            snap_synced_at: now,
+            last_agent_pos_sec: init_pos,
+            last_poll_at: now - Duration::from_secs(1),
+            scrub_preview_sec: None,
+            seek_hold_until: None,
+            last_vol_ipc_at: now - Duration::from_secs(1),
+            loved_song_id: String::new(),
+            is_loved: false,
+            pre_mute_volume: 0.7,
+            show_remaining_time: true,
+            immersive_open: false,
+            cinema_mode: false,
+            cinema_right_collapsed: false,
+            immersive_tab: ImmersiveTab::Lyrics,
+            lyrics_song_id: String::new(),
+            lyrics_lines: Vec::new(),
+            lyrics_loading: false,
+            lyric_focus_springs: Vec::new(),
+            lyric_blur_springs: Vec::new(),
+            lyrics_scroll_spring: Spring1D::settled(0.0),
+            lyrics_scroll_initialized: false,
+            manual_lyrics_scroll_until: None,
+            hovered_lyric_idx: None,
+            page_scroll: Spring1D::settled(0.0),
+            page_scroll_max: 0.0,
+            sidebar_scroll: Spring1D::settled(0.0),
+            sidebar_scroll_max: 0.0,
+            queue_scroll: Spring1D::settled(0.0),
+            queue_scroll_max: 0.0,
+            last_frame_at: now,
+            imm_track: AnimTrack::settled(0.0, now),
+            cinema_track: AnimTrack::settled(0.0, now),
+            cinema_collapse_track: AnimTrack::settled(0.0, now),
+            imm_tab_pill_track: AnimTrack::settled(0.0, now),
+            imm_anim: 0.0,
+            cinema_anim: 0.0,
+            cinema_collapse_anim: 0.0,
+            imm_tab_pill_anim: 0.0,
+            artwork_flight: None,
+            play_press_spring: Spring1D::settled(1.0),
+            play_pressed: false,
+            fluid_phase: 0.0,
+            accent_ink_cur: rgb_u32_to_f32(def_ink),
+            accent_solid_cur: rgb_u32_to_f32(def_solid),
+            orb2_cur: rgb_u32_to_f32(0x5c80ff),
+            rect_dock_cover: None,
+            rect_imm_cover: None,
+            rect_cin_cover: None,
+            rect_detail_hero: None,
+            rect_dock_seek: None,
+            rect_dock_vol: None,
+            rect_cin_seek: None,
+            rect_cin_vol: None,
+            card_rects: HashMap::new(),
+            mouse_x: -1.0,
+            mouse_y: -1.0,
+            drag_target: DragTarget::None,
+            art_decode_requested: HashSet::new(),
+            pending_gpu_art: Vec::new(),
+            clear_blur_lyrics_flag: false,
+            last_rpc_key: String::new(),
+            last_rpc_pos: 0.0,
+            last_rpc_at: None,
+            toast: None,
+        };
+
+        state.load_home();
+        if am_api::is_authorized() {
+            state.load_library();
+        }
+        state
+    }
+
+    pub fn smooth_position_sec(&self) -> f64 {
+        if let Some(preview) = self.scrub_preview_sec {
+            return if self.snap.duration_sec > 0.0 {
+                preview.clamp(0.0, self.snap.duration_sec)
+            } else {
+                preview.max(0.0)
+            };
+        }
+        let base = self.snap.position_sec;
+        let est = if self.snap.playing {
+            base + self.snap_synced_at.elapsed().as_secs_f64().min(1.5)
+        } else {
+            base
+        };
+        if self.snap.duration_sec > 0.0 {
+            est.clamp(0.0, self.snap.duration_sec)
+        } else {
+            est.max(0.0)
+        }
+    }
+
+    pub fn current_art_url(&self) -> String {
+        self.snap
+            .now_playing
+            .as_ref()
+            .map(|tr| {
+                if !tr.artwork.is_empty() {
+                    tr.artwork.clone()
+                } else {
+                    tr.artwork_small.clone()
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    /// Requests async background download + RGBA decode of an artwork URL or local path.
+    /// Main thread NEVER blocks on disk I/O or JPEG/PNG decoding!
+    pub fn ensure_art_loaded(&mut self, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() || self.art_decode_requested.contains(trimmed) {
+            return;
+        }
+        self.art_decode_requested.insert(trimmed.to_string());
+        let key = trimmed.to_string();
+        let tx = self.tx.clone();
+        let rt = self.rt.clone();
+        rt.spawn(async move {
+            let local_path: Option<PathBuf> = if key.starts_with("http://") || key.starts_with("https://") {
+                // Use existing disk cache via art_cache::get_or_fetch
+                let mut found = None;
+                for _ in 0..45 {
+                    if let Some(p) = art_cache::get_or_fetch(&key, &tokio::runtime::Handle::current()) {
+                        found = Some(p);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                found
+            } else {
+                let p = PathBuf::from(&key);
+                if p.exists() { Some(p) } else { None }
+            };
+
+            if let Some(path) = local_path {
+                let key_c = key.clone();
+                let decoded = tokio::task::spawn_blocking(move || {
+                    let bytes = fs::read(&path).ok()?;
+                    let img = image::load_from_memory(&bytes).ok()?;
+                    // Cap decoded texture at 512x512 for razor-sharp covers with tiny VRAM!
+                    let img = if img.width() > 512 || img.height() > 512 {
+                        img.thumbnail(512, 512)
+                    } else {
+                        img
+                    };
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    Some(DecodedArt {
+                        url: key_c,
+                        width: w,
+                        height: h,
+                        rgba: rgba.into_raw(),
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(d) = decoded {
+                    let _ = tx.send(UiMsg::ArtDecoded(d));
+                }
+            }
+        });
+    }
+
+    pub fn target_palette(&self) -> (u32, u32, u32) {
+        let def_ink = if self.settings.light_theme {
+            0x4338ca
+        } else {
+            0x818cf8
+        };
+        let def_solid = 0x4f46e5;
+        let def_orb2 = 0x5c80ff;
+
+        if !self.settings.dynamic_accent {
+            return (def_ink, def_solid, def_orb2);
+        }
+        let Some(ref tr) = self.snap.now_playing else {
+            return (def_ink, def_solid, def_orb2);
+        };
+        let is_light = self.settings.light_theme;
+        let u_small = if !tr.artwork_small.is_empty() {
+            tr.artwork_small.as_str()
+        } else {
+            tr.artwork.as_str()
+        };
+        let pal = art_cache::get_palette(u_small).or_else(|| art_cache::get_palette(&tr.artwork));
+        let primary = art_cache::parse_hex_rgb(&tr.bg_color)
+            .and_then(|rgb| art_cache::boost_and_tune_accent(rgb, is_light))
+            .or_else(|| pal.and_then(|(p1, _)| art_cache::boost_and_tune_accent(p1, is_light)));
+        let orb2 = pal
+            .and_then(|(_, p2)| art_cache::boost_and_tune_accent(p2, is_light))
+            .map(|(ink, _)| ink)
+            .unwrap_or(def_orb2);
+        if let Some((ink, solid)) = primary {
+            (ink, solid, orb2)
+        } else {
+            (def_ink, def_solid, orb2)
+        }
+    }
+
+    pub fn current_active_lyric_idx(&self) -> Option<usize> {
+        if self.lyrics_lines.is_empty() {
+            return None;
+        }
+        let pos_ms = (self.smooth_position_sec() * 1000.0) as i64 + 140;
+        let mut active = None;
+        for (i, line) in self.lyrics_lines.iter().enumerate() {
+            if let Some(st) = line.start {
+                if pos_ms >= st {
+                    active = Some(i);
+                } else {
+                    break;
+                }
+            }
+        }
+        active
+    }
+
+    /// Polls async UI messages & `AMPLibraryAgent` COM snapshot (every 60ms) with
+    /// monotonic drift-corrected playhead clock. Returns true if visual redraw is needed.
+    pub fn poll_updates(&mut self) -> bool {
+        let mut dirty = false;
+        while let Ok(msg) = self.rx.try_recv() {
+            dirty = true;
+            match msg {
+                UiMsg::HomeLoaded {
+                    shelves,
+                    top_albums,
+                    top_playlists,
+                    top_songs,
+                } => {
+                    self.shelves = shelves;
+                    self.top_albums = top_albums;
+                    self.top_playlists = top_playlists;
+                    self.top_songs = top_songs;
+                    self.loading_text = None;
+                }
+                UiMsg::LibraryLoaded {
+                    playlists,
+                    albums,
+                    songs,
+                    recent,
+                } => {
+                    self.playlists = playlists;
+                    self.lib_albums = albums;
+                    self.lib_songs = songs;
+                    self.recent_tracks = recent;
+                }
+                UiMsg::SearchLoaded {
+                    term,
+                    songs,
+                    albums,
+                    playlists,
+                } => {
+                    self.search_term_shown = term;
+                    self.search_songs = songs;
+                    self.search_albums = albums;
+                    self.search_playlists = playlists;
+                    self.loading_text = None;
+                }
+                UiMsg::DetailLoaded(detail) => {
+                    let same = self.active_view == ActiveView::Detail
+                        && self.detail.as_ref().is_some_and(|d| d.id == detail.id);
+                    self.detail = Some(detail);
+                    if !same {
+                        self.navigate_to(ActiveView::Detail);
+                    }
+                    self.loading_text = None;
+                }
+                UiMsg::LyricsLoaded { song_id, lines } => {
+                    if song_id == self.lyrics_song_id {
+                        self.lyric_focus_springs = vec![Spring1D::settled(0.0); lines.len()];
+                        self.lyric_blur_springs = vec![Spring1D::settled(2.2); lines.len()];
+                        self.lyrics_scroll_spring.snap(0.0);
+                        self.lyrics_scroll_initialized = false;
+                        self.hovered_lyric_idx = None;
+                        self.lyrics_lines = lines;
+                        self.lyrics_loading = false;
+                        self.clear_blur_lyrics_flag = true;
+                    }
+                }
+                UiMsg::SongRatingLoaded { song_id, loved } => {
+                    if song_id == self.loved_song_id {
+                        self.is_loved = loved;
+                    }
+                }
+                UiMsg::ArtDecoded(d) => {
+                    self.pending_gpu_art.push(d);
+                }
+                UiMsg::Toast { text, is_error } => {
+                    let now = Instant::now();
+                    if is_error {
+                        self.loading_text = None;
+                    }
+                    self.toast = Some((text, is_error, now, now + Duration::from_secs(4)));
+                }
+            }
+        }
+
+        let now = Instant::now();
+        if let Some((_, _, _, until)) = self.toast {
+            if now >= until {
+                self.toast = None;
+                dirty = true;
+            }
+        }
+
+        if now.duration_since(self.last_poll_at) >= Duration::from_millis(60) {
+            self.last_poll_at = now;
+            let fresh = am_agent::get_snapshot();
+            let prev_id = self
+                .snap
+                .now_playing
+                .as_ref()
+                .map(|t| t.effective_id().to_string())
+                .unwrap_or_default();
+            let next_id = fresh
+                .now_playing
+                .as_ref()
+                .map(|t| t.effective_id().to_string())
+                .unwrap_or_default();
+
+            let est_pos = self.smooth_position_sec();
+            let track_changed = prev_id != next_id;
+            let state_changed = fresh.connected != self.snap.connected
+                || fresh.playing != self.snap.playing
+                || fresh.shuffle_mode != self.snap.shuffle_mode
+                || fresh.repeat_mode != self.snap.repeat_mode
+                || fresh.audio_format != self.snap.audio_format
+                || track_changed
+                || fresh.queue.len() != self.snap.queue.len();
+            let dragging_seek = matches!(self.drag_target, DragTarget::DockSeek | DragTarget::CinemaSeek);
+            let dragging_vol = matches!(self.drag_target, DragTarget::DockVol | DragTarget::CinemaVol);
+            let in_seek_hold = self.seek_hold_until.is_some_and(|until| now < until);
+            let vol_changed = !dragging_vol && (fresh.volume - self.snap.volume).abs() > 0.01;
+            let agent_pos_moved = (fresh.position_sec - self.last_agent_pos_sec).abs() > 0.005;
+
+            if state_changed || vol_changed || agent_pos_moved {
+                let keep_vol = self.snap.volume;
+                let keep_pos = self.snap.position_sec;
+                let keep_synced = self.snap_synced_at;
+                let agent_pos = fresh.position_sec;
+                self.snap = fresh;
+                if dragging_vol {
+                    self.snap.volume = keep_vol;
+                }
+                if dragging_seek || (in_seek_hold && !track_changed) {
+                    self.snap.position_sec = keep_pos;
+                    self.snap_synced_at = keep_synced;
+                } else if track_changed || state_changed {
+                    self.snap_synced_at = now;
+                    self.last_agent_pos_sec = agent_pos;
+                } else if agent_pos_moved {
+                    self.last_agent_pos_sec = agent_pos;
+                    if self.snap.playing {
+                        let drift = agent_pos - est_pos;
+                        if drift.abs() > 0.45 {
+                            self.snap.position_sec = agent_pos;
+                            self.snap_synced_at = now;
+                        } else if drift > 0.0 {
+                            self.snap.position_sec = est_pos + drift * 0.35;
+                            self.snap_synced_at = now;
+                        } else if drift < -0.18 {
+                            self.snap.position_sec = est_pos + drift * 0.12;
+                            self.snap_synced_at = now;
+                        } else {
+                            self.snap.position_sec = est_pos;
+                            self.snap_synced_at = now;
+                        }
+                    } else {
+                        self.snap.position_sec = agent_pos;
+                        self.snap_synced_at = now;
+                    }
+                } else {
+                    self.snap.position_sec = keep_pos;
+                    self.snap_synced_at = keep_synced;
+                }
+                dirty = true;
+            }
+
+            if !next_id.is_empty() && next_id != self.lyrics_song_id {
+                let cat_id = self
+                    .snap
+                    .now_playing
+                    .as_ref()
+                    .map(|t| {
+                        if !t.catalog_id.is_empty() {
+                            t.catalog_id.clone()
+                        } else {
+                            t.id.clone()
+                        }
+                    })
+                    .unwrap_or_default();
+                self.fetch_lyrics(next_id.clone(), cat_id.clone());
+                self.fetch_song_rating(next_id, cat_id);
+                dirty = true;
+            }
+
+            self.sync_discord_rpc(false);
+        }
+
+        dirty
+    }
+
+    /// Advances all 240Hz springs, Continuity FLIP tracks, dynamic colors, and scroll physics.
+    /// Returns `true` if another VSync frame should be rendered immediately (0% idle CPU when false!).
+    pub fn step_animations(&mut self) -> bool {
+        let now = Instant::now();
+        let raw_dt = now.duration_since(self.last_frame_at).as_secs_f32();
+        let dt = if raw_dt < 0.0005 {
+            0.0
+        } else {
+            self.last_frame_at = now;
+            raw_dt.min(0.033)
+        };
+
+        let mut active = false;
+
+        self.imm_anim = self.imm_track.sample(now);
+        if self.imm_track.is_active(now) {
+            active = true;
+        }
+        self.cinema_anim = self.cinema_track.sample(now);
+        if self.cinema_track.is_active(now) {
+            active = true;
+        }
+        self.cinema_collapse_anim = self.cinema_collapse_track.sample(now);
+        if self.cinema_collapse_track.is_active(now) {
+            active = true;
+        }
+        self.imm_tab_pill_anim = self.imm_tab_pill_track.sample(now);
+        if self.imm_tab_pill_track.is_active(now) {
+            active = true;
+        }
+        if let Some(ref f) = self.artwork_flight {
+            if f.track.is_active(now) {
+                active = true;
+            } else {
+                self.artwork_flight = None;
+            }
+        }
+
+        // Smooth dynamic jewel accent lerp
+        let (ink_u32, solid_u32, orb2_u32) = self.target_palette();
+        let ink_t = rgb_u32_to_f32(ink_u32);
+        let solid_t = rgb_u32_to_f32(solid_u32);
+        let orb2_t = rgb_u32_to_f32(orb2_u32);
+        let c_step = 1.0 - (-6.5 * dt).exp();
+        for i in 0..3 {
+            if (self.accent_ink_cur[i] - ink_t[i]).abs() > 0.002 {
+                self.accent_ink_cur[i] += (ink_t[i] - self.accent_ink_cur[i]) * c_step;
+                active = true;
+            } else {
+                self.accent_ink_cur[i] = ink_t[i];
+            }
+            if (self.accent_solid_cur[i] - solid_t[i]).abs() > 0.002 {
+                self.accent_solid_cur[i] += (solid_t[i] - self.accent_solid_cur[i]) * c_step;
+                active = true;
+            } else {
+                self.accent_solid_cur[i] = solid_t[i];
+            }
+            if (self.orb2_cur[i] - orb2_t[i]).abs() > 0.002 {
+                self.orb2_cur[i] += (orb2_t[i] - self.orb2_cur[i]) * c_step;
+                active = true;
+            } else {
+                self.orb2_cur[i] = orb2_t[i];
+            }
+        }
+
+        // Living FP16 aurora phase + smooth 240Hz playback clock
+        if self.snap.playing {
+            if self.settings.ambient_glow && self.settings.fluid_motion {
+                self.fluid_phase = (self.fluid_phase + dt * 0.42) % (std::f32::consts::TAU * 8.0);
+            }
+            active = true;
+        }
+
+        // Smooth 240Hz wheel scroll springs
+        if self.page_scroll.step(dt, SPRING_PAGE_SCROLL, 0.25, 1.0) {
+            active = true;
+        }
+        if self.sidebar_scroll.step(dt, SPRING_PAGE_SCROLL, 0.25, 1.0) {
+            active = true;
+        }
+        if self.queue_scroll.step(dt, SPRING_PAGE_SCROLL, 0.25, 1.0) {
+            active = true;
+        }
+
+        // Tactile Play/Pause press spring
+        self.play_press_spring
+            .set_target(if self.play_pressed { 0.92 } else { 1.0 });
+        let pp = if self.play_pressed {
+            SPRING_PRESS_IN
+        } else {
+            SPRING_PRESS_OUT
+        };
+        if self.play_press_spring.step(dt, pp, 0.001, 0.005) {
+            active = true;
+        }
+
+        // AM-Light second-order Spring1D per-line lyrics focus & true Gaussian blur springs
+        if (self.imm_anim > 0.05 || self.cinema_anim > 0.05) && !self.lyrics_lines.is_empty() {
+            let n = self.lyrics_lines.len();
+            if self.lyric_focus_springs.len() != n {
+                self.lyric_focus_springs = vec![Spring1D::settled(0.0); n];
+                self.lyric_blur_springs = vec![Spring1D::settled(2.2); n];
+            }
+            let active_idx = self.current_active_lyric_idx();
+            let hov = self.hovered_lyric_idx;
+            for i in 0..n {
+                let is_act = active_idx == Some(i);
+                let is_hov = hov == Some(i);
+                let dist = active_idx.map(|a| a.abs_diff(i)).unwrap_or(99);
+                self.lyric_focus_springs[i].set_target(if is_act { 1.0 } else { 0.0 });
+                let t_blur = if is_act || is_hov {
+                    0.0
+                } else {
+                    match dist {
+                        1 => 1.5,
+                        2 => 2.5,
+                        3 => 3.5,
+                        _ => 4.5,
+                    }
+                };
+                self.lyric_blur_springs[i].set_target(t_blur);
+                if self.lyric_focus_springs[i].step(dt, SPRING_LYRIC_FOCUS, 0.002, 0.01) {
+                    active = true;
+                }
+                if self.lyric_blur_springs[i].step(dt, SPRING_LYRIC_BLUR, 0.02, 0.05) {
+                    active = true;
+                }
+            }
+            if self.lyrics_scroll_spring.step(dt, SPRING_LYRIC_SCROLL, 0.25, 1.0) {
+                active = true;
+            }
+        }
+
+        if let Some((_, _, started, until)) = self.toast {
+            if now.duration_since(started).as_secs_f32() < 0.35
+                || until.saturating_duration_since(now).as_secs_f32() < 0.35
+            {
+                active = true;
+            }
+        }
+
+        active
+    }
+
+    // ---- Navigation & Continuity Transitions ----
+
+    pub fn navigate_to(&mut self, view: ActiveView) {
+        if self.active_view != view {
+            self.nav_history.push(self.active_view);
+            if self.nav_history.len() > 24 {
+                self.nav_history.remove(0);
+            }
+            self.active_view = view;
+            self.page_scroll.snap(0.0);
+        }
+        if self.immersive_open || self.cinema_mode {
+            self.set_immersive(false);
+        }
+        self.focused_input = InputField::None;
+    }
+
+    pub fn navigate_back(&mut self) {
+        if let Some(prev) = self.nav_history.pop() {
+            self.active_view = prev;
+            self.page_scroll.snap(0.0);
+        }
+    }
+
+    pub fn set_immersive(&mut self, open: bool) {
+        let now = Instant::now();
+        if open == self.immersive_open && !self.cinema_mode {
+            return;
+        }
+        let art_url = self.current_art_url();
+        if open {
+            if let Some(from) = self.rect_dock_cover {
+                self.artwork_flight = Some(ArtworkFlight {
+                    from_rect: from,
+                    from_radius: 9.0,
+                    to_radius: 18.0,
+                    artwork_url: art_url,
+                    target: FlightTarget::ImmersiveCover,
+                    track: {
+                        let mut t = AnimTrack::settled(0.0, now);
+                        t.set_target(1.0, 0.44, EaseKind::NyxSpring, now);
+                        t
+                    },
+                });
+            }
+            self.immersive_open = true;
+            self.cinema_mode = false;
+            self.imm_track.set_target(1.0, 0.42, EaseKind::NyxSpring, now);
+            self.cinema_track.set_target(0.0, 0.38, EaseKind::NyxSpring, now);
+        } else {
+            let from = if self.cinema_mode {
+                self.rect_cin_cover.or(self.rect_imm_cover)
+            } else {
+                self.rect_imm_cover
+            };
+            if let Some(fr) = from {
+                self.artwork_flight = Some(ArtworkFlight {
+                    from_rect: fr,
+                    from_radius: if self.cinema_mode { 16.0 } else { 18.0 },
+                    to_radius: 9.0,
+                    artwork_url: art_url,
+                    target: FlightTarget::DockCover,
+                    track: {
+                        let mut t = AnimTrack::settled(0.0, now);
+                        t.set_target(1.0, 0.42, EaseKind::NyxSpring, now);
+                        t
+                    },
+                });
+            }
+            self.immersive_open = false;
+            self.cinema_mode = false;
+            self.imm_track.set_target(0.0, 0.38, EaseKind::NyxSpring, now);
+            self.cinema_track.set_target(0.0, 0.38, EaseKind::NyxSpring, now);
+        }
+    }
+
+    pub fn set_cinema(&mut self, open: bool) {
+        let now = Instant::now();
+        if open == self.cinema_mode {
+            return;
+        }
+        let art_url = self.current_art_url();
+        if open {
+            let from = self.rect_imm_cover.or(self.rect_dock_cover);
+            if let Some(fr) = from {
+                self.artwork_flight = Some(ArtworkFlight {
+                    from_rect: fr,
+                    from_radius: if self.immersive_open { 18.0 } else { 9.0 },
+                    to_radius: 16.0,
+                    artwork_url: art_url,
+                    target: FlightTarget::CinemaCover,
+                    track: {
+                        let mut t = AnimTrack::settled(0.0, now);
+                        t.set_target(1.0, 0.48, EaseKind::NyxSpring, now);
+                        t
+                    },
+                });
+            }
+            self.immersive_open = true;
+            self.cinema_mode = true;
+            self.imm_track.set_target(1.0, 0.36, EaseKind::NyxSpring, now);
+            self.cinema_track.set_target(1.0, 0.46, EaseKind::NyxSpring, now);
+            self.audio_device = win_audio::get_default_output_device();
+        } else {
+            if let Some(fr) = self.rect_cin_cover {
+                self.artwork_flight = Some(ArtworkFlight {
+                    from_rect: fr,
+                    from_radius: 16.0,
+                    to_radius: 18.0,
+                    artwork_url: art_url,
+                    target: FlightTarget::ImmersiveCover,
+                    track: {
+                        let mut t = AnimTrack::settled(0.0, now);
+                        t.set_target(1.0, 0.44, EaseKind::NyxSpring, now);
+                        t
+                    },
+                });
+            }
+            self.cinema_mode = false;
+            self.cinema_track.set_target(0.0, 0.42, EaseKind::NyxSpring, now);
+        }
+    }
+
+    pub fn set_immersive_tab(&mut self, tab: ImmersiveTab) {
+        let now = Instant::now();
+        self.immersive_tab = tab;
+        let target = if tab == ImmersiveTab::Queue { 1.0 } else { 0.0 };
+        self.imm_tab_pill_track
+            .set_target(target, 0.36, EaseKind::PillSpring, now);
+    }
+
+    pub fn toggle_cinema_panel(&mut self, tab: ImmersiveTab) {
+        let now = Instant::now();
+        if !self.cinema_right_collapsed && self.immersive_tab == tab {
+            self.cinema_right_collapsed = true;
+            self.cinema_collapse_track
+                .set_target(1.0, 0.44, EaseKind::NyxSpring, now);
+        } else {
+            self.set_immersive_tab(tab);
+            if self.cinema_right_collapsed {
+                self.cinema_right_collapsed = false;
+                self.cinema_collapse_track
+                    .set_target(0.0, 0.44, EaseKind::NyxSpring, now);
+            }
+        }
+    }
+
+    // ---- Sliders (SetCapture 240Hz Dragging) ----
+
+    pub fn apply_slider_x(&mut self, target: DragTarget, mouse_x: f32) {
+        let rect = match target {
+            DragTarget::DockSeek => self.rect_dock_seek,
+            DragTarget::DockVol => self.rect_dock_vol,
+            DragTarget::CinemaSeek => self.rect_cin_seek,
+            DragTarget::CinemaVol => self.rect_cin_vol,
+            DragTarget::None => None,
+        };
+        let Some(r) = rect else { return; };
+        if r.w <= 1.0 {
+            return;
+        }
+        let frac = ((mouse_x - r.x) / r.w).clamp(0.0, 1.0) as f64;
+        match target {
+            DragTarget::DockSeek | DragTarget::CinemaSeek => {
+                if self.snap.duration_sec > 0.0 {
+                    self.scrub_preview_sec = Some(self.snap.duration_sec * frac);
+                    self.manual_lyrics_scroll_until = None;
+                }
+            }
+            DragTarget::DockVol | DragTarget::CinemaVol => {
+                self.snap.volume = frac;
+                let now = Instant::now();
+                if now.duration_since(self.last_vol_ipc_at) >= Duration::from_millis(35) {
+                    self.last_vol_ipc_at = now;
+                    self.send_control("volume", Some(frac));
+                }
+            }
+            DragTarget::None => {}
+        }
+    }
+
+    pub fn finish_drag(&mut self) {
+        let target = self.drag_target;
+        self.drag_target = DragTarget::None;
+        match target {
+            DragTarget::DockSeek | DragTarget::CinemaSeek => {
+                if let Some(sec) = self.scrub_preview_sec.take() {
+                    let now = Instant::now();
+                    self.manual_lyrics_scroll_until = None;
+                    self.snap.position_sec = sec;
+                    self.snap_synced_at = now;
+                    self.last_agent_pos_sec = sec;
+                    self.seek_hold_until = Some(now + Duration::from_millis(450));
+                    self.send_control("seek", Some(sec));
+                }
+            }
+            DragTarget::DockVol | DragTarget::CinemaVol => {
+                self.last_vol_ipc_at = Instant::now();
+                self.send_control("volume", Some(self.snap.volume));
+            }
+            DragTarget::None => {}
+        }
+    }
+
+    // ---- Apple Music API & Playback Controls ----
+
+    pub fn send_control(&self, action: &str, value: Option<f64>) {
+        let act = action.to_string();
+        self.rt.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || am_agent::control(&act, value)).await;
+        });
+    }
+
+    pub fn play_tracks(&self, tracks: Vec<AgentTrack>, start_index: usize, shuffle: bool) {
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                am_agent::play_tracks(tracks, start_index, shuffle, true)
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            if let Err(e) = res {
+                let _ = tx.send(UiMsg::Toast {
+                    text: format!("播放失敗：{e}"),
+                    is_error: true,
+                });
+            }
+        });
+    }
+
+    pub fn play_collection_now(&self, col_type: String, id: String) {
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = am_api::fetch_collection_tracks(&col_type, &id, None, 5).await;
+            match res {
+                Ok((_obj, tracks)) => {
+                    if !tracks.is_empty() {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            am_agent::play_tracks(tracks, 0, false, true)
+                        })
+                        .await;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("無法播放：{e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn open_collection(&mut self, card: CollectionCard, card_key: Option<&str>) {
+        let now = Instant::now();
+        if let Some(key) = card_key {
+            if let Some(fr) = self.card_rects.get(key).copied() {
+                self.artwork_flight = Some(ArtworkFlight {
+                    from_rect: fr,
+                    from_radius: 10.0,
+                    to_radius: 16.0,
+                    artwork_url: card.artwork.clone(),
+                    target: FlightTarget::DetailHero,
+                    track: {
+                        let mut t = AnimTrack::settled(0.0, now);
+                        t.set_target(1.0, 0.42, EaseKind::NyxSpring, now);
+                        t
+                    },
+                });
+            }
+        }
+        self.detail = Some(CollectionDetail {
+            id: card.id.clone(),
+            col_type: card.col_type.clone(),
+            name: card.name.clone(),
+            subtitle: card.subtitle.clone(),
+            artwork: card.artwork.clone(),
+            tracks: Vec::new(),
+        });
+        self.navigate_to(ActiveView::Detail);
+        let tx = self.tx.clone();
+        let ctype = card.col_type;
+        let cid = card.id;
+        let fallback_name = card.name;
+        let fallback_sub = card.subtitle;
+        let fallback_art = card.artwork;
+        self.rt.spawn(async move {
+            match am_api::rpc_get_collection_detail(&json!({ "type": ctype, "id": cid })).await {
+                Ok(resp) => {
+                    let v = resp.get("detail").unwrap_or(&resp);
+                    let tracks: Vec<AgentTrack> = v
+                        .get("tracks")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(parse_track).collect())
+                        .unwrap_or_default();
+                    let detail = CollectionDetail {
+                        id: cid,
+                        col_type: ctype,
+                        name: v
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&fallback_name)
+                            .to_string(),
+                        subtitle: v
+                            .get("subtitle")
+                            .or_else(|| v.get("artist"))
+                            .or_else(|| v.get("curator"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(&fallback_sub)
+                            .to_string(),
+                        artwork: v
+                            .get("artwork")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&fallback_art)
+                            .to_string(),
+                        tracks,
+                    };
+                    let _ = tx.send(UiMsg::DetailLoaded(detail));
+                }
+                Err(e) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("載入失敗：{e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn load_home(&self) {
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let home_v = am_api::rpc_get_home(&json!({})).await.ok();
+            let mut shelves = Vec::new();
+            if let Some(ref h) = home_v {
+                if let Some(arr) = h.get("shelves").and_then(Value::as_array) {
+                    for sh in arr {
+                        let title = sh
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let items: Vec<CollectionCard> = sh
+                            .get("items")
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(|x| parse_card(x, "playlists")).collect())
+                            .unwrap_or_default();
+                        if !title.is_empty() && !items.is_empty() {
+                            shelves.push(ShelfData { title, items });
+                        }
+                    }
+                }
+            }
+            let top_albums = home_v
+                .as_ref()
+                .and_then(|d| d.get("topAlbums").and_then(Value::as_array))
+                .map(|a| a.iter().filter_map(|x| parse_card(x, "albums")).collect())
+                .unwrap_or_default();
+            let top_playlists = home_v
+                .as_ref()
+                .and_then(|d| d.get("topPlaylists").and_then(Value::as_array))
+                .map(|a| a.iter().filter_map(|x| parse_card(x, "playlists")).collect())
+                .unwrap_or_default();
+            let top_songs = home_v
+                .as_ref()
+                .and_then(|d| d.get("topSongs").and_then(Value::as_array))
+                .map(|a| a.iter().filter_map(parse_track).collect())
+                .unwrap_or_default();
+            let _ = tx.send(UiMsg::HomeLoaded {
+                shelves,
+                top_albums,
+                top_playlists,
+                top_songs,
+            });
+        });
+    }
+
+    pub fn load_library(&self) {
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let lib = am_api::rpc_get_library().await.ok();
+            let playlists = lib
+                .as_ref()
+                .and_then(|v| v.get("playlists").and_then(Value::as_array))
+                .map(|a| a.iter().filter_map(|x| parse_card(x, "library-playlists")).collect())
+                .unwrap_or_default();
+            let albums = lib
+                .as_ref()
+                .and_then(|v| v.get("albums").and_then(Value::as_array))
+                .map(|a| a.iter().filter_map(|x| parse_card(x, "library-albums")).collect())
+                .unwrap_or_default();
+            let songs = lib
+                .as_ref()
+                .and_then(|v| v.get("songs").and_then(Value::as_array))
+                .map(|a| a.iter().filter_map(parse_track).collect())
+                .unwrap_or_default();
+            let recent = lib
+                .as_ref()
+                .and_then(|v| v.get("recentTracks").and_then(Value::as_array))
+                .map(|a| a.iter().filter_map(parse_track).collect())
+                .unwrap_or_default();
+            let _ = tx.send(UiMsg::LibraryLoaded {
+                playlists,
+                albums,
+                songs,
+                recent,
+            });
+        });
+    }
+
+    pub fn run_search(&mut self) {
+        let term = self.search_query.trim().to_string();
+        if term.is_empty() {
+            return;
+        }
+        self.navigate_to(ActiveView::Search);
+        self.loading_text = Some(format!("搜尋「{term}」…"));
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match am_api::rpc_search(&json!({ "term": term })).await {
+                Ok(v) => {
+                    let songs = v
+                        .get("songs")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(parse_track).collect())
+                        .unwrap_or_default();
+                    let albums = v
+                        .get("albums")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(|x| parse_card(x, "albums")).collect())
+                        .unwrap_or_default();
+                    let playlists = v
+                        .get("playlists")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(|x| parse_card(x, "playlists")).collect())
+                        .unwrap_or_default();
+                    let _ = tx.send(UiMsg::SearchLoaded {
+                        term,
+                        songs,
+                        albums,
+                        playlists,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("搜尋失敗：{e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn fetch_lyrics(&mut self, song_id: String, catalog_id: String) {
+        self.lyrics_song_id = song_id.clone();
+        self.lyrics_lines.clear();
+        self.lyric_focus_springs.clear();
+        self.lyric_blur_springs.clear();
+        self.lyrics_scroll_spring.snap(0.0);
+        self.lyrics_scroll_initialized = false;
+        self.hovered_lyric_idx = None;
+        self.lyrics_loading = true;
+        self.clear_blur_lyrics_flag = true;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let lines = match am_api::rpc_get_lyrics(&json!({ "catalogId": catalog_id })).await {
+                Ok(v) => v
+                    .get("lines")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                let parse_words = |key: &str| -> Option<Vec<TimedWord>> {
+                                    item.get(key).and_then(Value::as_array).map(|wa| {
+                                        wa.iter()
+                                            .filter_map(|w| {
+                                                Some(TimedWord {
+                                                    start: w.get("start").and_then(Value::as_i64),
+                                                    end: w.get("end").and_then(Value::as_i64),
+                                                    text: w.get("text")?.as_str()?.to_string(),
+                                                })
+                                            })
+                                            .collect()
+                                    })
+                                };
+                                Some(LyricLine {
+                                    start: item.get("start").and_then(Value::as_i64),
+                                    end: item.get("end").and_then(Value::as_i64),
+                                    text: item.get("text").and_then(Value::as_str)?.to_string(),
+                                    bg_text: item
+                                        .get("bgText")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    is_alt_voice: item
+                                        .get("isAltVoice")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                    words: parse_words("words"),
+                                    bg_words: parse_words("bgWords"),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            let _ = tx.send(UiMsg::LyricsLoaded { song_id, lines });
+        });
+    }
+
+    pub fn fetch_song_rating(&mut self, song_id: String, catalog_id: String) {
+        self.loved_song_id = song_id.clone();
+        self.is_loved = false;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if let Ok(v) = am_api::rpc_get_song_rating(&json!({ "songId": catalog_id })).await {
+                let loved = v.get("loved").and_then(Value::as_bool).unwrap_or(false);
+                let _ = tx.send(UiMsg::SongRatingLoaded { song_id, loved });
+            }
+        });
+    }
+
+    pub fn toggle_love_current(&mut self) {
+        let Some(ref tr) = self.snap.now_playing else {
+            return;
+        };
+        let cid = if !tr.catalog_id.is_empty() {
+            tr.catalog_id.clone()
+        } else {
+            tr.id.clone()
+        };
+        let next = !self.is_loved;
+        self.is_loved = next;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = am_api::rpc_set_song_rating(&json!({ "songId": cid }), next).await;
+            if let Err(e) = res {
+                let _ = tx.send(UiMsg::Toast {
+                    text: format!("更新喜愛狀態失敗：{e}"),
+                    is_error: true,
+                });
+            }
+        });
+    }
+
+    pub fn toggle_mute(&mut self) {
+        if self.snap.volume > 0.01 {
+            self.pre_mute_volume = self.snap.volume;
+            self.snap.volume = 0.0;
+            self.send_control("volume", Some(0.0));
+        } else {
+            let v = self.pre_mute_volume.max(0.35);
+            self.snap.volume = v;
+            self.send_control("volume", Some(v));
+        }
+    }
+
+    pub fn sync_discord_rpc(&mut self, force: bool) {
+        if !self.settings.discord_rpc {
+            if !self.last_rpc_key.is_empty() {
+                self.last_rpc_key.clear();
+                self.rpc.update(DiscordActivityPayload {
+                    enabled: false,
+                    client_id: DEFAULT_DISCORD_APP_ID.to_string(),
+                    playing: false,
+                    title: String::new(),
+                    artist: String::new(),
+                    album: String::new(),
+                    artwork_url: String::new(),
+                    position_sec: 0.0,
+                    duration_sec: 0.0,
+                });
+            }
+            return;
+        }
+        let Some(ref tr) = self.snap.now_playing else {
+            if !self.last_rpc_key.is_empty() {
+                self.last_rpc_key.clear();
+                self.rpc.update(DiscordActivityPayload {
+                    enabled: false,
+                    client_id: DEFAULT_DISCORD_APP_ID.to_string(),
+                    playing: false,
+                    title: String::new(),
+                    artist: String::new(),
+                    album: String::new(),
+                    artwork_url: String::new(),
+                    position_sec: 0.0,
+                    duration_sec: 0.0,
+                });
+            }
+            return;
+        };
+        let key = format!("{}|{}", tr.effective_id(), self.snap.playing);
+        let pos = self.smooth_position_sec();
+        let now = Instant::now();
+        let pos_jumped = (pos - self.last_rpc_pos).abs() > 3.0;
+        let stale = self
+            .last_rpc_at
+            .map(|t| now.duration_since(t) > Duration::from_secs(12))
+            .unwrap_or(true);
+        if !force && key == self.last_rpc_key && !pos_jumped && !stale {
+            return;
+        }
+        self.last_rpc_key = key;
+        self.last_rpc_pos = pos;
+        self.last_rpc_at = Some(now);
+        self.rpc.update(DiscordActivityPayload {
+            enabled: true,
+            client_id: DEFAULT_DISCORD_APP_ID.to_string(),
+            title: tr.title.clone(),
+            artist: tr.artist.clone(),
+            album: tr.album.clone(),
+            artwork_url: tr.artwork.clone(),
+            duration_sec: self.snap.duration_sec,
+            position_sec: pos,
+            playing: self.snap.playing,
+        });
+    }
+
+    pub fn save_settings(&self) {
+        settings::save_settings(&self.settings);
+    }
+}
