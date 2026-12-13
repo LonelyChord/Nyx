@@ -56,8 +56,8 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteFontSetBuilder1, IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -1834,6 +1834,187 @@ impl GpuEngine {
         let res = (layout, metrics.widthIncludingTrailingWhitespace, metrics.height);
         self.text_layouts.insert(key, res.clone());
         Some(res)
+    }
+
+    /// Gets or creates a cached DirectWrite `IDWriteTextLayout` matching `draw_text` parameters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_text_layout(
+        &mut self,
+        text: &str,
+        w: f32,
+        h: f32,
+        size_px: f32,
+        weight: u32,
+        wrap: bool,
+        align: DWRITE_TEXT_ALIGNMENT,
+        tabular: bool,
+    ) -> Option<IDWriteTextLayout> {
+        if text.is_empty() || w <= 1.0 || h <= 1.0 {
+            return None;
+        }
+        let w_q = w.round() as u32;
+        let h_q = h.round() as u32;
+        let s_q = (size_px * 10.0).round() as u32;
+        let flags = (wrap as u32) | ((tabular as u32) << 1) | ((align.0 as u32) << 2);
+        let key = Self::layout_cache_key(text, w_q, h_q, s_q, weight, flags);
+        if let Some((l, _, _)) = self.text_layouts.get(&key) {
+            return Some(l.clone());
+        }
+        if self.text_layouts.len() > 768 {
+            self.text_layouts.clear();
+        }
+        let fmt = self.text_format(size_px, weight, wrap, align)?;
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let l = unsafe {
+            self.dwrite
+                .CreateTextLayout(&wide, &fmt, w_q as f32, h_q as f32)
+                .ok()?
+        };
+        self.apply_latin_font_runs(&l, &wide);
+        if tabular {
+            unsafe {
+                let _ = l.SetTypography(
+                    &self.tnum_typography,
+                    DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: wide.len() as u32,
+                    },
+                );
+            }
+        }
+        self.text_layouts.insert(key, (l.clone(), 0.0, 0.0));
+        Some(l)
+    }
+
+    /// Maps a DIP pointer coordinate `(px, py)` inside `rect` to an exact UTF-16 character index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hit_test_text_point(
+        &mut self,
+        text: &str,
+        rect: RectF,
+        size_px: f32,
+        weight: u32,
+        wrap: bool,
+        align: DWRITE_TEXT_ALIGNMENT,
+        px: f32,
+        py: f32,
+    ) -> usize {
+        let Some(layout) = self.get_text_layout(text, rect.w, rect.h, size_px, weight, wrap, align, false) else {
+            return 0;
+        };
+        let mut trailing = windows::core::BOOL(0);
+        let mut inside = windows::core::BOOL(0);
+        let mut m = DWRITE_HIT_TEST_METRICS::default();
+        if unsafe {
+            layout.HitTestPoint(px - rect.x, py - rect.y, &mut trailing, &mut inside, &mut m)
+        }
+        .is_ok()
+        {
+            let pos = m.textPosition as usize + if trailing.as_bool() { m.length as usize } else { 0 };
+            let max_u16 = text.encode_utf16().count();
+            pos.min(max_u16)
+        } else {
+            0
+        }
+    }
+
+    /// Draws smooth rounded selection highlight rectangles behind UTF-16 character range `[start..end)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_selection_highlight(
+        &mut self,
+        text: &str,
+        rect: RectF,
+        size_px: f32,
+        weight: u32,
+        wrap: bool,
+        align: DWRITE_TEXT_ALIGNMENT,
+        start_u16: usize,
+        end_u16: usize,
+        color: D2D1_COLOR_F,
+    ) {
+        let lo = start_u16.min(end_u16);
+        let hi = start_u16.max(end_u16);
+        if hi <= lo {
+            return;
+        }
+        let Some(layout) = self.get_text_layout(text, rect.w, rect.h, size_px, weight, wrap, align, false) else {
+            return;
+        };
+        let mut count = 0u32;
+        unsafe {
+            let _ = layout.HitTestTextRange(
+                lo as u32,
+                (hi - lo) as u32,
+                rect.x,
+                rect.y,
+                None,
+                &mut count,
+            );
+        }
+        if count == 0 {
+            return;
+        }
+        let mut buf = vec![DWRITE_HIT_TEST_METRICS::default(); count.min(32) as usize];
+        let mut actual = 0u32;
+        if unsafe {
+            layout.HitTestTextRange(
+                lo as u32,
+                (hi - lo) as u32,
+                rect.x,
+                rect.y,
+                Some(&mut buf),
+                &mut actual,
+            )
+        }
+        .is_ok()
+        {
+            self.begin_d2d();
+            for m in buf.iter().take(actual as usize) {
+                if m.width > 0.5 && m.height > 0.5 {
+                    let hr = RectF::new(m.left - 1.5, m.top, m.width + 3.0, m.height);
+                    self.fill_squircle(hr, 4.0, color);
+                }
+            }
+        }
+    }
+
+    /// Draws a crisp vertical text caret at UTF-16 index `pos_u16` inside `rect`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_caret(
+        &mut self,
+        text: &str,
+        rect: RectF,
+        size_px: f32,
+        weight: u32,
+        wrap: bool,
+        align: DWRITE_TEXT_ALIGNMENT,
+        pos_u16: usize,
+        color: D2D1_COLOR_F,
+    ) {
+        let (cx, cy, ch) = if text.is_empty() {
+            (rect.x + 1.0, rect.y + (rect.h - size_px * 1.2) * 0.5, size_px * 1.2)
+        } else if let Some(layout) =
+            self.get_text_layout(text, rect.w, rect.h, size_px, weight, wrap, align, false)
+        {
+            let mut px = 0.0f32;
+            let mut py = 0.0f32;
+            let mut m = DWRITE_HIT_TEST_METRICS::default();
+            let max_u16 = text.encode_utf16().count();
+            let (idx, trail) = if pos_u16 >= max_u16 && max_u16 > 0 {
+                (max_u16 - 1, true)
+            } else {
+                (pos_u16.min(max_u16), false)
+            };
+            if unsafe { layout.HitTestTextPosition(idx as u32, trail, &mut px, &mut py, &mut m) }.is_ok() {
+                (rect.x + px, rect.y + py + 1.0, (m.height - 2.0).max(size_px))
+            } else {
+                (rect.x + 1.0, rect.y + (rect.h - size_px * 1.2) * 0.5, size_px * 1.2)
+            }
+        } else {
+            return;
+        };
+        let clamped_x = cx.clamp(rect.x, rect.right() - 2.0);
+        self.fill_squircle(RectF::new(clamped_x, cy, 1.6, ch), 0.8, color);
     }
 
     /// Draws an inactive lyric line with TRUE Direct2D Hardware Gaussian Blur cached as a GPU bitmap!

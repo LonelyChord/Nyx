@@ -29,6 +29,12 @@ pub struct GpuiSettings {
     pub font_family: String,
     #[serde(default = "default_english_font")]
     pub english_font: String,
+    #[serde(default = "default_anim_speed")]
+    pub anim_speed: f32,
+}
+
+fn default_anim_speed() -> f32 {
+    1.0
 }
 
 fn default_font_family() -> String {
@@ -61,6 +67,7 @@ impl Default for GpuiSettings {
             avatar_url: String::new(),
             font_family: default_font_family(),
             english_font: default_english_font(),
+            anim_speed: default_anim_speed(),
         }
     }
 }

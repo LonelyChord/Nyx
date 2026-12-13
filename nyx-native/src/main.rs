@@ -27,8 +27,8 @@ mod ui;
 
 use crate::discord_rpc::DiscordRpcState;
 use crate::gpu::GpuEngine;
-use crate::state::{AppState, DragTarget, ImmersiveTab, InputField};
-use crate::ui::{UiAction, UiFrame};
+use crate::state::{AppState, DragTarget, ImmersiveTab, InputField, TextSelection};
+use crate::ui::{SelectableText, UiAction, UiFrame};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::mem::size_of;
@@ -36,7 +36,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
@@ -46,16 +46,16 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, OpenClipboard,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
-    VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SPACE,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
@@ -64,7 +64,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
     HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND,
-    MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_ALLINPUT, SIZE_MINIMIZED,
+    IDC_IBEAM, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_ALLINPUT, SIZE_MINIMIZED,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_CAPTURECHANGED, WM_CHAR,
     WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
@@ -102,7 +102,7 @@ fn read_clipboard_text(hwnd: HWND) -> Option<String> {
         }
         let result = (|| {
             let h = GetClipboardData(CF_UNICODETEXT).ok()?;
-            let ptr = GlobalLock(windows::Win32::Foundation::HGLOBAL(h.0 as _)) as *const u16;
+            let ptr = GlobalLock(HGLOBAL(h.0 as _)) as *const u16;
             if ptr.is_null() {
                 return None;
             }
@@ -112,7 +112,7 @@ fn read_clipboard_text(hwnd: HWND) -> Option<String> {
             }
             let slice = std::slice::from_raw_parts(ptr, len);
             let s = String::from_utf16_lossy(slice);
-            let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(h.0 as _));
+            let _ = GlobalUnlock(HGLOBAL(h.0 as _));
             Some(s)
         })();
         let _ = CloseClipboard();
@@ -120,14 +120,55 @@ fn read_clipboard_text(hwnd: HWND) -> Option<String> {
     }
 }
 
+fn write_clipboard_text(hwnd: HWND, text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let byte_len = wide.len() * size_of::<u16>();
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
+            let dst = GlobalLock(hmem) as *mut u16;
+            if !dst.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                let _ = GlobalUnlock(hmem);
+                SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_ok()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+struct PendingTextSelect {
+    target: SelectableText,
+    down_x: f32,
+    down_y: f32,
+    anchor: usize,
+    deferred_action: UiAction,
+}
+
 struct WindowCtx {
     hwnd: HWND,
+    gpu: GpuEngine,
     state: AppState,
     last_frame: UiFrame,
     dpr: f32,
     dirty: bool,
     pending_resize: Option<(u32, u32)>,
     hover_hand: bool,
+    hover_ibeam: bool,
+    pending_sel: Option<PendingTextSelect>,
+    selecting_text: bool,
     tracking_leave: bool,
     should_quit: bool,
 }
@@ -253,7 +294,13 @@ unsafe extern "system" fn wnd_proc(
 
         WM_SETCURSOR => {
             if (lparam.0 & 0xffff) as u32 == HTCLIENT {
-                let cur_id = if ctx.hover_hand { IDC_HAND } else { IDC_ARROW };
+                let cur_id = if ctx.hover_hand {
+                    IDC_HAND
+                } else if ctx.hover_ibeam {
+                    IDC_IBEAM
+                } else {
+                    IDC_ARROW
+                };
                 if let Ok(cur) = LoadCursorW(None, cur_id) {
                     SetCursor(Some(cur));
                 }
@@ -320,12 +367,53 @@ unsafe extern "system" fn wnd_proc(
                 let target = ctx.state.drag_target;
                 ctx.state.apply_slider_x(target, x);
                 ctx.hover_hand = true;
+                ctx.hover_ibeam = false;
+            } else if let Some(ref pend) = ctx.pending_sel {
+                let dist = ((x - pend.down_x).powi(2) + (y - pend.down_y).powi(2)).sqrt();
+                if !ctx.selecting_text && dist >= 4.0 {
+                    ctx.selecting_text = true;
+                    ctx.state.input_all_selected = false;
+                }
+                if ctx.selecting_text {
+                    let caret = ctx.gpu.hit_test_text_point(
+                        &pend.target.text,
+                        pend.target.rect,
+                        pend.target.size_px,
+                        pend.target.weight,
+                        pend.target.wrap,
+                        pend.target.align,
+                        x,
+                        y,
+                    );
+                    ctx.state.text_selection = Some(TextSelection {
+                        id: pend.target.id,
+                        text: pend.target.text.clone(),
+                        anchor: pend.anchor,
+                        caret,
+                    });
+                    ctx.hover_hand = false;
+                    ctx.hover_ibeam = true;
+                }
             } else {
-                ctx.hover_hand = ctx
+                let sel_hit = ctx.last_frame.hit_selectable(x, y);
+                let act_hand = ctx
                     .last_frame
                     .hit_test(x, y)
                     .map(|h| h.cursor_hand)
                     .unwrap_or(false);
+                if sel_hit.is_some_and(|s| s.is_input) {
+                    ctx.hover_hand = false;
+                    ctx.hover_ibeam = true;
+                } else if act_hand {
+                    ctx.hover_hand = true;
+                    ctx.hover_ibeam = false;
+                } else if sel_hit.is_some() {
+                    ctx.hover_hand = false;
+                    ctx.hover_ibeam = true;
+                } else {
+                    ctx.hover_hand = false;
+                    ctx.hover_ibeam = false;
+                }
             }
             ctx.dirty = true;
             LRESULT(0)
@@ -337,16 +425,111 @@ unsafe extern "system" fn wnd_proc(
             ctx.state.mouse_y = -1000.0;
             ctx.state.hovered_lyric_idx = None;
             ctx.hover_hand = false;
+            ctx.hover_ibeam = false;
             ctx.dirty = true;
             LRESULT(0)
         }
 
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+        WM_LBUTTONDOWN => {
             let _ = SetFocus(Some(hwnd));
             let x = signed_x(lparam) as f32 / ctx.dpr;
             let y = signed_y(lparam) as f32 / ctx.dpr;
             ctx.state.mouse_x = x;
             ctx.state.mouse_y = y;
+            ctx.selecting_text = false;
+            ctx.pending_sel = None;
+
+            let action = ctx
+                .last_frame
+                .hit_test(x, y)
+                .map(|h| h.action.clone())
+                .unwrap_or(UiAction::None);
+
+            if let Some(sel_target) = ctx.last_frame.hit_selectable(x, y).cloned() {
+                if !sel_target.text.is_empty() && !matches!(action, UiAction::StartDrag(_)) {
+                    let anchor = ctx.gpu.hit_test_text_point(
+                        &sel_target.text,
+                        sel_target.rect,
+                        sel_target.size_px,
+                        sel_target.weight,
+                        sel_target.wrap,
+                        sel_target.align,
+                        x,
+                        y,
+                    );
+                    if matches!(action, UiAction::FocusInput(_)) {
+                        ui::handle_action(&mut ctx.state, action, x, hwnd);
+                        ctx.state.input_all_selected = false;
+                        ctx.state.text_selection = Some(TextSelection {
+                            id: sel_target.id,
+                            text: sel_target.text.clone(),
+                            anchor,
+                            caret: anchor,
+                        });
+                        ctx.pending_sel = Some(PendingTextSelect {
+                            target: sel_target,
+                            down_x: x,
+                            down_y: y,
+                            anchor,
+                            deferred_action: UiAction::None,
+                        });
+                    } else {
+                        ctx.state.text_selection = None;
+                        ctx.state.input_all_selected = false;
+                        ctx.pending_sel = Some(PendingTextSelect {
+                            target: sel_target,
+                            down_x: x,
+                            down_y: y,
+                            anchor,
+                            deferred_action: action,
+                        });
+                    }
+                    SetCapture(hwnd);
+                    ctx.dirty = true;
+                    return LRESULT(0);
+                }
+            }
+
+            ctx.state.text_selection = None;
+            ctx.state.input_all_selected = false;
+            ui::handle_action(&mut ctx.state, action, x, hwnd);
+            ctx.dirty = true;
+            LRESULT(0)
+        }
+
+        WM_LBUTTONDBLCLK => {
+            let _ = SetFocus(Some(hwnd));
+            let x = signed_x(lparam) as f32 / ctx.dpr;
+            let y = signed_y(lparam) as f32 / ctx.dpr;
+            ctx.state.mouse_x = x;
+            ctx.state.mouse_y = y;
+            ctx.selecting_text = false;
+            ctx.pending_sel = None;
+
+            if let Some(sel_target) = ctx.last_frame.hit_selectable(x, y).cloned() {
+                if !sel_target.text.is_empty() {
+                    if sel_target.is_input {
+                        if let Some(h) = ctx.last_frame.hit_test(x, y) {
+                            if matches!(h.action, UiAction::FocusInput(_)) {
+                                ui::handle_action(&mut ctx.state, h.action.clone(), x, hwnd);
+                            }
+                        }
+                        ctx.state.input_all_selected = true;
+                    } else {
+                        ctx.state.input_all_selected = false;
+                    }
+                    let u16_len = sel_target.text.encode_utf16().count();
+                    ctx.state.text_selection = Some(TextSelection {
+                        id: sel_target.id,
+                        text: sel_target.text,
+                        anchor: 0,
+                        caret: u16_len,
+                    });
+                    ctx.dirty = true;
+                    return LRESULT(0);
+                }
+            }
+
             let action = ctx
                 .last_frame
                 .hit_test(x, y)
@@ -361,6 +544,22 @@ unsafe extern "system" fn wnd_proc(
             if ctx.state.drag_target != DragTarget::None {
                 let _ = ReleaseCapture();
                 ctx.state.finish_drag();
+            }
+            if let Some(pend) = ctx.pending_sel.take() {
+                let _ = ReleaseCapture();
+                let was_selecting = ctx.selecting_text;
+                ctx.selecting_text = false;
+                if !was_selecting && msg == WM_LBUTTONUP {
+                    if let Some(ref s) = ctx.state.text_selection {
+                        if s.anchor == s.caret {
+                            ctx.state.text_selection = None;
+                        }
+                    }
+                    if !matches!(pend.deferred_action, UiAction::None) {
+                        let x = signed_x(lparam) as f32 / ctx.dpr;
+                        ui::handle_action(&mut ctx.state, pend.deferred_action, x, hwnd);
+                    }
+                }
             }
             if ctx.state.play_pressed {
                 ctx.state.play_pressed = false;
@@ -407,7 +606,15 @@ unsafe extern "system" fn wnd_proc(
         WM_CHAR => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
                 if !ch.is_control() {
+                    let clear_first = ctx.state.input_all_selected;
+                    if clear_first {
+                        ctx.state.input_all_selected = false;
+                        ctx.state.text_selection = None;
+                    }
                     if let Some(buf) = ctx.active_input_mut() {
+                        if clear_first {
+                            buf.clear();
+                        }
                         if buf.len() < 512 {
                             buf.push(ch);
                             ctx.dirty = true;
@@ -422,7 +629,26 @@ unsafe extern "system" fn wnd_proc(
             let vk = wparam.0 as u16;
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
 
+            // Global Ctrl+C copies highlighted text anywhere (Track/Detail/Artist/Immersive/Cinema/Inputs)!
+            if ctrl && vk == b'C' as u16 {
+                if let Some(sel_str) = ctx.state.selected_text_string() {
+                    if write_clipboard_text(hwnd, &sel_str) {
+                        let now = Instant::now();
+                        ctx.state.toast = Some((
+                            "已複製選取文字".to_string(),
+                            false,
+                            now,
+                            now + Duration::from_secs(2),
+                        ));
+                        ctx.dirty = true;
+                    }
+                    return LRESULT(0);
+                }
+            }
+
             if vk == VK_ESCAPE.0 {
+                ctx.state.text_selection = None;
+                ctx.state.input_all_selected = false;
                 if ctx.state.cinema_mode {
                     ctx.state.set_cinema(false);
                 } else if ctx.state.immersive_open {
@@ -435,14 +661,42 @@ unsafe extern "system" fn wnd_proc(
             }
 
             if ctx.state.focused_input != InputField::None {
+                if ctrl && vk == b'A' as u16 {
+                    ctx.state.input_all_selected = true;
+                    ctx.dirty = true;
+                    return LRESULT(0);
+                }
+                if ctrl && vk == b'X' as u16 {
+                    if let Some(sel_str) = ctx.state.selected_text_string() {
+                        let _ = write_clipboard_text(hwnd, &sel_str);
+                        let all_sel = ctx.state.input_all_selected;
+                        ctx.state.input_all_selected = false;
+                        ctx.state.text_selection = None;
+                        if let Some(buf) = ctx.active_input_mut() {
+                            if all_sel || *buf == sel_str {
+                                buf.clear();
+                            }
+                        }
+                        ctx.dirty = true;
+                    }
+                    return LRESULT(0);
+                }
                 if vk == VK_BACK.0 {
+                    let clear_all = ctx.state.input_all_selected;
+                    ctx.state.input_all_selected = false;
+                    ctx.state.text_selection = None;
                     if let Some(buf) = ctx.active_input_mut() {
-                        buf.pop();
+                        if clear_all {
+                            buf.clear();
+                        } else {
+                            buf.pop();
+                        }
                         ctx.dirty = true;
                     }
                     return LRESULT(0);
                 }
                 if vk == VK_RETURN.0 {
+                    ctx.state.input_all_selected = false;
                     match ctx.state.focused_input {
                         InputField::Search => ctx.state.run_search(),
                         InputField::DisplayName | InputField::AvatarUrl => {
@@ -460,7 +714,13 @@ unsafe extern "system" fn wnd_proc(
                             .filter(|c| !c.is_control())
                             .take(512)
                             .collect();
+                        let clear_all = ctx.state.input_all_selected;
+                        ctx.state.input_all_selected = false;
+                        ctx.state.text_selection = None;
                         if let Some(buf) = ctx.active_input_mut() {
+                            if clear_all {
+                                buf.clear();
+                            }
                             buf.push_str(&clean);
                             ctx.dirty = true;
                         }
@@ -468,6 +728,8 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(0);
                 }
                 if ctrl && vk == b'U' as u16 {
+                    ctx.state.input_all_selected = false;
+                    ctx.state.text_selection = None;
                     if let Some(buf) = ctx.active_input_mut() {
                         buf.clear();
                         ctx.dirty = true;
@@ -600,6 +862,7 @@ fn current_mode_label(state: &AppState) -> &'static str {
             crate::state::ActiveView::Discover => "discover",
             crate::state::ActiveView::Search => "search",
             crate::state::ActiveView::Detail => "detail",
+            crate::state::ActiveView::Artist => "artist",
             crate::state::ActiveView::Settings => "settings",
             _ => "library",
         }
@@ -701,19 +964,23 @@ fn main() {
     let cw = (cr.right - cr.left).max(1) as u32;
     let ch = (cr.bottom - cr.top).max(1) as u32;
 
-    let mut gpu = GpuEngine::new(hwnd, cw, ch, dpr).expect("Failed to initialize GPU engine");
+    let gpu = GpuEngine::new(hwnd, cw, ch, dpr).expect("Failed to initialize GPU engine");
     let app_state = AppState::new(rt.handle().clone(), rpc);
     app_state.load_home();
     app_state.load_library();
 
     let mut ctx = Box::new(WindowCtx {
         hwnd,
+        gpu,
         state: app_state,
         last_frame: UiFrame::default(),
         dpr,
         dirty: true,
         pending_resize: None,
         hover_hand: false,
+        hover_ibeam: false,
+        pending_sel: None,
+        selecting_text: false,
         tracking_leave: false,
         should_quit: false,
     });
@@ -725,8 +992,9 @@ fn main() {
     // Render first frame before showing window so there is ZERO white/black startup flash!
     {
         let is_max = unsafe { IsZoomed(hwnd).as_bool() };
-        ctx.last_frame = ui::render_frame(&mut gpu, &mut ctx.state, is_max);
-        gpu.present(false);
+        let first_frame = ui::render_frame(&mut ctx.gpu, &mut ctx.state, is_max);
+        ctx.last_frame = first_frame;
+        ctx.gpu.present(false);
         ctx.dirty = false;
     }
 
@@ -754,7 +1022,7 @@ fn main() {
         }
 
         if let Some((rw, rh)) = ctx.pending_resize.take() {
-            let _ = gpu.resize(rw, rh, ctx.dpr);
+            let _ = ctx.gpu.resize(rw, rh, ctx.dpr);
             ctx.dirty = true;
         }
 
@@ -766,9 +1034,10 @@ fn main() {
             ctx.dirty = false;
             let is_max = unsafe { IsZoomed(hwnd).as_bool() };
             let t0 = Instant::now();
-            ctx.last_frame = ui::render_frame(&mut gpu, &mut ctx.state, is_max);
+            let frame = ui::render_frame(&mut ctx.gpu, &mut ctx.state, is_max);
+            ctx.last_frame = frame;
             let ui_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let (d2d_ms, pres_ms) = gpu.present(animating);
+            let (d2d_ms, pres_ms) = ctx.gpu.present(animating);
             fps_tracker.record(current_mode_label(&ctx.state), ui_ms, d2d_ms, pres_ms, 0.0);
         } else {
             // Truly idle (paused & settled): block in OS kernel up to 50ms until any Win32 input arrives -> 0.0% CPU!

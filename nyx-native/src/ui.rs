@@ -38,6 +38,10 @@ pub enum UiAction {
     Back,
     FocusInput(InputField),
     OpenCollection(CollectionCard, Option<String>),
+    OpenArtist {
+        name: String,
+        id: Option<String>,
+    },
     PlayCollection(String, String),
     PlayTrack {
         tracks: Vec<AgentTrack>,
@@ -72,6 +76,7 @@ pub enum UiAction {
     AdjustLyricsSize(f32),
     SetFontFamily(String),
     SetEnglishFont(String),
+    SetAnimSpeed(f32),
     ApplyProfile,
 }
 
@@ -211,8 +216,21 @@ fn fnv1a64(s: &str, a: u64, b: u64) -> u64 {
     h
 }
 
+#[derive(Clone, Debug)]
+pub struct SelectableText {
+    pub id: u64,
+    pub rect: RectF,
+    pub text: String,
+    pub size_px: f32,
+    pub weight: u32,
+    pub wrap: bool,
+    pub align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+    pub is_input: bool,
+}
+
 pub struct UiFrame {
     pub hits: Vec<HitRegion>,
+    pub selectables: Vec<SelectableText>,
     pub drag_caption_rect: RectF,
     pub main_stage_rect: RectF,
     pub sidebar_scroll_rect: RectF,
@@ -223,6 +241,7 @@ impl Default for UiFrame {
     fn default() -> Self {
         Self {
             hits: Vec::with_capacity(160),
+            selectables: Vec::with_capacity(64),
             drag_caption_rect: RectF::default(),
             main_stage_rect: RectF::default(),
             sidebar_scroll_rect: RectF::default(),
@@ -240,6 +259,33 @@ impl UiFrame {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn push_selectable(
+        &mut self,
+        id: u64,
+        rect: RectF,
+        text: &str,
+        size_px: f32,
+        weight: u32,
+        wrap: bool,
+        align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+        is_input: bool,
+    ) {
+        if text.is_empty() && !is_input {
+            return;
+        }
+        self.selectables.push(SelectableText {
+            id,
+            rect,
+            text: text.to_string(),
+            size_px,
+            weight,
+            wrap,
+            align,
+            is_input,
+        });
+    }
+
     pub fn hit_test(&self, x: f32, y: f32) -> Option<&HitRegion> {
         for h in self.hits.iter().rev() {
             if h.rect.contains(x, y) {
@@ -248,6 +294,56 @@ impl UiFrame {
         }
         None
     }
+
+    pub fn hit_selectable(&self, x: f32, y: f32) -> Option<&SelectableText> {
+        for s in self.selectables.iter().rev() {
+            if s.rect.contains(x, y) {
+                return Some(s);
+            }
+        }
+        None
+    }
+}
+
+/// Draws text while also supporting mouse drag highlighting (`Ctrl+C` copy!) via DirectWrite HitTestTextRange.
+#[allow(clippy::too_many_arguments)]
+fn draw_selectable_text(
+    gpu: &mut GpuEngine,
+    state: &AppState,
+    pal: Palette,
+    frame: &mut UiFrame,
+    sel_tag: &str,
+    text: &str,
+    rect: RectF,
+    size_px: f32,
+    weight: u32,
+    color: D2D1_COLOR_F,
+    wrap: bool,
+    align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let id = fnv1a64(sel_tag, text.len() as u64, size_px.to_bits() as u64);
+    if let Some(ref sel) = state.text_selection {
+        if sel.id == id && sel.anchor != sel.caret {
+            let mut hl = pal.accent_solid;
+            hl.a = if pal.is_light { 0.30 } else { 0.44 };
+            gpu.draw_text_selection_highlight(
+                text,
+                rect,
+                size_px,
+                weight,
+                wrap,
+                align,
+                sel.anchor,
+                sel.caret,
+                hl,
+            );
+        }
+    }
+    gpu.draw_text(text, rect, size_px, weight, color, wrap, align, false);
+    frame.push_selectable(id, rect, text, size_px, weight, wrap, align, false);
 }
 
 /// Renders one complete 240Hz frame of Nyx Native (Direct3D11 HLSL + Direct2D 1.1 + DirectWrite)
@@ -665,16 +761,48 @@ fn render_sidebar_content(
         14.0,
         &gpu.brush.clone().into(),
     );
+    let text_r = RectF::new(search_r.x + 30.0, search_r.y, search_r.w - 38.0, search_r.h);
+    let sel_id = fnv1a64("input:search", 1, 0);
+    if focused && state.input_all_selected && !state.search_query.is_empty() {
+        let mut hl = pal.accent_solid;
+        hl.a = if pal.is_light { 0.30 } else { 0.44 };
+        let len_u16 = state.search_query.encode_utf16().count();
+        gpu.draw_text_selection_highlight(
+            &state.search_query,
+            text_r,
+            12.5,
+            400,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            0,
+            len_u16,
+            hl,
+        );
+    } else if let Some(ref sel) = state.text_selection {
+        if sel.id == sel_id && sel.anchor != sel.caret && !state.search_query.is_empty() {
+            let mut hl = pal.accent_solid;
+            hl.a = if pal.is_light { 0.30 } else { 0.44 };
+            gpu.draw_text_selection_highlight(
+                &state.search_query,
+                text_r,
+                12.5,
+                400,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                sel.anchor,
+                sel.caret,
+                hl,
+            );
+        }
+    }
     let search_disp = if state.search_query.is_empty() {
-        if focused { "|".to_string() } else { "搜尋歌曲、藝人、專輯…".to_string() }
-    } else if focused {
-        format!("{}|", state.search_query)
+        if focused { "" } else { "搜尋歌曲、藝人、專輯…" }
     } else {
-        state.search_query.clone()
+        state.search_query.as_str()
     };
     gpu.draw_text(
-        &search_disp,
-        RectF::new(search_r.x + 30.0, search_r.y, search_r.w - 38.0, search_r.h),
+        search_disp,
+        text_r,
         12.5,
         400,
         if state.search_query.is_empty() { pal.text_muted } else { pal.text_primary },
@@ -682,7 +810,30 @@ fn render_sidebar_content(
         DWRITE_TEXT_ALIGNMENT_LEADING,
         false,
     );
+    if focused && !state.input_all_selected {
+        let end_u16 = state.search_query.encode_utf16().count();
+        gpu.draw_text_caret(
+            &state.search_query,
+            text_r,
+            12.5,
+            400,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            end_u16,
+            pal.accent_ink,
+        );
+    }
     frame.push_hit(search_r, UiAction::FocusInput(InputField::Search), true);
+    frame.push_selectable(
+        sel_id,
+        text_r,
+        &state.search_query,
+        12.5,
+        400,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
 
     // Scrollable Sidebar Nav + Playlists area (stops cleanly above bottom User Pill)
     let list_r = RectF::new(0.0, 94.0, sb.w, (sb.h - 168.0).max(80.0));
@@ -1033,13 +1184,51 @@ fn render_main_stage(
                 false,
             );
             y += 46.0;
+            let artists = state.search_artists.clone();
+            if !artists.is_empty() {
+                gpu.draw_text(
+                    "藝人",
+                    RectF::new(stage.x + pad_x, y, content_w, 26.0),
+                    17.5,
+                    700,
+                    pal.text_primary,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                );
+                y += 34.0;
+                y = render_artist_cards(gpu, state, pal, &artists, stage.x + pad_x, y, content_w, stage, frame);
+                y += 20.0;
+            }
             let songs = state.search_songs.clone();
             if !songs.is_empty() {
+                gpu.draw_text(
+                    "歌曲",
+                    RectF::new(stage.x + pad_x, y, content_w, 26.0),
+                    17.5,
+                    700,
+                    pal.text_primary,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                );
+                y += 34.0;
                 y = render_track_rows(gpu, state, pal, &songs, stage.x + pad_x, y, content_w, stage, frame);
                 y += 24.0;
             }
             let albums = state.search_albums.clone();
             if !albums.is_empty() {
+                gpu.draw_text(
+                    "專輯",
+                    RectF::new(stage.x + pad_x, y, content_w, 26.0),
+                    17.5,
+                    700,
+                    pal.text_primary,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                );
+                y += 34.0;
                 y = render_card_grid(gpu, state, pal, "srch-al", &albums, stage.x + pad_x, y, content_w, stage, frame);
             }
         }
@@ -1106,27 +1295,49 @@ fn render_main_stage(
 
                 let tx = hero_r.right() + 28.0;
                 let tw = (stage.right() - pad_x - tx).max(160.0);
-                gpu.draw_text(
+                let det_title_r = RectF::new(tx, y + 66.0, tw, 40.0);
+                draw_selectable_text(
+                    gpu,
+                    state,
+                    pal,
+                    frame,
+                    "detail:title",
                     &detail.name,
-                    RectF::new(tx, y + 66.0, tw, 40.0),
+                    det_title_r,
                     28.0,
                     700,
                     pal.text_primary,
                     false,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
-                    false,
                 );
                 if !detail.subtitle.is_empty() {
-                    gpu.draw_text(
+                    let sub_r = RectF::new(tx, y + 110.0, tw.min(340.0), 24.0);
+                    let sub_hov = stage.contains(state.mouse_x, state.mouse_y) && sub_r.contains(state.mouse_x, state.mouse_y);
+                    let is_album_artist = detail.col_type.contains("album");
+                    draw_selectable_text(
+                        gpu,
+                        state,
+                        pal,
+                        frame,
+                        "detail:subtitle",
                         &detail.subtitle,
-                        RectF::new(tx, y + 110.0, tw, 24.0),
+                        sub_r,
                         15.0,
                         500,
-                        pal.accent_ink,
+                        if sub_hov && is_album_artist { pal.text_primary } else { pal.accent_ink },
                         false,
                         DWRITE_TEXT_ALIGNMENT_LEADING,
-                        false,
                     );
+                    if is_album_artist {
+                        frame.push_hit(
+                            sub_r,
+                            UiAction::OpenArtist {
+                                name: detail.subtitle.clone(),
+                                id: None,
+                            },
+                            true,
+                        );
+                    }
                 }
 
                 // Play & Shuffle buttons
@@ -1222,6 +1433,264 @@ fn render_main_stage(
                         stage,
                         frame,
                     );
+                }
+            }
+        }
+        ActiveView::Artist => {
+            if let Some(artist) = state.artist_detail.clone() {
+                if !artist.artwork.is_empty() {
+                    state.ensure_art_loaded(&artist.artwork);
+                }
+                let av_sz = 176.0f32;
+                let av_r = RectF::new(stage.x + pad_x, y, av_sz, av_sz);
+                gpu.draw_directional_shadow(av_r, av_sz * 0.5, 0.85, pal.is_light, None, pal.alpha);
+                gpu.draw_squircle_artwork(av_r, av_sz * 0.5, &artist.artwork, pal.card_bg, pal.alpha);
+                gpu.stroke_squircle(av_r, av_sz * 0.5, pal.border_bright, 1.2);
+
+                let tx = av_r.right() + 28.0;
+                let tw = (stage.right() - pad_x - tx).max(180.0);
+                let name_r = RectF::new(tx, y + 26.0, tw, 42.0);
+                draw_selectable_text(
+                    gpu,
+                    state,
+                    pal,
+                    frame,
+                    "artist:name",
+                    &artist.name,
+                    name_r,
+                    30.0,
+                    700,
+                    pal.text_primary,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                );
+                if !artist.genres.is_empty() {
+                    let g_str = artist.genres.join(" · ");
+                    gpu.draw_text(
+                        &g_str,
+                        RectF::new(tx, y + 72.0, tw, 22.0),
+                        13.5,
+                        500,
+                        pal.accent_ink,
+                        false,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        false,
+                    );
+                }
+                if !artist.bio.is_empty() {
+                    let bio_r = RectF::new(tx, y + 96.0, tw, 36.0);
+                    draw_selectable_text(
+                        gpu,
+                        state,
+                        pal,
+                        frame,
+                        "artist:bio",
+                        &artist.bio,
+                        bio_r,
+                        12.0,
+                        400,
+                        pal.text_secondary,
+                        true,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                }
+
+                // Play / Shuffle / Artist Radio buttons
+                let mut bx = tx;
+                let by = y + 138.0;
+                if !artist.top_songs.is_empty() {
+                    let btn_play = RectF::new(bx, by, 120.0, 38.0);
+                    gpu.fill_squircle(btn_play, 19.0, pal.accent_solid);
+                    gpu.set_brush(color_rgba(0xffffff, pal.alpha));
+                    draw_icon(
+                        &gpu.dc,
+                        &gpu.d2d_factory,
+                        &gpu.round_stroke,
+                        Icon::Play,
+                        btn_play.x + 26.0,
+                        btn_play.y + 19.0,
+                        14.0,
+                        &gpu.brush.clone().into(),
+                    );
+                    gpu.draw_text(
+                        "立即播放",
+                        RectF::new(btn_play.x + 38.0, btn_play.y, 74.0, btn_play.h),
+                        13.5,
+                        600,
+                        color_rgba(0xffffff, pal.alpha),
+                        false,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        false,
+                    );
+                    frame.push_hit(
+                        btn_play,
+                        UiAction::PlayTrack {
+                            tracks: artist.top_songs.clone(),
+                            idx: 0,
+                            shuffle: false,
+                        },
+                        true,
+                    );
+                    bx = btn_play.right() + 10.0;
+
+                    let btn_shuf = RectF::new(bx, by, 114.0, 38.0);
+                    gpu.fill_squircle(btn_shuf, 19.0, pal.card_bg);
+                    gpu.stroke_squircle(btn_shuf, 19.0, pal.border_bright, 1.0);
+                    gpu.set_brush(pal.text_primary);
+                    draw_icon(
+                        &gpu.dc,
+                        &gpu.d2d_factory,
+                        &gpu.round_stroke,
+                        Icon::Shuffle,
+                        btn_shuf.x + 24.0,
+                        btn_shuf.y + 19.0,
+                        14.0,
+                        &gpu.brush.clone().into(),
+                    );
+                    gpu.draw_text(
+                        "隨機播放",
+                        RectF::new(btn_shuf.x + 38.0, btn_shuf.y, 68.0, btn_shuf.h),
+                        13.5,
+                        600,
+                        pal.text_primary,
+                        false,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        false,
+                    );
+                    frame.push_hit(
+                        btn_shuf,
+                        UiAction::PlayTrack {
+                            tracks: artist.top_songs.clone(),
+                            idx: 0,
+                            shuffle: true,
+                        },
+                        true,
+                    );
+                    bx = btn_shuf.right() + 10.0;
+                }
+                if !artist.station_id.is_empty() {
+                    let btn_st = RectF::new(bx, by, 114.0, 38.0);
+                    gpu.fill_squircle(btn_st, 19.0, pal.card_bg);
+                    gpu.stroke_squircle(btn_st, 19.0, pal.border_bright, 1.0);
+                    gpu.set_brush(pal.accent_ink);
+                    draw_icon(
+                        &gpu.dc,
+                        &gpu.d2d_factory,
+                        &gpu.round_stroke,
+                        Icon::Radio,
+                        btn_st.x + 24.0,
+                        btn_st.y + 19.0,
+                        14.0,
+                        &gpu.brush.clone().into(),
+                    );
+                    gpu.draw_text(
+                        "藝人電台",
+                        RectF::new(btn_st.x + 38.0, btn_st.y, 68.0, btn_st.h),
+                        13.5,
+                        600,
+                        pal.text_primary,
+                        false,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        false,
+                    );
+                    frame.push_hit(
+                        btn_st,
+                        UiAction::PlayCollection("stations".to_string(), artist.station_id.clone()),
+                        true,
+                    );
+                }
+
+                y += av_sz + 32.0;
+
+                if artist.top_songs.is_empty() && artist.albums.is_empty() {
+                    gpu.draw_text(
+                        "正在載入藝人作品…",
+                        RectF::new(stage.x + pad_x, y, content_w, 28.0),
+                        14.0,
+                        400,
+                        pal.text_muted,
+                        false,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        false,
+                    );
+                    y += 36.0;
+                } else {
+                    if !artist.top_songs.is_empty() {
+                        gpu.draw_text(
+                            "熱門歌曲",
+                            RectF::new(stage.x + pad_x, y, content_w, 28.0),
+                            19.0,
+                            700,
+                            pal.text_primary,
+                            false,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            false,
+                        );
+                        y += 36.0;
+                        y = render_track_rows(
+                            gpu,
+                            state,
+                            pal,
+                            &artist.top_songs,
+                            stage.x + pad_x,
+                            y,
+                            content_w,
+                            stage,
+                            frame,
+                        );
+                        y += 26.0;
+                    }
+                    if !artist.albums.is_empty() {
+                        gpu.draw_text(
+                            "專輯",
+                            RectF::new(stage.x + pad_x, y, content_w, 28.0),
+                            19.0,
+                            700,
+                            pal.text_primary,
+                            false,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            false,
+                        );
+                        y += 36.0;
+                        y = render_card_grid(
+                            gpu,
+                            state,
+                            pal,
+                            "art-al",
+                            &artist.albums,
+                            stage.x + pad_x,
+                            y,
+                            content_w,
+                            stage,
+                            frame,
+                        );
+                        y += 22.0;
+                    }
+                    if !artist.singles.is_empty() {
+                        gpu.draw_text(
+                            "單曲與 EP",
+                            RectF::new(stage.x + pad_x, y, content_w, 28.0),
+                            19.0,
+                            700,
+                            pal.text_primary,
+                            false,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            false,
+                        );
+                        y += 36.0;
+                        y = render_card_grid(
+                            gpu,
+                            state,
+                            pal,
+                            "art-sg",
+                            &artist.singles,
+                            stage.x + pad_x,
+                            y,
+                            content_w,
+                            stage,
+                            frame,
+                        );
+                    }
                 }
             }
         }
@@ -1393,6 +1862,83 @@ fn render_card_grid(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_artist_cards(
+    gpu: &mut GpuEngine,
+    state: &mut AppState,
+    pal: Palette,
+    artists: &[CollectionCard],
+    x0: f32,
+    y0: f32,
+    avail_w: f32,
+    clip_stage: RectF,
+    frame: &mut UiFrame,
+) -> f32 {
+    let card_w = 160.0f32;
+    let card_h = 200.0f32;
+    let gap = 18.0f32;
+    let cols = ((avail_w + gap) / (card_w + gap)).floor().max(1.0) as usize;
+    let mx = state.mouse_x;
+    let my = state.mouse_y;
+
+    for (i, card) in artists.iter().enumerate() {
+        let col = i % cols;
+        let row = i / cols;
+        let cx = x0 + (col as f32) * (card_w + gap);
+        let cy = y0 + (row as f32) * (card_h + gap);
+        let cr = RectF::new(cx, cy, card_w, card_h);
+        if cr.bottom() < clip_stage.y - 40.0 || cr.y > clip_stage.bottom() + 40.0 {
+            continue;
+        }
+        let hov = clip_stage.contains(mx, my) && cr.contains(mx, my);
+        gpu.fill_squircle(cr, 15.0, if hov { pal.card_hover } else { pal.card_bg });
+        gpu.stroke_squircle(
+            cr,
+            15.0,
+            if hov { pal.border_bright } else { pal.border_subtle },
+            1.0,
+        );
+        if !card.artwork.is_empty() {
+            state.ensure_art_loaded(&card.artwork);
+        }
+        let av_sz = 122.0f32;
+        let av_r = RectF::new(cx + (card_w - av_sz) * 0.5, cy + 14.0, av_sz, av_sz);
+        gpu.draw_squircle_artwork(av_r, av_sz * 0.5, &card.artwork, pal.card_hover, pal.alpha);
+        gpu.stroke_squircle(av_r, av_sz * 0.5, pal.border_subtle, 1.0);
+        gpu.draw_text(
+            &card.name,
+            RectF::new(cx + 10.0, av_r.bottom() + 12.0, card_w - 20.0, 22.0),
+            13.5,
+            600,
+            if hov { pal.accent_ink } else { pal.text_primary },
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        gpu.draw_text(
+            "藝人",
+            RectF::new(cx + 10.0, av_r.bottom() + 34.0, card_w - 20.0, 18.0),
+            11.5,
+            400,
+            pal.text_muted,
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(
+            cr,
+            UiAction::OpenArtist {
+                name: card.name.clone(),
+                id: if card.id.is_empty() { None } else { Some(card.id.clone()) },
+            },
+            true,
+        );
+    }
+
+    let rows = (artists.len() + cols - 1) / cols;
+    y0 + (rows as f32) * (card_h + gap)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_track_rows(
     gpu: &mut GpuEngine,
     state: &mut AppState,
@@ -1447,26 +1993,62 @@ fn render_track_rows(
         let dur_w = 52.0f32;
         let title_w = (w - (title_x - rr.x) - album_w - dur_w - 28.0).max(80.0);
 
-        gpu.draw_text(
+        let title_r = RectF::new(title_x, rr.y + 8.0, title_w, 20.0);
+        let artist_w = if !tr.artist.trim().is_empty() {
+            gpu.get_text_layout(
+                &tr.artist,
+                title_w,
+                18.0,
+                12.0,
+                400,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            )
+            .and_then(|l| {
+                let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                unsafe { l.GetMetrics(&mut m).ok().map(|_| m) }
+            })
+            .map(|m| (m.widthIncludingTrailingWhitespace + 6.0).clamp(32.0, title_w))
+            .unwrap_or_else(|| title_w.min(220.0))
+        } else {
+            0.0
+        };
+        let artist_r = RectF::new(title_x, rr.y + 28.0, artist_w, 18.0);
+        let artist_hov = artist_w > 0.0
+            && clip_stage.contains(mx, my)
+            && artist_r.contains(mx, my);
+        let tr_id_key = tr.effective_id();
+        draw_selectable_text(
+            gpu,
+            state,
+            pal,
+            frame,
+            &format!("tr:{idx}:{tr_id_key}:t"),
             &tr.title,
-            RectF::new(title_x, rr.y + 8.0, title_w, 20.0),
+            title_r,
             13.5,
             600,
             if is_now { pal.accent_ink } else { pal.text_primary },
             false,
             DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
         );
-        gpu.draw_text(
-            &tr.artist,
-            RectF::new(title_x, rr.y + 28.0, title_w, 18.0),
-            12.0,
-            400,
-            pal.text_secondary,
-            false,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
-        );
+        if artist_w > 0.0 {
+            draw_selectable_text(
+                gpu,
+                state,
+                pal,
+                frame,
+                &format!("tr:{idx}:{tr_id_key}:a"),
+                &tr.artist,
+                artist_r,
+                12.0,
+                if artist_hov { 600 } else { 400 },
+                if artist_hov { pal.accent_ink } else { pal.text_secondary },
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            );
+        }
         if album_w > 60.0 {
             gpu.draw_text(
                 &tr.album,
@@ -1499,6 +2081,16 @@ fn render_track_rows(
             },
             true,
         );
+        if !tr.artist.trim().is_empty() {
+            frame.push_hit(
+                artist_r,
+                UiAction::OpenArtist {
+                    name: tr.artist.clone(),
+                    id: None,
+                },
+                true,
+            );
+        }
     }
 
     y0 + (tracks.len() as f32) * pitch
@@ -1545,23 +2137,54 @@ fn render_settings_view(
     let av_r = RectF::new(name_r.right() + 10.0, prof_r.y + 48.0, in_w, 36.0);
     let apply_r = RectF::new(av_r.right() + 10.0, prof_r.y + 48.0, 70.0, 36.0);
 
-    for (r, field, val, ph) in [
-        (name_r, InputField::DisplayName, &state.display_name_input, "顯示名稱…"),
-        (av_r, InputField::AvatarUrl, &state.avatar_url_input, "頭像圖片路徑或網址…"),
+    for (r, field, val, ph, tag) in [
+        (name_r, InputField::DisplayName, &state.display_name_input, "顯示名稱…", "input:name"),
+        (av_r, InputField::AvatarUrl, &state.avatar_url_input, "頭像圖片路徑或網址…", "input:avatar"),
     ] {
         let foc = state.focused_input == field;
         gpu.fill_squircle(r, 9.0, pal.input_bg);
-        gpu.stroke_squircle(r, 9.0, if foc { pal.accent_ink } else { pal.border_subtle }, 1.2);
-        let txt = if val.is_empty() {
-            if foc { "|".to_string() } else { ph.to_string() }
-        } else if foc {
-            format!("{val}|")
+        gpu.stroke_squircle(r, 9.0, if foc { pal.accent_ink } else { pal.border_subtle }, if foc { 1.4 } else { 1.0 });
+        let text_r = r.inset(10.0, 0.0);
+        let sel_id = fnv1a64(tag, 1, 0);
+        if foc && state.input_all_selected && !val.is_empty() {
+            let mut hl = pal.accent_solid;
+            hl.a = if pal.is_light { 0.30 } else { 0.44 };
+            gpu.draw_text_selection_highlight(
+                val,
+                text_r,
+                12.5,
+                400,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                0,
+                val.encode_utf16().count(),
+                hl,
+            );
+        } else if let Some(ref sel) = state.text_selection {
+            if sel.id == sel_id && sel.anchor != sel.caret && !val.is_empty() {
+                let mut hl = pal.accent_solid;
+                hl.a = if pal.is_light { 0.30 } else { 0.44 };
+                gpu.draw_text_selection_highlight(
+                    val,
+                    text_r,
+                    12.5,
+                    400,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    sel.anchor,
+                    sel.caret,
+                    hl,
+                );
+            }
+        }
+        let disp = if val.is_empty() {
+            if foc { "" } else { ph }
         } else {
-            val.clone()
+            val.as_str()
         };
         gpu.draw_text(
-            &txt,
-            r.inset(10.0, 0.0),
+            disp,
+            text_r,
             12.5,
             400,
             if val.is_empty() { pal.text_muted } else { pal.text_primary },
@@ -1569,7 +2192,29 @@ fn render_settings_view(
             DWRITE_TEXT_ALIGNMENT_LEADING,
             false,
         );
+        if foc && !state.input_all_selected {
+            gpu.draw_text_caret(
+                val,
+                text_r,
+                12.5,
+                400,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                val.encode_utf16().count(),
+                pal.accent_ink,
+            );
+        }
         frame.push_hit(r, UiAction::FocusInput(field), true);
+        frame.push_selectable(
+            sel_id,
+            text_r,
+            val,
+            12.5,
+            400,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
     }
     gpu.fill_squircle(apply_r, 9.0, pal.accent_solid);
     gpu.draw_text(
@@ -1586,7 +2231,7 @@ fn render_settings_view(
     y += 126.0;
 
     // Appearance & Motion toggles card
-    let card_r = RectF::new(x0, y, cw, 548.0);
+    let card_r = RectF::new(x0, y, cw, 616.0);
     gpu.fill_squircle(card_r, 16.0, pal.card_bg);
     gpu.stroke_squircle(card_r, 16.0, pal.border_subtle, 1.0);
     let mut ry = card_r.y + 18.0;
@@ -1731,6 +2376,57 @@ fn render_settings_view(
     }
     ry += 58.0;
 
+    // Animation speed selector
+    gpu.draw_text(
+        "動畫速度",
+        RectF::new(card_r.x + 18.0, ry, 220.0, 22.0),
+        14.0,
+        600,
+        pal.text_primary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    gpu.draw_text(
+        "調整轉場、封面飛躍、彈簧與捲動速度（即時生效）",
+        RectF::new(card_r.x + 18.0, ry + 22.0, 320.0, 18.0),
+        12.0,
+        400,
+        pal.text_muted,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    let spd_opts = [
+        (0.60f32, "0.6x", 48.0f32),
+        (0.85f32, "0.85x", 54.0f32),
+        (1.00f32, "1.0x", 48.0f32),
+        (1.35f32, "1.35x", 54.0f32),
+        (1.75f32, "1.75x", 54.0f32),
+        (0.00f32, "關閉", 48.0f32),
+    ];
+    let mut sx = card_r.right() - 18.0;
+    for &(spd, lbl, bw) in spd_opts.iter().rev() {
+        sx -= bw;
+        let r = RectF::new(sx, ry + 4.0, bw, 32.0);
+        let active = (state.settings.anim_speed - spd).abs() < 0.04;
+        gpu.fill_squircle(r, 9.0, if active { pal.accent_soft } else { pal.input_bg });
+        gpu.stroke_squircle(r, 9.0, if active { pal.accent_ink } else { pal.border_subtle }, 1.2);
+        gpu.draw_text(
+            lbl,
+            r,
+            12.0,
+            600,
+            if active { pal.text_primary } else { pal.text_secondary },
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(r, UiAction::SetAnimSpeed(spd), true);
+        sx -= 5.0;
+    }
+    ry += 58.0;
+
     let toggles = [
         ("依專輯封面動態取色", "自動強化封面主色並柔和平滑過渡", state.settings.dynamic_accent, UiAction::ToggleDynamicAccent),
         ("FP16 旋轉極光背景", "384×384 浮點多層旋轉流光＋TPDF 零斷層抖動", state.settings.ambient_glow, UiAction::ToggleAmbientGlow),
@@ -1809,7 +2505,7 @@ fn render_settings_view(
         false,
     );
 
-    y + 568.0
+    y + 636.0
 }
 
 // ---- Immersive Lyrics & Queue Overlay (Mainline Nyx Canonical Two-Column Layout) ----
@@ -1883,38 +2579,62 @@ fn render_immersive_overlay(
     let mut ac = pal.accent_ink;
     ac.a *= imm_content_a;
 
-    gpu.draw_text(
+    let title_r = RectF::new(left_x, cover_r.bottom() + 18.0 + slide_y, cover_sz, 30.0);
+    draw_selectable_text(
+        gpu,
+        state,
+        pal,
+        frame,
+        "imm:title",
         title,
-        RectF::new(left_x, cover_r.bottom() + 18.0 + slide_y, cover_sz, 30.0),
+        title_r,
         22.0,
         700,
         tp,
         false,
         DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
     );
     if !artist.is_empty() {
-        gpu.draw_text(
+        let art_txt_r = RectF::new(left_x, cover_r.bottom() + 50.0 + slide_y, cover_sz, 22.0);
+        let art_hov = art_txt_r.contains(state.mouse_x, state.mouse_y);
+        draw_selectable_text(
+            gpu,
+            state,
+            pal,
+            frame,
+            "imm:artist",
             artist,
-            RectF::new(left_x, cover_r.bottom() + 50.0 + slide_y, cover_sz, 22.0),
+            art_txt_r,
             15.0,
-            500,
-            ac,
+            if art_hov { 600 } else { 500 },
+            if art_hov { tp } else { ac },
             false,
             DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
+        );
+        frame.push_hit(
+            art_txt_r,
+            UiAction::OpenArtist {
+                name: artist.to_string(),
+                id: None,
+            },
+            true,
         );
     }
     if !album.is_empty() {
-        gpu.draw_text(
+        let alb_r = RectF::new(left_x, cover_r.bottom() + 74.0 + slide_y, cover_sz, 20.0);
+        draw_selectable_text(
+            gpu,
+            state,
+            pal,
+            frame,
+            "imm:album",
             album,
-            RectF::new(left_x, cover_r.bottom() + 74.0 + slide_y, cover_sz, 20.0),
+            alb_r,
             13.0,
             400,
             ts,
             false,
             DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
         );
     }
 
@@ -2055,13 +2775,15 @@ fn render_playbar_capsule(
     // Occlude entire playbar capsule so clicks NEVER bleed through to cards behind it!
     frame.push_hit(cap, UiAction::Occlude, false);
 
-    // Left: Artwork + Title/Artist subtle nested pill
+    // Left: Artwork + Title/Artist (subtle pill background shown ONLY on hover!)
     let left_pill = RectF::new(cap.x + 12.0, cap.y + 9.0, 226.0, 52.0);
-    gpu.fill_squircle(
-        left_pill,
-        12.0,
-        if pal.is_light { color_rgba(0xffffff, 0.48) } else { color_rgba(0xffffff, 0.06) },
-    );
+    if left_pill.contains(mx, my) {
+        gpu.fill_squircle(
+            left_pill,
+            12.0,
+            if pal.is_light { color_rgba(0xffffff, 0.56) } else { color_rgba(0xffffff, 0.09) },
+        );
+    }
     let art_r = RectF::new(left_pill.x + 5.0, left_pill.y + 4.0, 44.0, 44.0);
     state.rect_dock_cover = Some(art_r);
     let art_url = state.current_art_url();
@@ -2077,9 +2799,12 @@ fn render_playbar_capsule(
 
     let np = state.snap.now_playing.as_ref();
     let title = np.map(|t| t.title.as_str()).unwrap_or("尚未播放");
+    let has_artist = np.is_some_and(|t| !t.artist.trim().is_empty());
     let artist = np
         .map(|t| t.artist.as_str())
         .unwrap_or("點選任一曲目開始播放");
+    let artist_r = RectF::new(art_r.right() + 10.0, left_pill.y + 27.0, 158.0, 18.0);
+    let artist_hov = has_artist && artist_r.contains(mx, my);
     gpu.draw_text(
         title,
         RectF::new(art_r.right() + 10.0, left_pill.y + 7.0, 158.0, 20.0),
@@ -2092,15 +2817,25 @@ fn render_playbar_capsule(
     );
     gpu.draw_text(
         artist,
-        RectF::new(art_r.right() + 10.0, left_pill.y + 27.0, 158.0, 18.0),
+        artist_r,
         11.5,
-        400,
-        pal.text_secondary,
+        if artist_hov { 600 } else { 400 },
+        if artist_hov { pal.accent_ink } else { pal.text_secondary },
         false,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         false,
     );
     frame.push_hit(left_pill, UiAction::ToggleImmersive, true);
+    if has_artist {
+        frame.push_hit(
+            artist_r,
+            UiAction::OpenArtist {
+                name: artist.to_string(),
+                id: None,
+            },
+            true,
+        );
+    }
 
     // Center: Transport Controls + 240Hz Draggable Scrubber with Tabular Numerals
     let cx = cap.x + cap.w * 0.5 + 12.0;
@@ -2416,26 +3151,49 @@ fn render_cinema_overlay(
     let mut tm = pal.text_muted;
     tm.a *= cin_t;
 
-    gpu.draw_text(
+    let cin_title_r = RectF::new(left_x, meta_y, deck_w - 92.0, 24.0);
+    let cin_artist_r = RectF::new(left_x, meta_y + 24.0, deck_w - 92.0, 20.0);
+    let cin_artist_hov = !artist.is_empty() && cin_artist_r.contains(mx, my);
+    draw_selectable_text(
+        gpu,
+        state,
+        pal,
+        frame,
+        "cin:title",
         title,
-        RectF::new(left_x, meta_y, deck_w - 92.0, 24.0),
+        cin_title_r,
         17.5,
         700,
         tp,
         false,
         DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
     );
-    gpu.draw_text(
-        artist,
-        RectF::new(left_x, meta_y + 24.0, deck_w - 92.0, 20.0),
-        13.5,
-        400,
-        ts,
-        false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
-    );
+    if !artist.is_empty() {
+        let mut cin_ac = pal.accent_ink;
+        cin_ac.a *= cin_t;
+        draw_selectable_text(
+            gpu,
+            state,
+            pal,
+            frame,
+            "cin:artist",
+            artist,
+            cin_artist_r,
+            13.5,
+            if cin_artist_hov { 600 } else { 400 },
+            if cin_artist_hov { cin_ac } else { ts },
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+        frame.push_hit(
+            cin_artist_r,
+            UiAction::OpenArtist {
+                name: artist.to_string(),
+                id: None,
+            },
+            true,
+        );
+    }
     let love_r = RectF::new(left_x + deck_w - 60.0, meta_y + 8.0, 28.0, 28.0);
     let more_r = RectF::new(left_x + deck_w - 28.0, meta_y + 8.0, 28.0, 28.0);
     if love_r.contains(mx, my) {
@@ -3200,11 +3958,18 @@ pub fn handle_action(
     match action {
         UiAction::None | UiAction::Occlude => {
             state.focused_input = InputField::None;
+            state.input_all_selected = false;
         }
         UiAction::Nav(v) => state.navigate_to(v),
         UiAction::Back => state.navigate_back(),
-        UiAction::FocusInput(f) => state.focused_input = f,
+        UiAction::FocusInput(f) => {
+            if state.focused_input != f {
+                state.input_all_selected = false;
+            }
+            state.focused_input = f;
+        }
         UiAction::OpenCollection(c, key) => state.open_collection(c, key.as_deref()),
+        UiAction::OpenArtist { name, id } => state.open_artist(name, id),
         UiAction::PlayCollection(ct, id) => state.play_collection_now(ct, id),
         UiAction::PlayTrack {
             tracks,
@@ -3315,6 +4080,10 @@ pub fn handle_action(
             state.reload_fonts_flag = true;
             state.save_settings();
             state.ensure_fonts_for_settings(true);
+        }
+        UiAction::SetAnimSpeed(spd) => {
+            state.settings.anim_speed = spd;
+            state.save_settings();
         }
         UiAction::ApplyProfile => {
             state.settings.display_name = state.display_name_input.trim().to_string();

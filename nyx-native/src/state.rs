@@ -27,6 +27,7 @@ pub enum ActiveView {
     Songs,
     Albums,
     Detail,
+    Artist,
     Settings,
 }
 
@@ -104,6 +105,27 @@ pub struct CollectionDetail {
     pub tracks: Vec<AgentTrack>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ArtistDetail {
+    pub id: String,
+    pub name: String,
+    pub artwork: String,
+    pub genres: Vec<String>,
+    pub bio: String,
+    pub station_id: String,
+    pub top_songs: Vec<AgentTrack>,
+    pub albums: Vec<CollectionCard>,
+    pub singles: Vec<CollectionCard>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TextSelection {
+    pub id: u64,
+    pub text: String,
+    pub anchor: usize,
+    pub caret: usize,
+}
+
 pub struct DecodedArt {
     pub url: String,
     pub width: u32,
@@ -127,10 +149,12 @@ pub enum UiMsg {
     SearchLoaded {
         term: String,
         songs: Vec<AgentTrack>,
+        artists: Vec<CollectionCard>,
         albums: Vec<CollectionCard>,
         playlists: Vec<CollectionCard>,
     },
     DetailLoaded(CollectionDetail),
+    ArtistLoaded(ArtistDetail),
     LyricsLoaded {
         song_id: String,
         lines: Vec<LyricLine>,
@@ -300,9 +324,11 @@ pub struct AppState {
     pub recent_tracks: Vec<AgentTrack>,
     pub search_term_shown: String,
     pub search_songs: Vec<AgentTrack>,
+    pub search_artists: Vec<CollectionCard>,
     pub search_albums: Vec<CollectionCard>,
     pub search_playlists: Vec<CollectionCard>,
     pub detail: Option<CollectionDetail>,
+    pub artist_detail: Option<ArtistDetail>,
 
     // Playback & Monotonic 240Hz Clock
     pub snap: NativePlaybackSnapshot,
@@ -379,6 +405,8 @@ pub struct AppState {
     pub mouse_x: f32,
     pub mouse_y: f32,
     pub drag_target: DragTarget,
+    pub text_selection: Option<TextSelection>,
+    pub input_all_selected: bool,
 
     // Async Artwork Decode Deduplication
     pub art_decode_requested: HashSet<String>,
@@ -438,9 +466,11 @@ impl AppState {
             recent_tracks: Vec::new(),
             search_term_shown: String::new(),
             search_songs: Vec::new(),
+            search_artists: Vec::new(),
             search_albums: Vec::new(),
             search_playlists: Vec::new(),
             detail: None,
+            artist_detail: None,
             snap,
             snap_synced_at: now,
             last_agent_pos_sec: init_pos,
@@ -503,6 +533,8 @@ impl AppState {
             mouse_x: -1.0,
             mouse_y: -1.0,
             drag_target: DragTarget::None,
+            text_selection: None,
+            input_all_selected: false,
             art_decode_requested: HashSet::new(),
             pending_gpu_art: Vec::new(),
             clear_blur_lyrics_flag: false,
@@ -707,11 +739,13 @@ impl AppState {
                 UiMsg::SearchLoaded {
                     term,
                     songs,
+                    artists,
                     albums,
                     playlists,
                 } => {
                     self.search_term_shown = term;
                     self.search_songs = songs;
+                    self.search_artists = artists;
                     self.search_albums = albums;
                     self.search_playlists = playlists;
                     self.loading_text = None;
@@ -723,6 +757,10 @@ impl AppState {
                     if !same {
                         self.navigate_to(ActiveView::Detail);
                     }
+                    self.loading_text = None;
+                }
+                UiMsg::ArtistLoaded(artist) => {
+                    self.artist_detail = Some(artist);
                     self.loading_text = None;
                 }
                 UiMsg::LyricsLoaded { song_id, lines } => {
@@ -946,14 +984,26 @@ impl AppState {
             active = true;
         }
 
+        let speed = self.settings.anim_speed;
+        let dt_spring = if speed <= 0.01 {
+            1.0
+        } else {
+            (dt * speed.clamp(0.4, 2.5)).min(0.08)
+        };
+        let dt_scroll = if speed <= 0.01 {
+            1.0
+        } else {
+            (dt * speed.clamp(0.65, 2.2)).min(0.08)
+        };
+
         // Smooth 240Hz wheel scroll springs
-        if self.page_scroll.step(dt, SPRING_PAGE_SCROLL, 0.25, 1.0) {
+        if self.page_scroll.step(dt_scroll, SPRING_PAGE_SCROLL, 0.25, 1.0) {
             active = true;
         }
-        if self.sidebar_scroll.step(dt, SPRING_PAGE_SCROLL, 0.25, 1.0) {
+        if self.sidebar_scroll.step(dt_scroll, SPRING_PAGE_SCROLL, 0.25, 1.0) {
             active = true;
         }
-        if self.queue_scroll.step(dt, SPRING_PAGE_SCROLL, 0.25, 1.0) {
+        if self.queue_scroll.step(dt_scroll, SPRING_PAGE_SCROLL, 0.25, 1.0) {
             active = true;
         }
 
@@ -965,7 +1015,7 @@ impl AppState {
         } else {
             SPRING_PRESS_OUT
         };
-        if self.play_press_spring.step(dt, pp, 0.001, 0.005) {
+        if self.play_press_spring.step(dt_spring, pp, 0.001, 0.005) {
             active = true;
         }
 
@@ -994,14 +1044,14 @@ impl AppState {
                     }
                 };
                 self.lyric_blur_springs[i].set_target(t_blur);
-                if self.lyric_focus_springs[i].step(dt, SPRING_LYRIC_FOCUS, 0.002, 0.01) {
+                if self.lyric_focus_springs[i].step(dt_spring, SPRING_LYRIC_FOCUS, 0.002, 0.01) {
                     active = true;
                 }
-                if self.lyric_blur_springs[i].step(dt, SPRING_LYRIC_BLUR, 0.02, 0.05) {
+                if self.lyric_blur_springs[i].step(dt_spring, SPRING_LYRIC_BLUR, 0.02, 0.05) {
                     active = true;
                 }
             }
-            if self.lyrics_scroll_spring.step(dt, SPRING_LYRIC_SCROLL, 0.25, 1.0) {
+            if self.lyrics_scroll_spring.step(dt_scroll, SPRING_LYRIC_SCROLL, 0.25, 1.0) {
                 active = true;
             }
         }
@@ -1019,18 +1069,57 @@ impl AppState {
 
     // ---- Navigation & Continuity Transitions ----
 
+    #[inline]
+    pub fn anim_dur(&self, base_s: f32) -> f32 {
+        let spd = self.settings.anim_speed;
+        if spd <= 0.01 {
+            0.001
+        } else {
+            (base_s / spd.clamp(0.4, 2.5)).max(0.02)
+        }
+    }
+
+    /// Returns the currently highlighted text slice (UTF-16 accurate) or active input text when selected.
+    pub fn selected_text_string(&self) -> Option<String> {
+        if let Some(ref sel) = self.text_selection {
+            let lo = sel.anchor.min(sel.caret);
+            let hi = sel.anchor.max(sel.caret);
+            if hi > lo {
+                let u16s: Vec<u16> = sel.text.encode_utf16().collect();
+                let hi_c = hi.min(u16s.len());
+                let lo_c = lo.min(hi_c);
+                if hi_c > lo_c {
+                    return Some(String::from_utf16_lossy(&u16s[lo_c..hi_c]));
+                }
+            }
+        }
+        if self.input_all_selected {
+            let s = match self.focused_input {
+                InputField::Search => self.search_query.as_str(),
+                InputField::DisplayName => self.display_name_input.as_str(),
+                InputField::AvatarUrl => self.avatar_url_input.as_str(),
+                InputField::None => "",
+            };
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+        None
+    }
+
     pub fn trigger_page_transition(&mut self, dir: PageTransitionDir, dur_s: f32) {
         let now = Instant::now();
         self.need_stage_snapshot = true;
         self.page_trans_dir = dir;
         self.page_trans_track = AnimTrack::settled(0.0, now);
         self.page_trans_track
-            .set_target(1.0, dur_s, EaseKind::NyxSpring, now);
+            .set_target(1.0, self.anim_dur(dur_s), EaseKind::NyxSpring, now);
         self.page_trans_anim = 0.0;
     }
 
     pub fn navigate_to(&mut self, view: ActiveView) {
-        let dir = if view == ActiveView::Detail {
+        self.text_selection = None;
+        let dir = if matches!(view, ActiveView::Detail | ActiveView::Artist) {
             PageTransitionDir::Forward
         } else {
             PageTransitionDir::Tab
@@ -1052,22 +1141,25 @@ impl AppState {
             self.set_immersive(false);
         }
         self.focused_input = InputField::None;
+        self.input_all_selected = false;
     }
 
     pub fn navigate_back(&mut self) {
         let Some(prev) = self.nav_history.pop() else {
             return;
         };
+        self.text_selection = None;
         let prev_scroll = self.nav_scroll_history.pop().unwrap_or(0.0);
         let leaving_detail = self.active_view == ActiveView::Detail;
 
         // Launch reverse 1:1 Shared-Element FLIP from Detail Hero -> Origin Card!
-        if leaving_detail {
+        if leaving_detail && self.settings.anim_speed > 0.01 {
             if let (Some(from_rect), Some(ref detail)) = (self.rect_detail_hero, &self.detail) {
                 let target_key = self.detail_source_card_key.clone().filter(|k| self.card_rects.contains_key(k));
                 if let Some(key) = target_key {
                     let now = Instant::now();
                     let to_r = if key.starts_with("sb:") { 6.0 } else { 10.0 };
+                    let dur = self.anim_dur(0.40);
                     self.artwork_flight = Some(ArtworkFlight {
                         from_rect,
                         from_radius: 16.0,
@@ -1076,7 +1168,7 @@ impl AppState {
                         target: FlightTarget::Card(key),
                         track: {
                             let mut t = AnimTrack::settled(0.0, now);
-                            t.set_target(1.0, 0.40, EaseKind::NyxSpring, now);
+                            t.set_target(1.0, dur, EaseKind::NyxSpring, now);
                             t
                         },
                     });
@@ -1088,6 +1180,7 @@ impl AppState {
         self.active_view = prev;
         self.page_scroll.snap(prev_scroll);
         self.focused_input = InputField::None;
+        self.input_all_selected = false;
     }
 
     pub fn set_immersive(&mut self, open: bool) {
@@ -1095,10 +1188,14 @@ impl AppState {
         if open == self.immersive_open && !self.cinema_mode {
             return;
         }
+        self.text_selection = None;
         let art_url = self.current_art_url();
+        let d_imm = self.anim_dur(0.42);
+        let d_cin = self.anim_dur(0.38);
         if open {
-            if !art_url.is_empty() {
+            if !art_url.is_empty() && self.settings.anim_speed > 0.01 {
                 if let Some(from) = self.rect_dock_cover {
+                    let df = self.anim_dur(0.44);
                     self.artwork_flight = Some(ArtworkFlight {
                         from_rect: from,
                         from_radius: 9.0,
@@ -1107,7 +1204,7 @@ impl AppState {
                         target: FlightTarget::ImmersiveCover,
                         track: {
                             let mut t = AnimTrack::settled(0.0, now);
-                            t.set_target(1.0, 0.44, EaseKind::NyxSpring, now);
+                            t.set_target(1.0, df, EaseKind::NyxSpring, now);
                             t
                         },
                     });
@@ -1115,16 +1212,17 @@ impl AppState {
             }
             self.immersive_open = true;
             self.cinema_mode = false;
-            self.imm_track.set_target(1.0, 0.42, EaseKind::NyxSpring, now);
-            self.cinema_track.set_target(0.0, 0.38, EaseKind::NyxSpring, now);
+            self.imm_track.set_target(1.0, d_imm, EaseKind::NyxSpring, now);
+            self.cinema_track.set_target(0.0, d_cin, EaseKind::NyxSpring, now);
         } else {
             let from = if self.cinema_mode {
                 self.rect_cin_cover.or(self.rect_imm_cover)
             } else {
                 self.rect_imm_cover
             };
-            if !art_url.is_empty() {
+            if !art_url.is_empty() && self.settings.anim_speed > 0.01 {
                 if let Some(fr) = from {
+                    let df = self.anim_dur(0.42);
                     self.artwork_flight = Some(ArtworkFlight {
                         from_rect: fr,
                         from_radius: if self.cinema_mode { 16.0 } else { 18.0 },
@@ -1133,7 +1231,7 @@ impl AppState {
                         target: FlightTarget::DockCover,
                         track: {
                             let mut t = AnimTrack::settled(0.0, now);
-                            t.set_target(1.0, 0.42, EaseKind::NyxSpring, now);
+                            t.set_target(1.0, df, EaseKind::NyxSpring, now);
                             t
                         },
                     });
@@ -1141,8 +1239,8 @@ impl AppState {
             }
             self.immersive_open = false;
             self.cinema_mode = false;
-            self.imm_track.set_target(0.0, 0.38, EaseKind::NyxSpring, now);
-            self.cinema_track.set_target(0.0, 0.38, EaseKind::NyxSpring, now);
+            self.imm_track.set_target(0.0, d_cin, EaseKind::NyxSpring, now);
+            self.cinema_track.set_target(0.0, d_cin, EaseKind::NyxSpring, now);
         }
     }
 
@@ -1151,11 +1249,13 @@ impl AppState {
         if open == self.cinema_mode {
             return;
         }
+        self.text_selection = None;
         let art_url = self.current_art_url();
         if open {
-            if !art_url.is_empty() {
+            if !art_url.is_empty() && self.settings.anim_speed > 0.01 {
                 let from = self.rect_imm_cover.or(self.rect_dock_cover);
                 if let Some(fr) = from {
+                    let df = self.anim_dur(0.48);
                     self.artwork_flight = Some(ArtworkFlight {
                         from_rect: fr,
                         from_radius: if self.immersive_open { 18.0 } else { 9.0 },
@@ -1164,7 +1264,7 @@ impl AppState {
                         target: FlightTarget::CinemaCover,
                         track: {
                             let mut t = AnimTrack::settled(0.0, now);
-                            t.set_target(1.0, 0.48, EaseKind::NyxSpring, now);
+                            t.set_target(1.0, df, EaseKind::NyxSpring, now);
                             t
                         },
                     });
@@ -1172,12 +1272,15 @@ impl AppState {
             }
             self.immersive_open = true;
             self.cinema_mode = true;
-            self.imm_track.set_target(1.0, 0.36, EaseKind::NyxSpring, now);
-            self.cinema_track.set_target(1.0, 0.46, EaseKind::NyxSpring, now);
+            let d1 = self.anim_dur(0.36);
+            let d2 = self.anim_dur(0.46);
+            self.imm_track.set_target(1.0, d1, EaseKind::NyxSpring, now);
+            self.cinema_track.set_target(1.0, d2, EaseKind::NyxSpring, now);
             self.audio_device = win_audio::get_default_output_device();
         } else {
-            if !art_url.is_empty() {
+            if !art_url.is_empty() && self.settings.anim_speed > 0.01 {
                 if let Some(fr) = self.rect_cin_cover {
+                    let df = self.anim_dur(0.44);
                     self.artwork_flight = Some(ArtworkFlight {
                         from_rect: fr,
                         from_radius: 16.0,
@@ -1186,14 +1289,15 @@ impl AppState {
                         target: FlightTarget::ImmersiveCover,
                         track: {
                             let mut t = AnimTrack::settled(0.0, now);
-                            t.set_target(1.0, 0.44, EaseKind::NyxSpring, now);
+                            t.set_target(1.0, df, EaseKind::NyxSpring, now);
                             t
                         },
                     });
                 }
             }
             self.cinema_mode = false;
-            self.cinema_track.set_target(0.0, 0.42, EaseKind::NyxSpring, now);
+            let d2 = self.anim_dur(0.42);
+            self.cinema_track.set_target(0.0, d2, EaseKind::NyxSpring, now);
         }
     }
 
@@ -1201,22 +1305,25 @@ impl AppState {
         let now = Instant::now();
         self.immersive_tab = tab;
         let target = if tab == ImmersiveTab::Queue { 1.0 } else { 0.0 };
+        let dur = self.anim_dur(0.36);
         self.imm_tab_pill_track
-            .set_target(target, 0.36, EaseKind::PillSpring, now);
+            .set_target(target, dur, EaseKind::PillSpring, now);
     }
 
     pub fn toggle_cinema_panel(&mut self, tab: ImmersiveTab) {
         let now = Instant::now();
         if !self.cinema_right_collapsed && self.immersive_tab == tab {
             self.cinema_right_collapsed = true;
+            let dur = self.anim_dur(0.44);
             self.cinema_collapse_track
-                .set_target(1.0, 0.44, EaseKind::NyxSpring, now);
+                .set_target(1.0, dur, EaseKind::NyxSpring, now);
         } else {
             self.set_immersive_tab(tab);
             if self.cinema_right_collapsed {
                 self.cinema_right_collapsed = false;
+                let dur = self.anim_dur(0.44);
                 self.cinema_collapse_track
-                    .set_target(0.0, 0.44, EaseKind::NyxSpring, now);
+                    .set_target(0.0, dur, EaseKind::NyxSpring, now);
             }
         }
     }
@@ -1360,20 +1467,23 @@ impl AppState {
         let now = Instant::now();
         self.detail_source_card_key = card_key.map(String::from);
         if let Some(key) = card_key {
-            if let Some(fr) = self.card_rects.get(key).copied() {
-                let from_r = if key.starts_with("sb:") { 6.0 } else { 10.0 };
-                self.artwork_flight = Some(ArtworkFlight {
-                    from_rect: fr,
-                    from_radius: from_r,
-                    to_radius: 16.0,
-                    artwork_url: card.artwork.clone(),
-                    target: FlightTarget::DetailHero,
-                    track: {
-                        let mut t = AnimTrack::settled(0.0, now);
-                        t.set_target(1.0, 0.42, EaseKind::NyxSpring, now);
-                        t
-                    },
-                });
+            if self.settings.anim_speed > 0.01 {
+                if let Some(fr) = self.card_rects.get(key).copied() {
+                    let from_r = if key.starts_with("sb:") { 6.0 } else { 10.0 };
+                    let dur = self.anim_dur(0.42);
+                    self.artwork_flight = Some(ArtworkFlight {
+                        from_rect: fr,
+                        from_radius: from_r,
+                        to_radius: 16.0,
+                        artwork_url: card.artwork.clone(),
+                        target: FlightTarget::DetailHero,
+                        track: {
+                            let mut t = AnimTrack::settled(0.0, now);
+                            t.set_target(1.0, dur, EaseKind::NyxSpring, now);
+                            t
+                        },
+                    });
+                }
             }
         }
         let same_detail = self.active_view == ActiveView::Detail;
@@ -1550,6 +1660,11 @@ impl AppState {
                         .and_then(Value::as_array)
                         .map(|a| a.iter().filter_map(parse_track).collect())
                         .unwrap_or_default();
+                    let artists = v
+                        .get("artists")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(|x| parse_card(x, "artists")).collect())
+                        .unwrap_or_default();
                     let albums = v
                         .get("albums")
                         .and_then(Value::as_array)
@@ -1563,6 +1678,7 @@ impl AppState {
                     let _ = tx.send(UiMsg::SearchLoaded {
                         term,
                         songs,
+                        artists,
                         albums,
                         playlists,
                     });
@@ -1570,6 +1686,89 @@ impl AppState {
                 Err(e) => {
                     let _ = tx.send(UiMsg::Toast {
                         text: format!("搜尋失敗：{e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        });
+    }
+
+    /// Opens the full Apple Music Artist Detail page (avatar, genres, bio, station, top songs, albums & singles).
+    pub fn open_artist(&mut self, artist_name: String, artist_id: Option<String>) {
+        let clean_name = artist_name.trim().to_string();
+        if clean_name.is_empty() && artist_id.as_deref().unwrap_or("").is_empty() {
+            return;
+        }
+        let same_artist = self.active_view == ActiveView::Artist;
+        self.artist_detail = Some(ArtistDetail {
+            id: artist_id.clone().unwrap_or_default(),
+            name: clean_name.clone(),
+            artwork: String::new(),
+            genres: Vec::new(),
+            bio: String::new(),
+            station_id: String::new(),
+            top_songs: Vec::new(),
+            albums: Vec::new(),
+            singles: Vec::new(),
+        });
+        self.loading_text = Some(format!("正在載入藝人「{clean_name}」…"));
+        if same_artist {
+            self.trigger_page_transition(PageTransitionDir::Forward, 0.36);
+            self.page_scroll.snap(0.0);
+            if self.immersive_open || self.cinema_mode {
+                self.set_immersive(false);
+            }
+        } else {
+            self.navigate_to(ActiveView::Artist);
+        }
+
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let params = json!({
+                "artistId": artist_id.unwrap_or_default(),
+                "artistName": clean_name,
+                "lang": "zh-TW"
+            });
+            match am_api::rpc_get_artist_detail(&params).await {
+                Ok(resp) => {
+                    let a = resp.get("artist").unwrap_or(&resp);
+                    let detail = ArtistDetail {
+                        id: a.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                        name: a
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&clean_name)
+                            .to_string(),
+                        artwork: a.get("artwork").and_then(Value::as_str).unwrap_or("").to_string(),
+                        genres: a
+                            .get("genres")
+                            .and_then(Value::as_array)
+                            .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                            .unwrap_or_default(),
+                        bio: a.get("bio").and_then(Value::as_str).unwrap_or("").to_string(),
+                        station_id: a.get("stationId").and_then(Value::as_str).unwrap_or("").to_string(),
+                        top_songs: a
+                            .get("topSongs")
+                            .and_then(Value::as_array)
+                            .map(|arr| arr.iter().filter_map(parse_track).collect())
+                            .unwrap_or_default(),
+                        albums: a
+                            .get("albums")
+                            .and_then(Value::as_array)
+                            .map(|arr| arr.iter().filter_map(|x| parse_card(x, "albums")).collect())
+                            .unwrap_or_default(),
+                        singles: a
+                            .get("singles")
+                            .and_then(Value::as_array)
+                            .map(|arr| arr.iter().filter_map(|x| parse_card(x, "albums")).collect())
+                            .unwrap_or_default(),
+                    };
+                    let _ = tx.send(UiMsg::ArtistLoaded(detail));
+                }
+                Err(e) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("無法載入藝人頁面：{e}"),
                         is_error: true,
                     });
                 }
