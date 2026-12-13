@@ -8,6 +8,7 @@ use crate::am_agent::AgentTrack;
 use crate::am_api::{self, TimedWord};
 use crate::gpu::{color_rgba, GlassParams, GpuEngine};
 use crate::icons::{draw_icon, Icon};
+use crate::lyrics_ext::LyricsSourcePref;
 use crate::physics::{cjk_stroke_attenuation, lerp, lerp_clamped, RectF};
 use crate::state::{
     format_ms, format_time, rgb_f32_to_u32, ActivePlatform, ActiveView, AppState, CollectionCard,
@@ -125,6 +126,9 @@ pub enum UiAction {
     CheckForUpdates,
     DownloadAndInstallUpdate,
     RefreshSpotifyHome,
+    ToggleLyricsSourceMenu(f32, f32, bool),
+    CloseLyricsSourceMenu,
+    SetLyricsSourcePref(LyricsSourcePref),
 }
 
 #[derive(Clone, Debug)]
@@ -638,6 +642,7 @@ pub fn render_frame(
     if state.track_menu.is_some()
         || state.create_playlist_modal.is_some()
         || state.spotify_device_menu_open
+        || state.lyrics_source_menu.is_some()
     {
         gpu.capture_and_blur_backdrop();
     }
@@ -649,6 +654,9 @@ pub fn render_frame(
     }
     if state.spotify_device_menu_open {
         render_spotify_device_menu(gpu, state, pal, w, h, &mut frame);
+    }
+    if state.lyrics_source_menu.is_some() {
+        render_lyrics_source_menu(gpu, state, pal, w, h, &mut frame);
     }
 
     // ---- LAYER 4: Toast Notification ----
@@ -4270,6 +4278,67 @@ fn render_immersive_overlay(
         );
     }
 
+    // Lyrics / Translation source switcher pill directly below Album (Immersive Mode)
+    if has_np {
+        let pill_y = cover_r.bottom() + if album.is_empty() { 78.0 } else { 102.0 } + slide_y;
+        let src_disp = if state.lyrics_source_pref == LyricsSourcePref::Auto {
+            if state.lyrics_source.is_empty() {
+                "詞源：自動最佳 ▾".to_string()
+            } else {
+                format!("{} ▾", state.lyrics_source)
+            }
+        } else {
+            format!("詞源：{} ▾", state.lyrics_source_pref.label())
+        };
+        let pw = (src_disp.chars().count() as f32 * 8.6 + 34.0)
+            .clamp(118.0, cover_sz.max(160.0));
+        let pr = RectF::new(left_x, pill_y, pw, 26.0);
+        let hov = pr.contains(state.mouse_x, state.mouse_y) || state.lyrics_source_menu.is_some();
+        gpu.fill_squircle(
+            pr,
+            13.0,
+            color_rgba(
+                if pal.is_light { 0x0f172a } else { 0xffffff },
+                (if hov { 0.14 } else { 0.08 }) * imm_content_a,
+            ),
+        );
+        gpu.stroke_squircle(
+            pr,
+            13.0,
+            color_rgba(
+                if pal.is_light { 0x0f172a } else { 0xffffff },
+                (if hov { 0.28 } else { 0.14 }) * imm_content_a,
+            ),
+            1.0,
+        );
+        gpu.set_brush(if hov { tp } else { ts });
+        draw_icon(
+            &gpu.dc,
+            &gpu.d2d_factory,
+            &gpu.round_stroke,
+            Icon::Lyrics,
+            pr.x + 14.0,
+            pr.y + 13.0,
+            12.5,
+            &gpu.brush.clone().into(),
+        );
+        gpu.draw_text(
+            &src_disp,
+            RectF::new(pr.x + 26.0, pr.y, pr.w - 34.0, pr.h),
+            11.5,
+            500,
+            if hov { tp } else { ts },
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        frame.push_hit(
+            pr,
+            UiAction::ToggleLyricsSourceMenu(pr.x, pr.bottom() + 6.0, false),
+            true,
+        );
+    }
+
     // Right column: Hardware-Blurred Spring1D Flowing Lyrics / Queue
     let right_x = cover_r.right() + 48.0;
     let right_r = RectF::new(
@@ -5077,6 +5146,65 @@ fn render_cinema_overlay(
         let rw = (body_x + body_w - rx).max(200.0);
         let right_r = RectF::new(rx, 58.0, rw, (h - 90.0).max(200.0));
         render_lyrics_or_queue(gpu, state, pal, right_r, true, right_op, frame);
+    }
+
+    // Bottom-right corner Lyrics / Translation Source Switcher Pill (Full-Screen Cinema Mode)
+    if state.snap.now_playing.is_some() && cin_t > 0.15 {
+        let src_disp = if state.lyrics_source_pref == LyricsSourcePref::Auto {
+            if state.lyrics_source.is_empty() {
+                "詞源：自動最佳 ▾".to_string()
+            } else {
+                format!("{} ▾", state.lyrics_source)
+            }
+        } else {
+            format!("詞源：{} ▾", state.lyrics_source_pref.label())
+        };
+        let pw = (src_disp.chars().count() as f32 * 8.6 + 34.0).clamp(118.0, 260.0);
+        let pr = RectF::new(w - pw - 26.0, h - 44.0, pw, 28.0);
+        let hov = pr.contains(mx, my) || state.lyrics_source_menu.is_some();
+        gpu.fill_squircle(
+            pr,
+            14.0,
+            color_rgba(
+                if pal.is_light { 0xffffff } else { 0x0f1119 },
+                (if hov { 0.46 } else { 0.30 }) * cin_t,
+            ),
+        );
+        gpu.stroke_squircle(
+            pr,
+            14.0,
+            color_rgba(
+                if pal.is_light { 0x0f172a } else { 0xffffff },
+                (if hov { 0.30 } else { 0.16 }) * cin_t,
+            ),
+            1.0,
+        );
+        gpu.set_brush(if hov { tp } else { ts });
+        draw_icon(
+            &gpu.dc,
+            &gpu.d2d_factory,
+            &gpu.round_stroke,
+            Icon::Lyrics,
+            pr.x + 14.0,
+            pr.y + 14.0,
+            12.5,
+            &gpu.brush.clone().into(),
+        );
+        gpu.draw_text(
+            &src_disp,
+            RectF::new(pr.x + 26.0, pr.y, pr.w - 34.0, pr.h),
+            11.5,
+            500,
+            if hov { tp } else { ts },
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        frame.push_hit(
+            pr,
+            UiAction::ToggleLyricsSourceMenu(pr.right(), pr.y - 6.0, true),
+            true,
+        );
     }
 
     // Cinema Topbar rendered LAST (highest z-order!) so scrolled lyrics can NEVER cover or block clicks!
@@ -6482,6 +6610,137 @@ fn render_spotify_device_menu(
     }
 }
 
+fn render_lyrics_source_menu(
+    gpu: &mut GpuEngine,
+    state: &AppState,
+    pal: Palette,
+    w: f32,
+    h: f32,
+    frame: &mut UiFrame,
+) {
+    let Some((ax, ay, open_up)) = state.lyrics_source_menu else {
+        return;
+    };
+    let mx = state.mouse_x;
+    let my = state.mouse_y;
+    frame.push_hit(
+        RectF::new(0.0, 0.0, w, h),
+        UiAction::CloseLyricsSourceMenu,
+        false,
+    );
+
+    let items = LyricsSourcePref::ALL;
+    let menu_w = 228.0f32;
+    let header_h = 36.0f32;
+    let row_h = 33.0f32;
+    let menu_h = header_h + (items.len() as f32) * row_h + 12.0;
+
+    let px = if open_up {
+        (ax - menu_w).clamp(16.0, (w - menu_w - 16.0).max(16.0))
+    } else {
+        ax.clamp(16.0, (w - menu_w - 16.0).max(16.0))
+    };
+    let py = if open_up {
+        (ay - menu_h).clamp(48.0, (h - menu_h - 16.0).max(48.0))
+    } else if ay + menu_h > h - 18.0 {
+        (ay - menu_h - 36.0).clamp(48.0, (h - menu_h - 16.0).max(48.0))
+    } else {
+        ay.clamp(48.0, (h - menu_h - 16.0).max(48.0))
+    };
+    let mr = RectF::new(px, py, menu_w, menu_h);
+
+    gpu.draw_directional_shadow(mr, 16.0, 0.90, pal.is_light, None, 1.0);
+    gpu.draw_liquid_glass(GlassParams {
+        rect: mr,
+        radius: 16.0,
+        is_light: pal.is_light,
+        tint_rgb: pal.glass_tint_rgb,
+        tint_strength: if pal.is_light { 0.44 } else { 0.38 },
+        refraction_px: 13.0,
+        dispersion_px: 1.6,
+        accent_rgb: pal.accent_solid_rgb,
+        accent_mix: 0.22,
+        extra_glow: 0.18,
+    });
+    gpu.fill_squircle(
+        mr,
+        16.0,
+        color_rgba(
+            if pal.is_light { 0xffffff } else { 0x10121b },
+            if pal.is_light { 0.22 } else { 0.18 },
+        ),
+    );
+    gpu.stroke_squircle(
+        mr,
+        16.0,
+        color_rgba(0xffffff, if pal.is_light { 0.72 } else { 0.22 }),
+        1.0,
+    );
+    frame.push_hit(mr, UiAction::Occlude, false);
+
+    gpu.draw_text(
+        "切換歌詞與翻譯詞源",
+        RectF::new(mr.x + 14.0, mr.y + 8.0, menu_w - 28.0, 22.0),
+        12.0,
+        700,
+        pal.text_secondary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    gpu.fill_squircle(
+        RectF::new(mr.x + 12.0, mr.y + header_h - 1.0, menu_w - 24.0, 1.0),
+        0.5,
+        pal.border_subtle,
+    );
+
+    let mut cy = mr.y + header_h + 5.0;
+    for pref in items {
+        let rr = RectF::new(mr.x + 7.0, cy, menu_w - 14.0, row_h);
+        let active = state.lyrics_source_pref == pref;
+        let hov = rr.contains(mx, my);
+        if active {
+            gpu.fill_squircle(rr, 9.0, pal.accent_soft);
+        } else if hov {
+            gpu.fill_squircle(rr, 9.0, pal.hover_wash);
+        }
+        let dot_c = if active { pal.accent_ink } else { pal.text_muted };
+        gpu.fill_squircle(
+            RectF::new(rr.x + 11.0, rr.y + (rr.h - 6.0) * 0.5, 6.0, 6.0),
+            3.0,
+            if active {
+                dot_c
+            } else {
+                color_rgba(if pal.is_light { 0x0f172a } else { 0xffffff }, 0.22)
+            },
+        );
+        gpu.draw_text(
+            pref.label(),
+            RectF::new(rr.x + 24.0, rr.y, rr.w - 48.0, rr.h),
+            12.5,
+            if active { 700 } else { 500 },
+            if active { pal.text_primary } else { pal.text_secondary },
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        if active {
+            gpu.draw_text(
+                "✓",
+                RectF::new(rr.right() - 24.0, rr.y, 16.0, rr.h),
+                12.0,
+                700,
+                pal.accent_ink,
+                false,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                false,
+            );
+        }
+        frame.push_hit(rr, UiAction::SetLyricsSourcePref(pref), true);
+        cy += row_h;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_slider(
     gpu: &mut GpuEngine,
@@ -6797,6 +7056,27 @@ pub fn handle_action(
             state.load_library();
             state.poll_spotify_playback_now();
             state.refresh_spotify_devices();
+        }
+        UiAction::ToggleLyricsSourceMenu(ax, ay, open_up) => {
+            if state.lyrics_source_menu.is_some() {
+                state.lyrics_source_menu = None;
+            } else {
+                state.lyrics_source_menu = Some((ax, ay, open_up));
+            }
+        }
+        UiAction::CloseLyricsSourceMenu => state.lyrics_source_menu = None,
+        UiAction::SetLyricsSourcePref(pref) => {
+            state.lyrics_source_menu = None;
+            state.lyrics_source_pref = pref;
+            state.clear_blur_lyrics_flag = true;
+            let now = Instant::now();
+            state.toast = Some((
+                format!("已切換詞源：{}", pref.label()),
+                false,
+                now,
+                now + std::time::Duration::from_secs(3),
+            ));
+            state.refetch_current_lyrics();
         }
     }
 }

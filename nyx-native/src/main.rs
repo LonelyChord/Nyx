@@ -728,6 +728,8 @@ unsafe extern "system" fn wnd_proc(
                     }
                 } else if ctx.state.spotify_device_menu_open {
                     ctx.state.spotify_device_menu_open = false;
+                } else if ctx.state.lyrics_source_menu.is_some() {
+                    ctx.state.lyrics_source_menu = None;
                 } else if ctx.state.track_menu.is_some() {
                     ctx.state.track_menu = None;
                 } else if ctx.state.cinema_mode {

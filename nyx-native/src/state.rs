@@ -7,6 +7,7 @@ use crate::am_agent::{self, AgentTrack, NativePlaybackSnapshot};
 use crate::am_api::{self, LyricLine};
 use crate::art_cache;
 use crate::discord_rpc::{DiscordActivityPayload, DiscordRpcState, DEFAULT_DISCORD_APP_ID};
+use crate::lyrics_ext::LyricsSourcePref;
 use crate::physics::{AnimTrack, EaseKind, RectF, Spring1D, SPRING_LYRIC_BLUR, SPRING_LYRIC_FOCUS, SPRING_LYRIC_SCROLL, SPRING_PAGE_SCROLL, SPRING_PRESS_IN, SPRING_PRESS_OUT};
 use crate::settings::{self, GpuiSettings};
 use crate::spotify_api::{self, SpotifyAuth, SpotifyDevice, SpotifyPlaybackState};
@@ -438,6 +439,8 @@ pub struct AppState {
     pub immersive_tab: ImmersiveTab,
     pub lyrics_song_id: String,
     pub lyrics_source: String,
+    pub lyrics_source_pref: LyricsSourcePref,
+    pub lyrics_source_menu: Option<(f32, f32, bool)>,
     pub lyrics_lines: Vec<LyricLine>,
     pub lyrics_loading: bool,
     pub lyric_focus_springs: Vec<Spring1D>,
@@ -634,6 +637,8 @@ impl AppState {
             immersive_tab: ImmersiveTab::Lyrics,
             lyrics_song_id: String::new(),
             lyrics_source: String::new(),
+            lyrics_source_pref: LyricsSourcePref::Auto,
+            lyrics_source_menu: None,
             lyrics_lines: Vec::new(),
             lyrics_loading: false,
             lyric_focus_springs: Vec::new(),
@@ -2838,6 +2843,7 @@ impl AppState {
         self.clear_blur_lyrics_flag = true;
         let want_translation = self.settings.lyrics_translation;
         let want_third_party = self.settings.third_party_lyrics;
+        let source_pref = self.lyrics_source_pref;
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let tx_prog = tx.clone();
@@ -2849,6 +2855,7 @@ impl AppState {
                 duration_ms,
                 want_translation,
                 want_third_party,
+                source_pref,
                 move |partial| {
                     let _ = tx_prog.send(UiMsg::LyricsLoaded {
                         song_id: sid_prog.clone(),
