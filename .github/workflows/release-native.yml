@@ -1,0 +1,61 @@
+name: Release Nyx Native
+
+on:
+  push:
+    tags:
+      - 'native-v*'
+  workflow_dispatch:
+
+jobs:
+  publish-native:
+    permissions:
+      contents: write
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: nyx-native -> target
+
+      - name: Build nyx-native release
+        working-directory: nyx-native
+        run: cargo build --release
+
+      - name: Package portable zip (nyx-native.exe + amp_proxy.dll)
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag -or $tag -eq "feat/native-d2d-hlsl") { $tag = "native-v0.4.0" }
+          $stage = "dist-native"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "nyx-native/target/release/nyx-native.exe" "$stage/nyx-native.exe"
+          Copy-Item "nyx-native/target/release/amp_proxy.dll" "$stage/amp_proxy.dll"
+          $zipName = "Nyx-Native-$tag-win-x64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipName -Force
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/native-v')
+        with:
+          name: "Nyx Native ${{ github.ref_name }}"
+          files: ${{ env.ZIP_NAME }}
+          body: |
+            ## Nyx Native (${{ github.ref_name }})
+
+            純原生 Rust + Win32 + DirectComposition + Direct2D 1.1 + D3D11 HLSL + DirectWrite 打造的超輕量 Apple Music Windows 客戶端（免安裝可攜版、待機 0% CPU、約 75 MB 記憶體）。
+
+            ### 主要特色
+            - **光學液態玻璃與 240Hz 流暢動畫**：真實即時內容折射液態玻璃膠囊、FP16 旋轉極光背景、C1 連續曲率 Squircle 圓角、封面 FLIP 飛躍轉場與可調動畫速度（`0.6x`–`1.75x`／關閉）。
+            - **多源逐字歌詞與繁體中文翻譯**：Apple Music 官方逐字與 `ttmlLocalizations` 優先，自動補全 AMLL TTML DB、網易雲 YRC／人工翻譯與 LRCLIB，含繁體化與本機快取、字內羽化掃光、演唱行 1.38× 放大、硬體高斯景深與可拖曳捲動條。
+            - **完整曲庫與播放控制**：直連 `AMPLibraryAgent` 支援高解析無損／無損／空間音訊／高品質 AAC、WASAPI 音量平衡（Sound Check）、音量自動記憶、電台播放、藝人詳細頁、液態玻璃右鍵／`•••` 選單、文字拖曳反白複製、中英混排字體切換，以及關閉視窗縮至系統匣背景播放。
+
+            ### 使用方式
+            解壓縮後直接執行 `nyx-native.exe` 即可（請保持 `amp_proxy.dll` 與執行檔在同一資料夾，並需已安裝與登入 Microsoft Store 版 Apple Music）。
