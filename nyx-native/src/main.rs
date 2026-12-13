@@ -18,6 +18,7 @@ mod settings;
 #[path = "../../nyx-gpui/src/win_audio.rs"]
 mod win_audio;
 
+mod apple_login;
 mod gpu;
 mod icons;
 mod lyrics_ext;
@@ -262,6 +263,7 @@ impl WindowCtx {
             InputField::AvatarUrl => Some(&mut self.state.avatar_url_input),
             InputField::NewPlaylistName => Some(&mut self.state.new_playlist_input),
             InputField::SpotifyClientId => Some(&mut self.state.spotify_client_id_input),
+            InputField::AppleToken => Some(&mut self.state.apple_token_input),
         }
     }
 }
@@ -713,7 +715,7 @@ unsafe extern "system" fn wnd_proc(
                         if clear_first {
                             buf.clear();
                         }
-                        if buf.len() < 512 {
+                        if buf.len() < 4096 {
                             buf.push(ch);
                             ctx.dirty = true;
                         }
@@ -811,6 +813,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                         InputField::NewPlaylistName => ctx.state.submit_create_playlist(),
                         InputField::SpotifyClientId => ctx.state.start_spotify_login(),
+                        InputField::AppleToken => ctx.state.submit_apple_manual_token(),
                         InputField::None => {}
                     }
                     ctx.dirty = true;
@@ -821,7 +824,7 @@ unsafe extern "system" fn wnd_proc(
                         let clean: String = text
                             .chars()
                             .filter(|c| !c.is_control())
-                            .take(512)
+                            .take(4096)
                             .collect();
                         let clear_all = ctx.state.input_all_selected;
                         ctx.state.input_all_selected = false;

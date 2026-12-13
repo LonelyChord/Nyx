@@ -65,6 +65,7 @@ pub enum InputField {
     AvatarUrl,
     NewPlaylistName,
     SpotifyClientId,
+    AppleToken,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,6 +218,7 @@ pub enum UiMsg {
     ArtDecoded(DecodedArt),
     ProfileSynced,
     FontsReady,
+    AppleAuthDone(Result<am_api::AuthStore, String>),
     Toast {
         text: String,
         is_error: bool,
@@ -362,6 +364,9 @@ pub struct AppState {
     pub spotify_active_device: Option<SpotifyDevice>,
     pub spotify_device_menu_open: bool,
     pub last_sp_poll_at: Instant,
+    pub apple_token_input: String,
+    pub apple_auth_in_progress: bool,
+    pub apple_manual_token_open: bool,
     pub active_view: ActiveView,
     pub nav_history: Vec<ActiveView>,
     pub nav_scroll_history: Vec<f32>,
@@ -558,6 +563,9 @@ impl AppState {
             spotify_active_device: None,
             spotify_device_menu_open: false,
             last_sp_poll_at: now - Duration::from_secs(5),
+            apple_token_input: String::new(),
+            apple_auth_in_progress: false,
+            apple_manual_token_open: false,
             active_view: ActiveView::Home,
             nav_history: Vec::new(),
             nav_scroll_history: Vec::new(),
@@ -1093,6 +1101,49 @@ impl AppState {
                 UiMsg::FontsReady => {
                     self.reload_fonts_flag = true;
                 }
+                UiMsg::AppleAuthDone(res) => {
+                    self.apple_auth_in_progress = false;
+                    match res {
+                        Ok(auth) => {
+                            self.apple_token_input.clear();
+                            self.apple_manual_token_open = false;
+                            if self.focused_input == InputField::AppleToken {
+                                self.focused_input = InputField::None;
+                            }
+                            if !auth.user_avatar.is_empty() {
+                                self.ensure_art_loaded(&auth.user_avatar);
+                            }
+                            let sf = auth.storefront.to_ascii_uppercase();
+                            let who = if auth.user_name.is_empty() {
+                                format!("地區：{sf}")
+                            } else {
+                                format!("{}（{sf}）", auth.user_name)
+                            };
+                            let now = Instant::now();
+                            self.toast = Some((
+                                format!("已登入 Apple Music：{who}"),
+                                false,
+                                now,
+                                now + Duration::from_secs(4),
+                            ));
+                            self.apple_cache.loaded = false;
+                            if self.active_platform == ActivePlatform::AppleMusic {
+                                self.loading_text = Some("正在從 Apple Music 同步曲庫…".to_string());
+                                self.load_home();
+                                self.load_library();
+                            }
+                        }
+                        Err(e) => {
+                            let now = Instant::now();
+                            self.toast = Some((
+                                e,
+                                true,
+                                now,
+                                now + Duration::from_secs(4),
+                            ));
+                        }
+                    }
+                }
                 UiMsg::Toast { text, is_error } => {
                     let now = Instant::now();
                     if is_error {
@@ -1431,6 +1482,7 @@ impl AppState {
                 InputField::AvatarUrl => self.avatar_url_input.as_str(),
                 InputField::NewPlaylistName => self.new_playlist_input.as_str(),
                 InputField::SpotifyClientId => self.spotify_client_id_input.as_str(),
+                InputField::AppleToken => self.apple_token_input.as_str(),
                 InputField::None => "",
             };
             if !s.is_empty() {
@@ -1874,6 +1926,98 @@ impl AppState {
             let res = spotify_api::start_oauth_pkce(cid).await;
             let _ = tx.send(UiMsg::SpotifyAuthDone(res));
         });
+    }
+
+    pub fn start_apple_webview_login(&mut self, clear_cookies: bool) {
+        if self.apple_auth_in_progress || crate::apple_login::is_login_window_open() {
+            return;
+        }
+        self.apple_auth_in_progress = true;
+        let now = Instant::now();
+        self.toast = Some((
+            "正在開啟 Apple Music 官方登入視窗，完成登入後將自動關閉…".to_string(),
+            false,
+            now,
+            now + Duration::from_secs(4),
+        ));
+        let tx = self.tx.clone();
+        let rt = self.rt.clone();
+        crate::apple_login::launch_login_window(clear_cookies, move |capture_res| match capture_res
+        {
+            Ok(payload) => {
+                rt.spawn(async move {
+                    let dev_opt = if payload.developer_token.is_empty() {
+                        None
+                    } else {
+                        Some(payload.developer_token.as_str())
+                    };
+                    let sf_opt = if payload.storefront.is_empty() {
+                        None
+                    } else {
+                        Some(payload.storefront.as_str())
+                    };
+                    let res = am_api::set_and_verify_credentials(
+                        &payload.user_token,
+                        dev_opt,
+                        sf_opt,
+                        None,
+                        None,
+                    )
+                    .await;
+                    let _ = tx.send(UiMsg::AppleAuthDone(res));
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(UiMsg::AppleAuthDone(Err(e)));
+            }
+        });
+    }
+
+    pub fn submit_apple_manual_token(&mut self) {
+        if self.apple_auth_in_progress {
+            return;
+        }
+        let raw = self.apple_token_input.trim().to_string();
+        if raw.len() < 16 {
+            let now = Instant::now();
+            self.toast = Some((
+                "請貼上有效的 media-user-token（或含 media-user-token 的 Cookie）".to_string(),
+                true,
+                now,
+                now + Duration::from_secs(4),
+            ));
+            return;
+        }
+        self.apple_auth_in_progress = true;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = am_api::set_and_verify_credentials(&raw, None, None, None, None).await;
+            let _ = tx.send(UiMsg::AppleAuthDone(res));
+        });
+    }
+
+    pub fn logout_apple(&mut self) {
+        am_api::clear_user_auth();
+        self.apple_cache = PlatformCache::default();
+        self.loved_ids.clear();
+        if self.active_platform == ActivePlatform::AppleMusic {
+            self.shelves.clear();
+            self.top_albums.clear();
+            self.top_playlists.clear();
+            self.top_songs.clear();
+            self.playlists.clear();
+            self.lib_albums.clear();
+            self.lib_songs.clear();
+            self.recent_tracks.clear();
+            self.loading_text = None;
+        }
+        let now = Instant::now();
+        self.toast = Some((
+            "已登出 Apple Music 帳戶".to_string(),
+            false,
+            now,
+            now + Duration::from_secs(3),
+        ));
     }
 
     pub fn logout_spotify(&mut self) {

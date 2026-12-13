@@ -117,6 +117,10 @@ pub enum UiAction {
     CloseSpotifyDeviceMenu,
     RefreshSpotifyDevices,
     TransferSpotifyDevice(String, String),
+    StartAppleLogin(bool),
+    SubmitAppleManualToken,
+    ToggleAppleManualToken,
+    LogoutApple,
 }
 
 #[derive(Clone, Debug)]
@@ -1257,19 +1261,23 @@ fn render_sidebar_user_pill(
         }
     } else {
         let auth = am_api::get_auth_snapshot();
-        let nm = if !state.settings.display_name.trim().is_empty() {
-            state.settings.display_name.trim().to_string()
-        } else if !auth.user_name.is_empty() {
-            auth.user_name.clone()
+        if !am_api::is_authorized() {
+            ("登入 Apple Music".to_string(), String::new(), APPLE_RED)
         } else {
-            "Apple Music".to_string()
-        };
-        let av = if !state.settings.avatar_url.trim().is_empty() {
-            state.settings.avatar_url.trim().to_string()
-        } else {
-            auth.user_avatar.clone()
-        };
-        (nm, av, APPLE_RED)
+            let nm = if !state.settings.display_name.trim().is_empty() {
+                state.settings.display_name.trim().to_string()
+            } else if !auth.user_name.is_empty() {
+                auth.user_name.clone()
+            } else {
+                "Apple Music".to_string()
+            };
+            let av = if !state.settings.avatar_url.trim().is_empty() {
+                state.settings.avatar_url.trim().to_string()
+            } else {
+                auth.user_avatar.clone()
+            };
+            (nm, av, APPLE_RED)
+        }
     };
     if !avatar_src.is_empty() {
         state.ensure_art_loaded(&avatar_src);
@@ -1329,6 +1337,15 @@ fn render_main_stage(
     let mut y = stage.y + 26.0 - state.page_scroll.pos;
     if !state.nav_history.is_empty() {
         y += 34.0;
+    }
+
+    if state.active_platform == ActivePlatform::AppleMusic
+        && !am_api::is_authorized()
+        && state.active_view != ActiveView::Settings
+    {
+        render_apple_login_stage(gpu, state, pal, stage, frame);
+        state.page_scroll_max = 0.0;
+        return;
     }
 
     if state.active_platform == ActivePlatform::Spotify
@@ -2450,6 +2467,210 @@ fn render_track_rows(
     y0 + (tracks.len() as f32) * pitch
 }
 
+fn render_apple_login_stage(
+    gpu: &mut GpuEngine,
+    state: &AppState,
+    pal: Palette,
+    stage: RectF,
+    frame: &mut UiFrame,
+) {
+    let cw = (stage.w - 64.0).clamp(360.0, 540.0);
+    let ch = if state.apple_manual_token_open { 386.0 } else { 312.0 };
+    let cx = stage.x + (stage.w - cw) * 0.5;
+    let cy = (stage.y + ((stage.h - 110.0 - ch) * 0.45).max(26.0)).max(stage.y + 24.0);
+    let card = RectF::new(cx, cy, cw, ch);
+
+    gpu.draw_directional_shadow(card, 20.0, 0.90, pal.is_light, Some([0.98, 0.18, 0.28]), pal.alpha);
+    gpu.fill_squircle(card, 20.0, pal.card_bg);
+    gpu.stroke_squircle(
+        card,
+        20.0,
+        color_rgba(APPLE_RED, if pal.is_light { 0.30 } else { 0.38 } * pal.alpha),
+        1.2,
+    );
+
+    let px = card.x + 28.0;
+    let pw = card.w - 56.0;
+    let mut y = card.y + 26.0;
+
+    // Apple Red badge pill
+    let badge = RectF::new(px, y, 226.0, 24.0);
+    gpu.fill_squircle(
+        badge,
+        12.0,
+        color_rgba(APPLE_RED, if pal.is_light { 0.13 } else { 0.22 } * pal.alpha),
+    );
+    gpu.fill_squircle(
+        RectF::new(badge.x + 10.0, badge.y + 8.5, 7.0, 7.0),
+        3.5,
+        color_rgba(APPLE_RED, pal.alpha),
+    );
+    gpu.draw_text(
+        "Apple Music · 按需登入（0 常駐）",
+        RectF::new(badge.x + 22.0, badge.y, badge.w - 28.0, badge.h),
+        11.0,
+        600,
+        color_rgba(if pal.is_light { 0xbe123c } else { 0xfda4af }, pal.alpha),
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    y += 38.0;
+
+    // Title & Description
+    gpu.draw_text(
+        "登入你的 Apple Music 帳戶",
+        RectF::new(px, y, pw, 30.0),
+        22.0,
+        700,
+        pal.text_primary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    y += 36.0;
+    gpu.draw_text(
+        "點擊下方按鈕開啟一次性官方登入視窗；登入完成後 Nyx 會自動擷取憑證、偵測地區並立即銷毀視窗，平時維持 0 WebView2 與原生無損播放。",
+        RectF::new(px, y, pw, 44.0),
+        12.5,
+        400,
+        pal.text_secondary,
+        true,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    y += 58.0;
+
+    // Primary CTA: Ephemeral WebView2 Login Window
+    let cta_r = RectF::new(px, y, pw, 44.0);
+    let cta_hov = cta_r.contains(state.mouse_x, state.mouse_y);
+    let cta_bg = if state.apple_auth_in_progress {
+        color_rgba(APPLE_RED, 0.55 * pal.alpha)
+    } else if cta_hov {
+        color_rgba(0xff425c, pal.alpha)
+    } else {
+        color_rgba(APPLE_RED, pal.alpha)
+    };
+    gpu.fill_squircle(cta_r, 12.0, cta_bg);
+    gpu.draw_text(
+        if state.apple_auth_in_progress {
+            "等待官方登入視窗完成授權…"
+        } else {
+            "透過官方視窗登入 Apple Music"
+        },
+        cta_r,
+        14.0,
+        700,
+        color_rgba(0xffffff, pal.alpha),
+        false,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        false,
+    );
+    frame.push_hit(cta_r, UiAction::StartAppleLogin(false), true);
+    y += 58.0;
+
+    // Collapsible Manual Token Fallback Toggle
+    let tog_r = RectF::new(px, y, pw, 26.0);
+    let tog_hov = tog_r.contains(state.mouse_x, state.mouse_y);
+    gpu.draw_text(
+        if state.apple_manual_token_open {
+            "▾ 進階：手動貼上 media-user-token"
+        } else {
+            "▸ 進階：手動貼上 media-user-token（免 WebView2 備用）"
+        },
+        tog_r,
+        12.0,
+        600,
+        if tog_hov { pal.text_primary } else { pal.text_muted },
+        false,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        false,
+    );
+    frame.push_hit(tog_r, UiAction::ToggleAppleManualToken, true);
+    y += 32.0;
+
+    if state.apple_manual_token_open {
+        let in_r = RectF::new(px, y, pw - 96.0, 38.0);
+        let ok_r = RectF::new(in_r.right() + 8.0, y, 88.0, 38.0);
+        let foc = state.focused_input == InputField::AppleToken;
+        gpu.fill_squircle(in_r, 10.0, pal.input_bg);
+        gpu.stroke_squircle(
+            in_r,
+            10.0,
+            if foc { color_rgba(APPLE_RED, pal.alpha) } else { pal.border_bright },
+            if foc { 1.5 } else { 1.0 },
+        );
+        let text_r = in_r.inset(12.0, 0.0);
+        let val = &state.apple_token_input;
+        let sel_id = fnv1a64("input:apple_tok_stage", 1, 0);
+        if foc && state.input_all_selected && !val.is_empty() {
+            let hl = color_rgba(APPLE_RED, if pal.is_light { 0.25 } else { 0.42 });
+            gpu.draw_text_selection_highlight(
+                val,
+                text_r,
+                12.5,
+                400,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                0,
+                val.encode_utf16().count(),
+                hl,
+            );
+        }
+        let disp = if val.is_empty() {
+            if foc { "" } else { "貼上 media-user-token 或 Cookie…" }
+        } else {
+            val.as_str()
+        };
+        gpu.draw_text(
+            disp,
+            text_r,
+            12.5,
+            400,
+            if val.is_empty() { pal.text_muted } else { pal.text_primary },
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        if foc && !state.input_all_selected {
+            gpu.draw_text_caret(
+                val,
+                text_r,
+                12.5,
+                400,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                val.encode_utf16().count(),
+                color_rgba(APPLE_RED, pal.alpha),
+            );
+        }
+        frame.push_hit(in_r, UiAction::FocusInput(InputField::AppleToken), true);
+        frame.push_selectable(
+            sel_id,
+            text_r,
+            val,
+            12.5,
+            400,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
+
+        gpu.fill_squircle(ok_r, 10.0, color_rgba(APPLE_RED, pal.alpha));
+        gpu.draw_text(
+            "驗證登入",
+            ok_r,
+            12.5,
+            700,
+            color_rgba(0xffffff, pal.alpha),
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(ok_r, UiAction::SubmitAppleManualToken, true);
+    }
+}
+
 fn render_spotify_login_stage(
     gpu: &mut GpuEngine,
     state: &AppState,
@@ -2848,6 +3069,230 @@ fn render_settings_view(
     );
     frame.push_hit(apply_r, UiAction::ApplyProfile, true);
     y += 126.0;
+
+    // Apple Music Account card (On-demand ephemeral WebView2 login + manual token fallback)
+    let am_authed = am_api::is_authorized();
+    let am_auth = am_api::get_auth_snapshot();
+    let am_card_h = if !am_authed && state.apple_manual_token_open {
+        154.0f32
+    } else {
+        106.0f32
+    };
+    let am_r = RectF::new(x0, y, cw, am_card_h);
+    gpu.fill_squircle(am_r, 16.0, pal.card_bg);
+    gpu.stroke_squircle(
+        am_r,
+        16.0,
+        if am_authed {
+            color_rgba(APPLE_RED, 0.34 * pal.alpha)
+        } else {
+            pal.border_subtle
+        },
+        1.0,
+    );
+    gpu.fill_squircle(
+        RectF::new(am_r.x + 18.0, am_r.y + 21.0, 8.0, 8.0),
+        4.0,
+        color_rgba(APPLE_RED, pal.alpha),
+    );
+    gpu.draw_text(
+        "Apple Music 帳戶（按需官方登入視窗 · 0 常駐 WebView2）",
+        RectF::new(am_r.x + 32.0, am_r.y + 14.0, cw - 50.0, 22.0),
+        13.5,
+        600,
+        color_rgba(if pal.is_light { 0xbe123c } else { 0xfda4af }, pal.alpha),
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    if am_authed {
+        let sf = am_auth.storefront.to_ascii_uppercase();
+        let who = if am_auth.user_name.is_empty() {
+            format!("Apple Music（地區：{sf}）")
+        } else {
+            format!("{}（地區：{sf}）", am_auth.user_name)
+        };
+        gpu.draw_text(
+            &format!("已登入：{who}"),
+            RectF::new(am_r.x + 18.0, am_r.y + 44.0, cw - 270.0, 22.0),
+            13.5,
+            600,
+            pal.text_primary,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        gpu.draw_text(
+            "憑證已驗證；切換帳號將開啟一次性登入視窗並在完成後自動關閉",
+            RectF::new(am_r.x + 18.0, am_r.y + 68.0, cw - 270.0, 18.0),
+            12.0,
+            400,
+            pal.text_muted,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        let b_out = RectF::new(am_r.right() - 82.0, am_r.y + 48.0, 64.0, 34.0);
+        let b_sw = RectF::new(b_out.x - 102.0, am_r.y + 48.0, 94.0, 34.0);
+        gpu.fill_squircle(b_sw, 9.0, pal.input_bg);
+        gpu.stroke_squircle(b_sw, 9.0, pal.border_bright, 1.0);
+        gpu.draw_text(
+            if state.apple_auth_in_progress { "登入中…" } else { "切換帳號" },
+            b_sw,
+            12.5,
+            600,
+            pal.text_primary,
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(b_sw, UiAction::StartAppleLogin(true), true);
+
+        gpu.fill_squircle(b_out, 9.0, color_rgba(RED_ERR, 0.16 * pal.alpha));
+        gpu.stroke_squircle(b_out, 9.0, color_rgba(RED_ERR, 0.45 * pal.alpha), 1.0);
+        gpu.draw_text(
+            "登出",
+            b_out,
+            12.5,
+            600,
+            color_rgba(RED_ERR, pal.alpha),
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(b_out, UiAction::LogoutApple, true);
+    } else {
+        gpu.draw_text(
+            "尚未登入 Apple Music 帳戶",
+            RectF::new(am_r.x + 18.0, am_r.y + 44.0, cw - 290.0, 22.0),
+            13.5,
+            600,
+            pal.text_primary,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        gpu.draw_text(
+            "登入後自動同步個人歌單、喜愛歌曲與高解析無損串流",
+            RectF::new(am_r.x + 18.0, am_r.y + 68.0, cw - 290.0, 18.0),
+            12.0,
+            400,
+            pal.text_muted,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        let b_login = RectF::new(am_r.right() - 146.0, am_r.y + 48.0, 128.0, 34.0);
+        let b_man = RectF::new(b_login.x - 94.0, am_r.y + 48.0, 86.0, 34.0);
+        gpu.fill_squircle(b_man, 9.0, pal.input_bg);
+        gpu.stroke_squircle(b_man, 9.0, pal.border_subtle, 1.0);
+        gpu.draw_text(
+            "手動 Token",
+            b_man,
+            12.0,
+            600,
+            pal.text_secondary,
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(b_man, UiAction::ToggleAppleManualToken, true);
+
+        gpu.fill_squircle(b_login, 9.0, color_rgba(APPLE_RED, pal.alpha));
+        gpu.draw_text(
+            if state.apple_auth_in_progress { "登入視窗開啟中…" } else { "登入 Apple Music" },
+            b_login,
+            12.5,
+            700,
+            color_rgba(0xffffff, pal.alpha),
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(b_login, UiAction::StartAppleLogin(false), true);
+
+        if state.apple_manual_token_open {
+            let in_r = RectF::new(am_r.x + 18.0, am_r.y + 100.0, cw - 126.0, 36.0);
+            let ok_r = RectF::new(in_r.right() + 8.0, am_r.y + 100.0, 82.0, 36.0);
+            let foc = state.focused_input == InputField::AppleToken;
+            gpu.fill_squircle(in_r, 9.0, pal.input_bg);
+            gpu.stroke_squircle(
+                in_r,
+                9.0,
+                if foc { color_rgba(APPLE_RED, pal.alpha) } else { pal.border_subtle },
+                if foc { 1.4 } else { 1.0 },
+            );
+            let text_r = in_r.inset(10.0, 0.0);
+            let val = &state.apple_token_input;
+            let sel_id = fnv1a64("input:settings_apple_tok", 1, 0);
+            if foc && state.input_all_selected && !val.is_empty() {
+                let hl = color_rgba(APPLE_RED, if pal.is_light { 0.25 } else { 0.42 });
+                gpu.draw_text_selection_highlight(
+                    val,
+                    text_r,
+                    12.5,
+                    400,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    0,
+                    val.encode_utf16().count(),
+                    hl,
+                );
+            }
+            let disp = if val.is_empty() {
+                if foc { "" } else { "貼上 media-user-token 或 Cookie…" }
+            } else {
+                val.as_str()
+            };
+            gpu.draw_text(
+                disp,
+                text_r,
+                12.5,
+                400,
+                if val.is_empty() { pal.text_muted } else { pal.text_primary },
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            if foc && !state.input_all_selected {
+                gpu.draw_text_caret(
+                    val,
+                    text_r,
+                    12.5,
+                    400,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    val.encode_utf16().count(),
+                    color_rgba(APPLE_RED, pal.alpha),
+                );
+            }
+            frame.push_hit(in_r, UiAction::FocusInput(InputField::AppleToken), true);
+            frame.push_selectable(
+                sel_id,
+                text_r,
+                val,
+                12.5,
+                400,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            );
+
+            gpu.fill_squircle(ok_r, 9.0, color_rgba(APPLE_RED, pal.alpha));
+            gpu.draw_text(
+                "驗證",
+                ok_r,
+                12.5,
+                700,
+                color_rgba(0xffffff, pal.alpha),
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            );
+            frame.push_hit(ok_r, UiAction::SubmitAppleManualToken, true);
+        }
+    }
+    y += am_card_h + 18.0;
 
     // Spotify Dual-Platform Account & Connect card
     let sp_authed = spotify_api::is_authorized();
@@ -6032,5 +6477,11 @@ pub fn handle_action(
         UiAction::CloseSpotifyDeviceMenu => state.spotify_device_menu_open = false,
         UiAction::RefreshSpotifyDevices => state.refresh_spotify_devices(),
         UiAction::TransferSpotifyDevice(id, name) => state.transfer_spotify_device(id, name),
+        UiAction::StartAppleLogin(clear_cookies) => state.start_apple_webview_login(clear_cookies),
+        UiAction::SubmitAppleManualToken => state.submit_apple_manual_token(),
+        UiAction::ToggleAppleManualToken => {
+            state.apple_manual_token_open = !state.apple_manual_token_open;
+        }
+        UiAction::LogoutApple => state.logout_apple(),
     }
 }
