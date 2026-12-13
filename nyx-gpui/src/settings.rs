@@ -35,6 +35,20 @@ pub struct GpuiSettings {
     pub english_font: String,
     #[serde(default = "default_anim_speed")]
     pub anim_speed: f32,
+    #[serde(default = "default_volume")]
+    pub volume: f64,
+    #[serde(default = "default_audio_quality")]
+    pub audio_quality: String,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+}
+
+fn default_volume() -> f64 {
+    0.75
+}
+
+fn default_audio_quality() -> String {
+    "hi-res".to_string()
 }
 
 fn default_anim_speed() -> f32 {
@@ -74,6 +88,9 @@ impl Default for GpuiSettings {
             font_family: default_font_family(),
             english_font: default_english_font(),
             anim_speed: default_anim_speed(),
+            volume: default_volume(),
+            audio_quality: default_audio_quality(),
+            close_to_tray: true,
         }
     }
 }

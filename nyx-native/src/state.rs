@@ -53,6 +53,7 @@ pub enum DragTarget {
     DockVol,
     CinemaSeek,
     CinemaVol,
+    LyricsScroll,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -379,6 +380,7 @@ pub struct AppState {
     pub lyric_focus_springs: Vec<Spring1D>,
     pub lyric_blur_springs: Vec<Spring1D>,
     pub lyrics_scroll_spring: Spring1D,
+    pub lyrics_scroll_max: f32,
     pub lyrics_scroll_initialized: bool,
     pub manual_lyrics_scroll_until: Option<Instant>,
     pub hovered_lyric_idx: Option<usize>,
@@ -424,6 +426,7 @@ pub struct AppState {
     pub rect_dock_vol: Option<RectF>,
     pub rect_cin_seek: Option<RectF>,
     pub rect_cin_vol: Option<RectF>,
+    pub rect_lyrics_track: Option<RectF>,
     pub card_rects: HashMap<String, RectF>,
 
     // Pointer interaction & Floating Menus / Modals
@@ -454,9 +457,13 @@ pub struct AppState {
 impl AppState {
     pub fn new(rt: tokio::runtime::Handle, rpc: Arc<DiscordRpcState>) -> Self {
         let (tx, rx) = mpsc::channel();
-        let snap = am_agent::get_snapshot();
-        let init_pos = snap.position_sec;
         let loaded_settings = settings::load_settings();
+        let saved_vol = loaded_settings.volume.clamp(0.0, 1.0);
+        am_agent::set_initial_volume(saved_vol);
+        am_agent::set_audio_quality(&loaded_settings.audio_quality);
+        let mut snap = am_agent::get_snapshot();
+        snap.volume = saved_vol;
+        let init_pos = snap.position_sec;
         let init_name = loaded_settings.display_name.clone();
         let init_avatar = loaded_settings.avatar_url.clone();
         let audio_device = win_audio::get_default_output_device();
@@ -509,7 +516,7 @@ impl AppState {
             last_vol_ipc_at: now - Duration::from_secs(1),
             loved_song_id: String::new(),
             is_loved: false,
-            pre_mute_volume: 0.7,
+            pre_mute_volume: if saved_vol > 0.05 { saved_vol } else { 0.7 },
             show_remaining_time: true,
             immersive_open: false,
             cinema_mode: false,
@@ -522,6 +529,7 @@ impl AppState {
             lyric_focus_springs: Vec::new(),
             lyric_blur_springs: Vec::new(),
             lyrics_scroll_spring: Spring1D::settled(0.0),
+            lyrics_scroll_max: 0.0,
             lyrics_scroll_initialized: false,
             manual_lyrics_scroll_until: None,
             hovered_lyric_idx: None,
@@ -559,6 +567,7 @@ impl AppState {
             rect_dock_vol: None,
             rect_cin_seek: None,
             rect_cin_vol: None,
+            rect_lyrics_track: None,
             card_rects: HashMap::new(),
             mouse_x: -1.0,
             mouse_y: -1.0,
@@ -1421,15 +1430,29 @@ impl AppState {
         }
     }
 
-    // ---- Sliders (SetCapture 240Hz Dragging) ----
+    // ---- Sliders & Lyrics Scrollbar (SetCapture 240Hz Dragging) ----
 
-    pub fn apply_slider_x(&mut self, target: DragTarget, mouse_x: f32) {
+    pub fn apply_slider(&mut self, target: DragTarget, mouse_x: f32, mouse_y: f32) {
+        if target == DragTarget::LyricsScroll {
+            let Some(r) = self.rect_lyrics_track else {
+                return;
+            };
+            if r.h <= 1.0 || self.lyrics_scroll_max <= 0.0 {
+                return;
+            }
+            let frac = ((mouse_y - r.y) / r.h).clamp(0.0, 1.0);
+            let next = frac * self.lyrics_scroll_max;
+            self.lyrics_scroll_spring.snap(next);
+            self.lyrics_scroll_initialized = true;
+            self.manual_lyrics_scroll_until = Some(Instant::now() + Duration::from_secs(5));
+            return;
+        }
         let rect = match target {
             DragTarget::DockSeek => self.rect_dock_seek,
             DragTarget::DockVol => self.rect_dock_vol,
             DragTarget::CinemaSeek => self.rect_cin_seek,
             DragTarget::CinemaVol => self.rect_cin_vol,
-            DragTarget::None => None,
+            DragTarget::LyricsScroll | DragTarget::None => None,
         };
         let Some(r) = rect else { return; };
         if r.w <= 1.0 {
@@ -1445,13 +1468,14 @@ impl AppState {
             }
             DragTarget::DockVol | DragTarget::CinemaVol => {
                 self.snap.volume = frac;
+                self.settings.volume = frac;
                 let now = Instant::now();
                 if now.duration_since(self.last_vol_ipc_at) >= Duration::from_millis(35) {
                     self.last_vol_ipc_at = now;
                     self.send_control("volume", Some(frac));
                 }
             }
-            DragTarget::None => {}
+            DragTarget::LyricsScroll | DragTarget::None => {}
         }
     }
 
@@ -1472,7 +1496,12 @@ impl AppState {
             }
             DragTarget::DockVol | DragTarget::CinemaVol => {
                 self.last_vol_ipc_at = Instant::now();
+                self.settings.volume = self.snap.volume.clamp(0.0, 1.0);
+                self.save_settings();
                 self.send_control("volume", Some(self.snap.volume));
+            }
+            DragTarget::LyricsScroll => {
+                self.manual_lyrics_scroll_until = Some(Instant::now() + Duration::from_secs(4));
             }
             DragTarget::None => {}
         }
@@ -2198,12 +2227,35 @@ impl AppState {
         if self.snap.volume > 0.01 {
             self.pre_mute_volume = self.snap.volume;
             self.snap.volume = 0.0;
+            self.settings.volume = 0.0;
+            self.save_settings();
             self.send_control("volume", Some(0.0));
         } else {
             let v = self.pre_mute_volume.max(0.35);
             self.snap.volume = v;
+            self.settings.volume = v;
+            self.save_settings();
             self.send_control("volume", Some(v));
         }
+    }
+
+    pub fn set_audio_quality(&mut self, quality: String) {
+        self.settings.audio_quality = quality.clone();
+        am_agent::set_audio_quality(&quality);
+        self.save_settings();
+        let label = match quality.as_str() {
+            "aac" => "高品質 AAC（256kbps）",
+            "lossless" => "無損 ALAC（最高 24-bit/48kHz）",
+            "atmos" => "空間音訊／杜比全景聲",
+            _ => "高解析度無損（最高 24-bit/192kHz）",
+        };
+        let now = Instant::now();
+        self.toast = Some((
+            format!("音質已設為「{label}」（將於下首或重播生效）"),
+            false,
+            now,
+            now + Duration::from_secs(3),
+        ));
     }
 
     pub fn sync_discord_rpc(&mut self, force: bool) {

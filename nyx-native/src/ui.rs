@@ -102,6 +102,8 @@ pub enum UiAction {
     SetFontFamily(String),
     SetEnglishFont(String),
     SetAnimSpeed(f32),
+    SetAudioQuality(String),
+    ToggleCloseToTray,
     ApplyProfile,
 }
 
@@ -735,7 +737,7 @@ fn render_topbar(
         rx -= 4.0;
     }
 
-    // Lossless quality indicator waveform
+    // Lossless / AAC live audio quality badge + waveform icon
     if state.snap.connected && state.snap.now_playing.is_some() {
         rx -= 30.0;
         let mut ac = pal.accent_ink;
@@ -751,6 +753,42 @@ fn render_topbar(
             15.0,
             &gpu.brush.clone().into(),
         );
+        let q_badge = if let Some(ref fmt) = state.snap.audio_format {
+            if let (Some(bd), Some(sr)) = (state.snap.bit_depth, state.snap.sample_rate) {
+                let khz = (sr as f32) / 1000.0;
+                if (khz - khz.round()).abs() < 0.05 {
+                    format!("{fmt} {bd}b/{:.0}k", khz)
+                } else {
+                    format!("{fmt} {bd}b/{khz:.1}k")
+                }
+            } else {
+                fmt.clone()
+            }
+        } else {
+            match state.settings.audio_quality.as_str() {
+                "aac" => "AAC".to_string(),
+                "lossless" => "ALAC".to_string(),
+                "atmos" => "Atmos".to_string(),
+                _ => "Hi-Res".to_string(),
+            }
+        };
+        if !q_badge.is_empty() {
+            let bw = (q_badge.chars().count() as f32 * 6.8 + 16.0).clamp(42.0, 126.0);
+            let br = RectF::new(rx - bw - 4.0, 12.0, bw, 20.0);
+            let mut bg = pal.accent_soft;
+            bg.a *= alpha;
+            gpu.fill_squircle(br, 6.0, bg);
+            gpu.draw_text(
+                &q_badge,
+                br,
+                10.5,
+                600,
+                ac,
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+        }
     }
 }
 
@@ -2394,7 +2432,7 @@ fn render_settings_view(
     y += 126.0;
 
     // Appearance & Motion toggles card
-    let card_r = RectF::new(x0, y, cw, 728.0);
+    let card_r = RectF::new(x0, y, cw, 842.0);
     gpu.fill_squircle(card_r, 16.0, pal.card_bg);
     gpu.stroke_squircle(card_r, 16.0, pal.border_subtle, 1.0);
     let mut ry = card_r.y + 18.0;
@@ -2590,6 +2628,55 @@ fn render_settings_view(
     }
     ry += 58.0;
 
+    // Audio quality selector
+    gpu.draw_text(
+        "串流音質設定",
+        RectF::new(card_r.x + 18.0, ry, 220.0, 22.0),
+        14.0,
+        600,
+        pal.text_primary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    gpu.draw_text(
+        "選擇無損 ALAC、高解析無損、空間音訊或省流量 AAC",
+        RectF::new(card_r.x + 18.0, ry + 22.0, 340.0, 18.0),
+        12.0,
+        400,
+        pal.text_muted,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    let q_opts = [
+        ("hi-res", "高解析無損", 78.0f32),
+        ("lossless", "無損", 52.0f32),
+        ("atmos", "空間音訊", 68.0f32),
+        ("aac", "高品質 AAC", 78.0f32),
+    ];
+    let mut qx = card_r.right() - 18.0;
+    for &(qid, lbl, bw) in q_opts.iter().rev() {
+        qx -= bw;
+        let r = RectF::new(qx, ry + 4.0, bw, 32.0);
+        let active = state.settings.audio_quality == qid;
+        gpu.fill_squircle(r, 9.0, if active { pal.accent_soft } else { pal.input_bg });
+        gpu.stroke_squircle(r, 9.0, if active { pal.accent_ink } else { pal.border_subtle }, 1.2);
+        gpu.draw_text(
+            lbl,
+            r,
+            12.0,
+            600,
+            if active { pal.text_primary } else { pal.text_secondary },
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(r, UiAction::SetAudioQuality(qid.to_string()), true);
+        qx -= 6.0;
+    }
+    ry += 58.0;
+
     let toggles = [
         ("依專輯封面動態取色", "自動強化封面主色並柔和平滑過渡", state.settings.dynamic_accent, UiAction::ToggleDynamicAccent),
         ("FP16 旋轉極光背景", "384×384 浮點多層旋轉流光＋TPDF 零斷層抖動", state.settings.ambient_glow, UiAction::ToggleAmbientGlow),
@@ -2597,6 +2684,7 @@ fn render_settings_view(
         ("流動逐字歌詞動效", "240Hz 羽化掃光、漢字防過曝微光與二階彈簧", state.settings.karaoke_words, UiAction::ToggleKaraoke),
         ("歌詞中文翻譯", "優先取官方／AMLL／網易雲人工翻譯，缺漏自動補全繁中並快取", state.settings.lyrics_translation, UiAction::ToggleLyricsTranslation),
         ("第三方逐字歌詞補全", "Apple Music 缺少逐字時，自動從 AMLL 與網易雲補齊逐字", state.settings.third_party_lyrics, UiAction::ToggleThirdPartyLyrics),
+        ("關閉視窗後背景播放", "點擊關閉按鈕縮至系統匣繼續播放（系統匣右鍵可完全結束）", state.settings.close_to_tray, UiAction::ToggleCloseToTray),
         ("Discord 狀態同步", "即時顯示播放曲目與剩餘時間", state.settings.discord_rpc, UiAction::ToggleDiscordRpc),
     ];
     for (title, desc, on, act) in toggles {
@@ -2670,7 +2758,7 @@ fn render_settings_view(
         false,
     );
 
-    y + 748.0
+    y + 862.0
 }
 
 // ---- Immersive Lyrics & Queue Overlay (Mainline Nyx Canonical Two-Column Layout) ----
@@ -3308,54 +3396,6 @@ fn render_cinema_overlay(
     }
     frame.push_hit(full, UiAction::Occlude, false);
 
-    // Cinema Topbar: centered pill handle + subtle window controls
-    frame.drag_caption_rect = RectF::new(0.0, 0.0, w - 160.0, 44.0);
-    let handle_r = RectF::new(w * 0.5 - 24.0, 16.0, 48.0, 6.0);
-    let handle_hit = handle_r.inset(-12.0, -10.0);
-    gpu.fill_squircle(
-        handle_r,
-        3.0,
-        color_rgba(
-            if pal.is_light { 0x0f172a } else { 0xffffff },
-            if handle_hit.contains(mx, my) { 0.58 * cin_t } else { 0.28 * cin_t },
-        ),
-    );
-    frame.push_hit(handle_hit, UiAction::SetCinema(false), true);
-
-    let mut rx = w - 12.0;
-    for (ic, act, is_close) in [
-        (Icon::WinClose, UiAction::WinClose, true),
-        (Icon::WinMax, UiAction::WinMax, false),
-        (Icon::WinMin, UiAction::WinMin, false),
-        (Icon::Down, UiAction::SetCinema(false), false),
-    ] {
-        rx -= 32.0;
-        let br = RectF::new(rx, 8.0, 30.0, 28.0);
-        let hov = br.contains(mx, my);
-        if hov {
-            gpu.fill_squircle(
-                br,
-                8.0,
-                if is_close { color_rgba(0xe81123, 0.95) } else { pal.hover_wash },
-            );
-        }
-        let mut c = if hov && is_close { color_rgba(0xffffff, 1.0) } else { pal.text_secondary };
-        c.a *= cin_t;
-        gpu.set_brush(c);
-        draw_icon(
-            &gpu.dc,
-            &gpu.d2d_factory,
-            &gpu.round_stroke,
-            ic,
-            br.x + 15.0,
-            br.y + 14.0,
-            13.0,
-            &gpu.brush.clone().into(),
-        );
-        frame.push_hit(br, act, true);
-        rx -= 4.0;
-    }
-
     let art = state.current_art_url();
     let hide_cov = state.artwork_flight.as_ref().is_some_and(|f| {
         matches!(
@@ -3677,8 +3717,58 @@ fn render_cinema_overlay(
     if right_op > 0.02 {
         let rx = left_x + deck_w + 64.0;
         let rw = (body_x + body_w - rx).max(200.0);
-        let right_r = RectF::new(rx, 54.0, rw, (h - 86.0).max(200.0));
+        let right_r = RectF::new(rx, 58.0, rw, (h - 90.0).max(200.0));
         render_lyrics_or_queue(gpu, state, pal, right_r, true, right_op, frame);
+    }
+
+    // Cinema Topbar rendered LAST (highest z-order!) so scrolled lyrics can NEVER cover or block clicks!
+    let topbar_r = RectF::new(0.0, 0.0, w, 46.0);
+    frame.push_hit(topbar_r, UiAction::Occlude, false);
+    frame.drag_caption_rect = RectF::new(0.0, 0.0, w - 160.0, 46.0);
+    let handle_r = RectF::new(w * 0.5 - 24.0, 16.0, 48.0, 6.0);
+    let handle_hit = handle_r.inset(-14.0, -12.0);
+    gpu.fill_squircle(
+        handle_r,
+        3.0,
+        color_rgba(
+            if pal.is_light { 0x0f172a } else { 0xffffff },
+            if handle_hit.contains(mx, my) { 0.62 * cin_t } else { 0.32 * cin_t },
+        ),
+    );
+    frame.push_hit(handle_hit, UiAction::SetCinema(false), true);
+
+    let mut rx = w - 12.0;
+    for (ic, act, is_close) in [
+        (Icon::WinClose, UiAction::WinClose, true),
+        (Icon::WinMax, UiAction::WinMax, false),
+        (Icon::WinMin, UiAction::WinMin, false),
+        (Icon::Down, UiAction::SetCinema(false), false),
+    ] {
+        rx -= 32.0;
+        let br = RectF::new(rx, 8.0, 30.0, 28.0);
+        let hov = br.contains(mx, my);
+        if hov {
+            gpu.fill_squircle(
+                br,
+                8.0,
+                if is_close { color_rgba(0xe81123, 0.95) } else { pal.hover_wash },
+            );
+        }
+        let mut c = if hov && is_close { color_rgba(0xffffff, 1.0) } else { pal.text_secondary };
+        c.a *= cin_t;
+        gpu.set_brush(c);
+        draw_icon(
+            &gpu.dc,
+            &gpu.d2d_factory,
+            &gpu.round_stroke,
+            ic,
+            br.x + 15.0,
+            br.y + 14.0,
+            13.0,
+            &gpu.brush.clone().into(),
+        );
+        frame.push_hit(br, act, true);
+        rx -= 4.0;
     }
 }
 
@@ -3808,6 +3898,7 @@ fn render_lyrics_or_queue(
                 }
                 let total_h = cur_y + 220.0;
                 let max_scroll = (total_h - area.h).max(0.0);
+                state.lyrics_scroll_max = max_scroll;
 
                 let user_override = state
                     .manual_lyrics_scroll_until
@@ -4023,7 +4114,16 @@ fn render_lyrics_or_queue(
                     }
 
                     if let Some(ms) = state.lyrics_lines[i].start {
-                        frame.push_hit(row_r, UiAction::SeekTo((ms as f64) / 1000.0), true);
+                        // Clip lyric hit region strictly to `area` so scrolled rows NEVER bleed over topbar/playbar!
+                        let hit_top = row_r.y.max(area.y);
+                        let hit_bot = row_r.bottom().min(area.bottom());
+                        if hit_bot > hit_top {
+                            frame.push_hit(
+                                RectF::new(row_r.x, hit_top, (row_r.w - 18.0).max(40.0), hit_bot - hit_top),
+                                UiAction::SeekTo((ms as f64) / 1000.0),
+                                true,
+                            );
+                        }
                     }
                 }
                 state.hovered_lyric_idx = new_hovered;
@@ -4047,20 +4147,33 @@ fn render_lyrics_or_queue(
                     }
                 }
 
-                // Subtle right-edge scrollbar thumb
+                // Draggable right-edge scrollbar track & thumb
                 if max_scroll > 40.0 {
                     let track_h = (area.h - 48.0).max(40.0);
-                    let thumb_h = (track_h * (area.h / total_h)).clamp(42.0, 120.0);
+                    let track_r = RectF::new(area.right() - 14.0, area.y + 24.0, 18.0, track_h);
+                    state.rect_lyrics_track = Some(track_r);
+                    let sb_active =
+                        track_r.contains(mx, my) || state.drag_target == DragTarget::LyricsScroll;
+                    let thumb_h = (track_h * (area.h / total_h)).clamp(44.0, 128.0);
                     let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
-                    let ty = area.y + 24.0 + frac * (track_h - thumb_h);
+                    let ty = track_r.y + frac * (track_h - thumb_h);
+                    let bar_rgb = if pal.is_light { 0x0f172a } else { 0xffffff };
+                    if sb_active {
+                        gpu.fill_squircle(
+                            RectF::new(area.right() - 7.0, track_r.y, 7.0, track_h),
+                            3.5,
+                            color_rgba(bar_rgb, 0.08 * panel_alpha),
+                        );
+                    }
+                    let tw = if sb_active { 7.0 } else { 4.5 };
                     gpu.fill_squircle(
-                        RectF::new(area.right() - 4.0, ty, 4.0, thumb_h),
-                        2.0,
-                        color_rgba(
-                            if pal.is_light { 0x0f172a } else { 0xffffff },
-                            0.20 * panel_alpha,
-                        ),
+                        RectF::new(area.right() - tw, ty, tw, thumb_h),
+                        tw * 0.5,
+                        color_rgba(bar_rgb, if sb_active { 0.56 } else { 0.24 } * panel_alpha),
                     );
+                    frame.push_hit(track_r, UiAction::StartDrag(DragTarget::LyricsScroll), true);
+                } else {
+                    state.rect_lyrics_track = None;
                 }
             }
         }
@@ -4122,8 +4235,13 @@ fn render_lyrics_or_queue(
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     false,
                 );
-                frame.push_hit(rr, UiAction::PlayQueueIdx(q.queue_index), true);
-                frame.push_context_track(rr, q.track.clone());
+                let hit_top = rr.y.max(area.y);
+                let hit_bot = rr.bottom().min(area.bottom());
+                if hit_bot > hit_top {
+                    let hr = RectF::new(rr.x, hit_top, rr.w, hit_bot - hit_top);
+                    frame.push_hit(hr, UiAction::PlayQueueIdx(q.queue_index), true);
+                    frame.push_context_track(hr, q.track.clone());
+                }
             }
         }
     }
@@ -4885,6 +5003,7 @@ pub fn handle_action(
     state: &mut AppState,
     action: UiAction,
     mouse_x: f32,
+    mouse_y: f32,
     hwnd: windows::Win32::Foundation::HWND,
 ) {
     use windows::Win32::UI::Input::KeyboardAndMouse::SetCapture;
@@ -5008,7 +5127,7 @@ pub fn handle_action(
         }
         UiAction::StartDrag(target) => {
             state.drag_target = target;
-            state.apply_slider_x(target, mouse_x);
+            state.apply_slider(target, mouse_x, mouse_y);
             unsafe {
                 SetCapture(hwnd);
             }
@@ -5085,6 +5204,11 @@ pub fn handle_action(
         }
         UiAction::SetAnimSpeed(spd) => {
             state.settings.anim_speed = spd;
+            state.save_settings();
+        }
+        UiAction::SetAudioQuality(q) => state.set_audio_quality(q),
+        UiAction::ToggleCloseToTray => {
+            state.settings.close_to_tray = !state.settings.close_to_tray;
             state.save_settings();
         }
         UiAction::ApplyProfile => {

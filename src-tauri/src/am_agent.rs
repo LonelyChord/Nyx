@@ -216,6 +216,33 @@ static DESIRED_SHUFFLE: AtomicBool = AtomicBool::new(false);
 static DESIRED_REPEAT: AtomicU8 = AtomicU8::new(0);
 static LAST_NOTIFY_MS: AtomicU64 = AtomicU64::new(0);
 static BOOT_INSTANT: Lazy<Instant> = Lazy::new(Instant::now);
+static AUDIO_QUALITY: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new("hi-res".to_string()));
+
+pub fn set_initial_volume(vol: f64) {
+    let clamped = vol.clamp(0.0, 1.0);
+    if let Ok(mut s) = SHARED.write() {
+        s.volume = clamped;
+    }
+}
+
+pub fn set_audio_quality(q: &str) {
+    let clean = match q.trim().to_ascii_lowercase().as_str() {
+        "aac" | "high" => "aac",
+        "lossless" => "lossless",
+        "atmos" | "spatial" => "atmos",
+        _ => "hi-res",
+    };
+    if let Ok(mut g) = AUDIO_QUALITY.write() {
+        *g = clean.to_string();
+    }
+}
+
+pub fn get_audio_quality() -> String {
+    AUDIO_QUALITY
+        .read()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "hi-res".to_string())
+}
 
 pub fn set_active_storefront(sf: &str) {
     let clean = sf.trim().to_ascii_lowercase();
@@ -1349,23 +1376,67 @@ mod win_com {
             ("kind", PlistValue::String(kind.to_string())),
         ]);
 
-        // Crucial: declare lossless/hi-res audioTraits so AMPLibraryAgent uses CMPlayer (ALAC Lossless)
-        // instead of falling back to legacy SNPlayer (AAC).
-        let traits: Vec<PlistValue> = if t.audio_traits.is_empty() {
-            ["hi-res-lossless", "lossless", "atmos", "spatial", "lossy-stereo"]
-                .into_iter()
-                .map(|s| PlistValue::String(s.to_string()))
-                .collect()
-        } else {
-            let mut v: Vec<PlistValue> = t
-                .audio_traits
-                .iter()
-                .map(|s| PlistValue::String(s.clone()))
-                .collect();
-            if !t.audio_traits.iter().any(|s| s == "lossy-stereo") {
-                v.push(PlistValue::String("lossy-stereo".to_string()));
+        // Apply user-selected audio quality tier via audioTraits so AMPLibraryAgent selects the matching stream tier.
+        let quality = get_audio_quality();
+        let traits: Vec<PlistValue> = match quality.as_str() {
+            "aac" => vec![PlistValue::String("lossy-stereo".to_string())],
+            "lossless" => {
+                let mut v: Vec<PlistValue> = t
+                    .audio_traits
+                    .iter()
+                    .filter(|s| s.as_str() != "hi-res-lossless" && s.as_str() != "atmos" && s.as_str() != "spatial")
+                    .map(|s| PlistValue::String(s.clone()))
+                    .collect();
+                if v.is_empty() {
+                    v.push(PlistValue::String("lossless".to_string()));
+                }
+                if !v.iter().any(|p| matches!(p, PlistValue::String(s) if s == "lossy-stereo")) {
+                    v.push(PlistValue::String("lossy-stereo".to_string()));
+                }
+                v
             }
-            v
+            "atmos" => {
+                if t.audio_traits.is_empty() {
+                    ["atmos", "spatial", "hi-res-lossless", "lossless", "lossy-stereo"]
+                        .into_iter()
+                        .map(|s| PlistValue::String(s.to_string()))
+                        .collect()
+                } else {
+                    let mut v: Vec<PlistValue> = t
+                        .audio_traits
+                        .iter()
+                        .map(|s| PlistValue::String(s.clone()))
+                        .collect();
+                    if !t.audio_traits.iter().any(|s| s == "lossy-stereo") {
+                        v.push(PlistValue::String("lossy-stereo".to_string()));
+                    }
+                    v
+                }
+            }
+            _ => {
+                // "hi-res": prioritize Hi-Res Lossless / Lossless stereo ALAC
+                if t.audio_traits.is_empty() {
+                    ["hi-res-lossless", "lossless", "lossy-stereo"]
+                        .into_iter()
+                        .map(|s| PlistValue::String(s.to_string()))
+                        .collect()
+                } else {
+                    let mut v: Vec<PlistValue> = t
+                        .audio_traits
+                        .iter()
+                        .filter(|s| s.as_str() != "atmos" && s.as_str() != "spatial")
+                        .map(|s| PlistValue::String(s.clone()))
+                        .collect();
+                    if v.is_empty() {
+                        v.push(PlistValue::String("hi-res-lossless".to_string()));
+                        v.push(PlistValue::String("lossless".to_string()));
+                    }
+                    if !v.iter().any(|p| matches!(p, PlistValue::String(s) if s == "lossy-stereo")) {
+                        v.push(PlistValue::String("lossy-stereo".to_string()));
+                    }
+                    v
+                }
+            }
         };
 
         let mut attrs = BTreeMap::new();

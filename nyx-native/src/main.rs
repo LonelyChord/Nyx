@@ -58,25 +58,101 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SPACE,
 };
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetWindowLongPtrW, GetWindowRect, IsIconic, IsZoomed, LoadCursorW, LoadIconW,
-    MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterClassExW,
-    SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND,
-    IDC_IBEAM, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_ALLINPUT, SIZE_MINIMIZED,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_CAPTURECHANGED, WM_CHAR,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HICON,
+    IsIconic, IsWindowVisible, IsZoomed, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
+    PeekMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    MF_SEPARATOR, MF_STRING, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_ALLINPUT,
+    SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN,
     WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
     WS_THICKFRAME,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_TRAYICON: u32 = WM_APP + 1;
+const TRAY_ICON_ID: u32 = 1;
+const TRAY_CMD_SHOW: usize = 1001;
+const TRAY_CMD_TOGGLE: usize = 1002;
+const TRAY_CMD_NEXT: usize = 1003;
+const TRAY_CMD_PREV: usize = 1004;
+const TRAY_CMD_QUIT: usize = 1005;
 
 const CF_UNICODETEXT: u32 = 13;
+
+fn add_tray_icon(hwnd: HWND, icon: HICON) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_TRAYICON,
+        hIcon: icon,
+        ..Default::default()
+    };
+    let tip = "Nyx — Apple Music";
+    for (i, u) in tip.encode_utf16().take(127).enumerate() {
+        nid.szTip[i] = u;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
+fn remove_tray_icon(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+fn show_tray_menu(hwnd: HWND, playing: bool) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_SHOW, w!("顯示 Nyx"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TRAY_CMD_TOGGLE,
+            if playing { w!("暫停播放") } else { w!("繼續播放") },
+        );
+        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_NEXT, w!("下一首"));
+        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_PREV, w!("上一首"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_QUIT, w!("完全結束 Nyx"));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            Some(0),
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+    }
+}
 
 fn app_data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
@@ -171,6 +247,7 @@ struct WindowCtx {
     pending_sel: Option<PendingTextSelect>,
     selecting_text: bool,
     tracking_leave: bool,
+    force_quit: bool,
     should_quit: bool,
 }
 
@@ -367,7 +444,7 @@ unsafe extern "system" fn wnd_proc(
 
             if ctx.state.drag_target != DragTarget::None {
                 let target = ctx.state.drag_target;
-                ctx.state.apply_slider_x(target, x);
+                ctx.state.apply_slider(target, x, y);
                 ctx.hover_hand = true;
                 ctx.hover_ibeam = false;
             } else if let Some(ref pend) = ctx.pending_sel {
@@ -475,7 +552,7 @@ unsafe extern "system" fn wnd_proc(
                         y,
                     );
                     if matches!(action, UiAction::FocusInput(_)) {
-                        ui::handle_action(&mut ctx.state, action, x, hwnd);
+                        ui::handle_action(&mut ctx.state, action, x, y, hwnd);
                         ctx.state.input_all_selected = false;
                         ctx.state.text_selection = Some(TextSelection {
                             id: sel_target.id,
@@ -509,7 +586,7 @@ unsafe extern "system" fn wnd_proc(
 
             ctx.state.text_selection = None;
             ctx.state.input_all_selected = false;
-            ui::handle_action(&mut ctx.state, action, x, hwnd);
+            ui::handle_action(&mut ctx.state, action, x, y, hwnd);
             ctx.dirty = true;
             LRESULT(0)
         }
@@ -528,7 +605,7 @@ unsafe extern "system" fn wnd_proc(
                     if sel_target.is_input {
                         if let Some(h) = ctx.last_frame.hit_test(x, y) {
                             if matches!(h.action, UiAction::FocusInput(_)) {
-                                ui::handle_action(&mut ctx.state, h.action.clone(), x, hwnd);
+                                ui::handle_action(&mut ctx.state, h.action.clone(), x, y, hwnd);
                             }
                         }
                         ctx.state.input_all_selected = true;
@@ -552,7 +629,7 @@ unsafe extern "system" fn wnd_proc(
                 .hit_test(x, y)
                 .map(|h| h.action.clone())
                 .unwrap_or(UiAction::None);
-            ui::handle_action(&mut ctx.state, action, x, hwnd);
+            ui::handle_action(&mut ctx.state, action, x, y, hwnd);
             ctx.dirty = true;
             LRESULT(0)
         }
@@ -574,7 +651,8 @@ unsafe extern "system" fn wnd_proc(
                     }
                     if !matches!(pend.deferred_action, UiAction::None) {
                         let x = signed_x(lparam) as f32 / ctx.dpr;
-                        ui::handle_action(&mut ctx.state, pend.deferred_action, x, hwnd);
+                        let y = signed_y(lparam) as f32 / ctx.dpr;
+                        ui::handle_action(&mut ctx.state, pend.deferred_action, x, y, hwnd);
                     }
                 }
             }
@@ -724,7 +802,7 @@ unsafe extern "system" fn wnd_proc(
                     match ctx.state.focused_input {
                         InputField::Search => ctx.state.run_search(),
                         InputField::DisplayName | InputField::AvatarUrl => {
-                            ui::handle_action(&mut ctx.state, UiAction::ApplyProfile, 0.0, hwnd);
+                            ui::handle_action(&mut ctx.state, UiAction::ApplyProfile, 0.0, 0.0, hwnd);
                         }
                         InputField::NewPlaylistName => ctx.state.submit_create_playlist(),
                         InputField::None => {}
@@ -770,12 +848,63 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
 
+        WM_TRAYICON => {
+            let ev = (lparam.0 & 0xffff) as u32;
+            match ev {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                    ctx.dirty = true;
+                }
+                WM_RBUTTONUP => {
+                    show_tray_menu(hwnd, ctx.state.snap.playing);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+
+        WM_COMMAND => {
+            match wparam.0 & 0xffff {
+                TRAY_CMD_SHOW => {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                    ctx.dirty = true;
+                }
+                TRAY_CMD_TOGGLE => {
+                    ctx.state.send_control("toggle", None);
+                }
+                TRAY_CMD_NEXT => {
+                    ctx.state.send_control("next", None);
+                }
+                TRAY_CMD_PREV => {
+                    ctx.state.send_control("prev", None);
+                }
+                TRAY_CMD_QUIT => {
+                    ctx.force_quit = true;
+                    ctx.state.send_control("pause", None);
+                    remove_tray_icon(hwnd);
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+
         WM_CLOSE => {
+            if ctx.state.settings.close_to_tray && !ctx.force_quit {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                return LRESULT(0);
+            }
+            remove_tray_icon(hwnd);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
 
         WM_DESTROY => {
+            remove_tray_icon(hwnd);
             ctx.should_quit = true;
             PostQuitMessage(0);
             LRESULT(0)
@@ -1007,8 +1136,15 @@ fn main() {
         pending_sel: None,
         selecting_text: false,
         tracking_leave: false,
+        force_quit: false,
         should_quit: false,
     });
+
+    if let Some(ic) = icon.or_else(|| unsafe {
+        LoadIconW(None, windows::Win32::UI::WindowsAndMessaging::IDI_APPLICATION).ok()
+    }) {
+        add_tray_icon(hwnd, ic);
+    }
 
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *ctx as *mut WindowCtx) as isize);
@@ -1052,10 +1188,14 @@ fn main() {
         }
 
         let poll_dirty = ctx.state.poll_updates();
-        let animating = ctx.state.step_animations();
-        let minimized = unsafe { IsIconic(hwnd).as_bool() };
+        let hidden_or_min = unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
+        let animating = if hidden_or_min {
+            false
+        } else {
+            ctx.state.step_animations()
+        };
 
-        if !minimized && (ctx.dirty || poll_dirty || animating) {
+        if !hidden_or_min && (ctx.dirty || poll_dirty || animating) {
             ctx.dirty = false;
             let is_max = unsafe { IsZoomed(hwnd).as_bool() };
             let t0 = Instant::now();
@@ -1065,9 +1205,10 @@ fn main() {
             let (d2d_ms, pres_ms) = ctx.gpu.present(animating);
             fps_tracker.record(current_mode_label(&ctx.state), ui_ms, d2d_ms, pres_ms, 0.0);
         } else {
-            // Truly idle (paused & settled): block in OS kernel up to 50ms until any Win32 input arrives -> 0.0% CPU!
+            // Truly idle or playing in background tray: block in OS kernel -> 0% GPU & ~0% CPU!
+            let wait_ms = if hidden_or_min { 200 } else { 50 };
             unsafe {
-                let _ = MsgWaitForMultipleObjectsEx(None, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
     }
