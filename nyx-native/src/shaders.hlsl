@@ -53,14 +53,17 @@ float tpdf_dither(float2 pixel_pos, float salt) {
     return (r1 + r2 - 1.0) / 255.0;
 }
 
-// Continuous-curvature Apple Squircle SDF (p-norm blended superellipse, n = 4.6)
+// Continuous-curvature Apple Squircle SDF that seamlessly converges to exact circles/capsules!
 float sd_squircle(float2 p, float2 half_size, float r) {
-    float rr = min(r, min(half_size.x, half_size.y));
+    float min_h = min(half_size.x, half_size.y);
+    float rr = min(r, min_h);
     float2 inner = max(half_size - float2(rr, rr), float2(0.0, 0.0));
     float2 q = abs(p) - inner;
     float2 qp = max(q, float2(0.0, 0.0));
-    // Superellipse blend (n = 3.2 gives silky Apple cornerSmoothing = 0.60!)
-    float n = 3.2;
+    // Smoothly converge to n = 2.0 (true circle/capsule) for circular buttons & pill capsules,
+    // and silky n = 2.65 for Apple squircle covers & windows!
+    float pill_ratio = saturate(rr / max(min_h, 0.001));
+    float n = lerp(2.65, 2.0, smoothstep(0.45, 0.85, pill_ratio));
     float d_corner = pow(pow(qp.x, n) + pow(qp.y, n), 1.0 / n);
     float d_inside = min(max(q.x, q.y), 0.0);
     return d_inside + d_corner - rr;
