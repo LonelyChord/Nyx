@@ -642,7 +642,7 @@ fn normalize_artists(arr: Option<&Vec<Value>>) -> Vec<Value> {
 
 // ---- TTML lyrics parser (supports both word-by-word Sing syllable TTML and line TTML) ----
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimedWord {
     pub start: Option<i64>,
@@ -650,16 +650,20 @@ pub struct TimedWord {
     pub text: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LyricLine {
     pub start: Option<i64>,
     pub end: Option<i64>,
     pub text: String,
     pub words: Option<Vec<TimedWord>>,
+    #[serde(default)]
     pub bg_text: String,
     pub bg_words: Option<Vec<TimedWord>>,
+    #[serde(default)]
     pub is_alt_voice: bool,
+    #[serde(default)]
+    pub translation: String,
 }
 
 fn unescape_xml(s: &str) -> String {
@@ -736,11 +740,29 @@ fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
     None
 }
 
-fn parse_p_fragment(frag: &str, capture_bg: bool) -> (String, Vec<TimedWord>, String, Vec<TimedWord>) {
+fn lang_zh_priority(lang: &str) -> u8 {
+    let l = lang.to_ascii_lowercase();
+    if l.contains("hant") || l.contains("tw") || l.contains("hk") || l.contains("mo") {
+        3
+    } else if l.starts_with("zh") || l.contains("hans") || l.contains("cn") {
+        2
+    } else if l.is_empty() {
+        1
+    } else {
+        0
+    }
+}
+
+fn parse_p_fragment(
+    frag: &str,
+    capture_bg: bool,
+) -> (String, Vec<TimedWord>, String, Vec<TimedWord>, String, u8) {
     let mut text = String::new();
     let mut words: Vec<TimedWord> = Vec::new();
     let mut bg_text = String::new();
     let mut bg_words: Vec<TimedWord> = Vec::new();
+    let mut trans_text = String::new();
+    let mut trans_prio: u8 = 0;
     let mut pos = 0usize;
     let bytes = frag.as_bytes();
 
@@ -810,13 +832,25 @@ fn parse_p_fragment(frag: &str, capture_bg: bool) -> (String, Vec<TimedWord>, St
             let role = extract_xml_attr(tag_trim, "ttm:role")
                 .or_else(|| extract_xml_attr(tag_trim, "role"))
                 .unwrap_or_default();
-            if role == "x-translation" || role == "x-roman" {
+            let inner = &frag[content_start..content_end];
+            if role == "x-translation" {
+                let lang = extract_xml_attr(tag_trim, "xml:lang")
+                    .or_else(|| extract_xml_attr(tag_trim, "lang"))
+                    .unwrap_or_default();
+                let prio = lang_zh_priority(&lang);
+                let clean = unescape_xml(&HTML_TAG_RE.replace_all(inner, "")).trim().to_string();
+                if !clean.is_empty() && (trans_text.is_empty() || prio >= trans_prio) {
+                    trans_text = clean;
+                    trans_prio = prio;
+                }
+                continue;
+            }
+            if role == "x-roman" {
                 continue;
             }
 
-            let inner = &frag[content_start..content_end];
             if capture_bg && role == "x-bg" {
-                let (bt, bw, _, _) = parse_p_fragment(inner, false);
+                let (bt, bw, _, _, _, _) = parse_p_fragment(inner, false);
                 let clean_bt = bt.trim();
                 if !clean_bt.is_empty() {
                     if !bg_text.is_empty() {
@@ -829,7 +863,7 @@ fn parse_p_fragment(frag: &str, capture_bg: bool) -> (String, Vec<TimedWord>, St
             }
 
             if inner.contains("<span") {
-                let (sub_t, sub_w, sub_bt, sub_bw) = parse_p_fragment(inner, capture_bg);
+                let (sub_t, sub_w, sub_bt, sub_bw, sub_tr, sub_tp) = parse_p_fragment(inner, capture_bg);
                 text.push_str(&sub_t);
                 words.extend(sub_w);
                 if !sub_bt.is_empty() {
@@ -838,6 +872,10 @@ fn parse_p_fragment(frag: &str, capture_bg: bool) -> (String, Vec<TimedWord>, St
                     }
                     bg_text.push_str(&sub_bt);
                     bg_words.extend(sub_bw);
+                }
+                if !sub_tr.is_empty() && (trans_text.is_empty() || sub_tp >= trans_prio) {
+                    trans_text = sub_tr;
+                    trans_prio = sub_tp;
                 }
             } else {
                 let begin = extract_xml_attr(tag_trim, "begin").and_then(|s| parse_ttml_time_ms(&s));
@@ -867,7 +905,43 @@ fn parse_p_fragment(frag: &str, capture_bg: bool) -> (String, Vec<TimedWord>, St
             break;
         }
     }
-    (text, words, bg_text, bg_words)
+    (text, words, bg_text, bg_words, trans_text, trans_prio)
+}
+
+fn extract_ttml_head_translations(ttml: &str) -> std::collections::HashMap<String, String> {
+    static TR_BLOCK_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?s)<translation\b([^>]*)>(.*?)</translation>").unwrap());
+    static TR_TEXT_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?s)<text\b([^>]*)>(.*?)</text>").unwrap());
+    let mut best_prio: u8 = 0;
+    let mut map = std::collections::HashMap::new();
+    for cap in TR_BLOCK_RE.captures_iter(ttml) {
+        let attrs = &cap[1];
+        let body = &cap[2];
+        let lang = extract_xml_attr(attrs, "xml:lang")
+            .or_else(|| extract_xml_attr(attrs, "lang"))
+            .unwrap_or_default();
+        let prio = lang_zh_priority(&lang);
+        if prio == 0 && !map.is_empty() {
+            continue;
+        }
+        if prio >= best_prio {
+            let mut cur = std::collections::HashMap::new();
+            for tc in TR_TEXT_RE.captures_iter(body) {
+                if let Some(k) = extract_xml_attr(&tc[1], "for") {
+                    let v = unescape_xml(&HTML_TAG_RE.replace_all(&tc[2], "")).trim().to_string();
+                    if !k.is_empty() && !v.is_empty() {
+                        cur.insert(k, v);
+                    }
+                }
+            }
+            if !cur.is_empty() {
+                best_prio = prio;
+                map = cur;
+            }
+        }
+    }
+    map
 }
 
 pub fn parse_ttml_lyrics(ttml: &str) -> Vec<LyricLine> {
@@ -875,6 +949,7 @@ pub fn parse_ttml_lyrics(ttml: &str) -> Vec<LyricLine> {
         return Vec::new();
     }
     static P_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)<p\b([^>]*)>(.*?)</p>").unwrap());
+    let head_tr = extract_ttml_head_translations(ttml);
 
     let mut primary_agent = String::new();
     let mut lines = Vec::new();
@@ -887,6 +962,9 @@ pub fn parse_ttml_lyrics(ttml: &str) -> Vec<LyricLine> {
         let agent = extract_xml_attr(attrs, "ttm:agent")
             .or_else(|| extract_xml_attr(attrs, "agent"))
             .unwrap_or_default();
+        let key = extract_xml_attr(attrs, "itunes:key")
+            .or_else(|| extract_xml_attr(attrs, "key"))
+            .unwrap_or_default();
         if !agent.is_empty() && primary_agent.is_empty() {
             primary_agent = agent.clone();
         }
@@ -895,13 +973,20 @@ pub fn parse_ttml_lyrics(ttml: &str) -> Vec<LyricLine> {
             && agent != primary_agent
             && agent != "v1000";
 
-        let (main_text, main_words, bg_text, bg_words) = parse_p_fragment(body, true);
+        let (main_text, main_words, bg_text, bg_words, inline_tr, _) = parse_p_fragment(body, true);
 
         let clean_text = main_text.trim().to_string();
         let clean_bg = bg_text.trim().to_string();
         if clean_text.is_empty() && clean_bg.is_empty() {
             continue;
         }
+        let translation = if !inline_tr.is_empty() {
+            inline_tr
+        } else if !key.is_empty() {
+            head_tr.get(&key).cloned().unwrap_or_default()
+        } else {
+            String::new()
+        };
 
         let has_main = !clean_text.is_empty();
         lines.push(LyricLine {
@@ -924,6 +1009,7 @@ pub fn parse_ttml_lyrics(ttml: &str) -> Vec<LyricLine> {
                 None
             },
             is_alt_voice,
+            translation,
         });
     }
 
@@ -1417,16 +1503,24 @@ pub async fn rpc_get_lyrics(params: &Value) -> Result<Value, String> {
 
     let sf = get_auth_snapshot().storefront;
     let mut ttml = String::new();
+    let q_loc = [
+        ("extend", "ttmlLocalizations".to_string()),
+        ("l", "zh-Hant".to_string()),
+    ];
     if let Ok(syl) = api_request(
         Method::GET,
         &format!("/v1/catalog/{sf}/songs/{song_id}/syllable-lyrics"),
-        &[],
+        &q_loc,
         None,
         is_authorized(),
     )
     .await
     {
-        if let Some(t) = syl.pointer("/data/0/attributes/ttml").and_then(Value::as_str) {
+        if let Some(t) = syl
+            .pointer("/data/0/attributes/ttmlLocalizations")
+            .or_else(|| syl.pointer("/data/0/attributes/ttml"))
+            .and_then(Value::as_str)
+        {
             ttml = t.to_string();
         }
     }
@@ -1434,13 +1528,17 @@ pub async fn rpc_get_lyrics(params: &Value) -> Result<Value, String> {
         if let Ok(res) = api_request(
             Method::GET,
             &format!("/v1/catalog/{sf}/songs/{song_id}/lyrics"),
-            &[],
+            &q_loc,
             None,
             is_authorized(),
         )
         .await
         {
-            if let Some(t) = res.pointer("/data/0/attributes/ttml").and_then(Value::as_str) {
+            if let Some(t) = res
+                .pointer("/data/0/attributes/ttmlLocalizations")
+                .or_else(|| res.pointer("/data/0/attributes/ttml"))
+                .and_then(Value::as_str)
+            {
                 ttml = t.to_string();
             }
         }

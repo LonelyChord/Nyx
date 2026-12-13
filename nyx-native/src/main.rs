@@ -20,6 +20,7 @@ mod win_audio;
 
 mod gpu;
 mod icons;
+mod lyrics_ext;
 mod physics;
 mod squircle;
 mod state;

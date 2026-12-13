@@ -18,6 +18,10 @@ pub struct GpuiSettings {
     #[serde(default = "default_true")]
     pub karaoke_words: bool,
     #[serde(default = "default_true")]
+    pub lyrics_translation: bool,
+    #[serde(default = "default_true")]
+    pub third_party_lyrics: bool,
+    #[serde(default = "default_true")]
     pub discord_rpc: bool,
     #[serde(default = "default_lyrics_size")]
     pub lyrics_size: f32,
@@ -61,6 +65,8 @@ impl Default for GpuiSettings {
             ambient_glow: true,
             fluid_motion: true,
             karaoke_words: true,
+            lyrics_translation: true,
+            third_party_lyrics: true,
             discord_rpc: true,
             lyrics_size: 28.0,
             display_name: String::new(),

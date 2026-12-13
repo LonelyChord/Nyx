@@ -95,6 +95,8 @@ pub enum UiAction {
     ToggleAmbientGlow,
     ToggleFluidMotion,
     ToggleKaraoke,
+    ToggleLyricsTranslation,
+    ToggleThirdPartyLyrics,
     ToggleDiscordRpc,
     AdjustLyricsSize(f32),
     SetFontFamily(String),
@@ -2392,7 +2394,7 @@ fn render_settings_view(
     y += 126.0;
 
     // Appearance & Motion toggles card
-    let card_r = RectF::new(x0, y, cw, 616.0);
+    let card_r = RectF::new(x0, y, cw, 728.0);
     gpu.fill_squircle(card_r, 16.0, pal.card_bg);
     gpu.stroke_squircle(card_r, 16.0, pal.border_subtle, 1.0);
     let mut ry = card_r.y + 18.0;
@@ -2593,6 +2595,8 @@ fn render_settings_view(
         ("FP16 旋轉極光背景", "384×384 浮點多層旋轉流光＋TPDF 零斷層抖動", state.settings.ambient_glow, UiAction::ToggleAmbientGlow),
         ("動態極光緩慢漂浮", "播放時 30Hz GPU 極光流動（暫停零耗能）", state.settings.fluid_motion, UiAction::ToggleFluidMotion),
         ("流動逐字歌詞動效", "240Hz 羽化掃光、漢字防過曝微光與二階彈簧", state.settings.karaoke_words, UiAction::ToggleKaraoke),
+        ("歌詞中文翻譯", "優先取官方／AMLL／網易雲人工翻譯，缺漏自動補全繁中並快取", state.settings.lyrics_translation, UiAction::ToggleLyricsTranslation),
+        ("第三方逐字歌詞補全", "Apple Music 缺少逐字時，自動從 AMLL 與網易雲補齊逐字", state.settings.third_party_lyrics, UiAction::ToggleThirdPartyLyrics),
         ("Discord 狀態同步", "即時顯示播放曲目與剩餘時間", state.settings.discord_rpc, UiAction::ToggleDiscordRpc),
     ];
     for (title, desc, on, act) in toggles {
@@ -2666,7 +2670,7 @@ fn render_settings_view(
         false,
     );
 
-    y + 636.0
+    y + 748.0
 }
 
 // ---- Immersive Lyrics & Queue Overlay (Mainline Nyx Canonical Two-Column Layout) ----
@@ -3739,10 +3743,12 @@ fn render_lyrics_or_queue(
                 let active_idx = state.current_active_lyric_idx();
 
                 // Measure total & active line target Y for AM-Light Spring1D auto-scroll (42% viewport anchor)
+                let show_tr = state.settings.lyrics_translation;
                 let mut line_ys = Vec::with_capacity(state.lyrics_lines.len());
                 let mut line_hs = Vec::with_capacity(state.lyrics_lines.len());
                 let mut line_scales = Vec::with_capacity(state.lyrics_lines.len());
                 let mut line_base_lhs = Vec::with_capacity(state.lyrics_lines.len());
+                let mut line_tr_hs = Vec::with_capacity(state.lyrics_lines.len());
                 let mut cur_y = 64.0f32;
                 let mut active_center_y = None;
 
@@ -3761,16 +3767,27 @@ fn render_lyrics_or_queue(
                     let l_scale = (lerp(inactive_scale, 1.0, focus)
                         + if is_hov_prev && !is_active { 0.05 } else { 0.0 })
                     .clamp(inactive_scale, 1.0);
+                    let tr_h = if show_tr && !line.translation.is_empty() {
+                        let tr_px = (font_px * 0.48 * l_scale).clamp(12.5, 20.0);
+                        let mh = gpu
+                            .create_lyric_layout(&line.translation, max_w, tr_px, 500)
+                            .map(|(_, _, h)| h)
+                            .unwrap_or(tr_px * 1.35);
+                        mh + 5.0
+                    } else {
+                        0.0
+                    };
                     let extra_bg = if line.bg_text.is_empty() {
                         0.0
                     } else {
                         font_px * 0.74 * l_scale
                     };
-                    let row_h = base_lh * l_scale + extra_bg + lerp(14.0, 26.0, focus);
+                    let row_h = base_lh * l_scale + tr_h + extra_bg + lerp(14.0, 26.0, focus);
                     line_ys.push(cur_y);
                     line_hs.push(row_h);
                     line_scales.push(l_scale);
                     line_base_lhs.push(base_lh);
+                    line_tr_hs.push(tr_h);
                     if is_active {
                         active_center_y = Some(cur_y + row_h * 0.5);
                     }
@@ -3932,13 +3949,56 @@ fn render_lyrics_or_queue(
                             );
                         }
 
+                        let mut sub_y = y + base_lh * l_scale + 4.0;
+                        if show_tr && !line.translation.is_empty() {
+                            let tr_px = (font_px * 0.48 * l_scale).clamp(12.5, 20.0);
+                            let mut tr_c = pal.text_primary;
+                            tr_c.a = op * if is_active || is_hov { 0.80 } else { 0.56 };
+                            let tr_h = line_tr_hs[i].max(tr_px * 1.35);
+                            if blur_sigma <= 0.35 || is_active || is_hov {
+                                if let Some((tr_layout, _, _)) =
+                                    gpu.create_lyric_layout(&line.translation, max_w, tr_px, 500)
+                                {
+                                    gpu.begin_d2d();
+                                    gpu.set_brush(tr_c);
+                                    unsafe {
+                                        gpu.dc.DrawTextLayout(
+                                            Vector2 { X: area.x, Y: sub_y },
+                                            &tr_layout,
+                                            &gpu.brush,
+                                            D2D1_DRAW_TEXT_OPTIONS_NO_SNAP
+                                                | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                                        );
+                                    }
+                                }
+                            } else {
+                                let tkey = fnv1a64(
+                                    &line.translation,
+                                    ((max_w.round() as u64) << 16 | (tr_px.round() as u64)) ^ 0x5452,
+                                    if pal.is_light { 1 } else { 0 },
+                                );
+                                gpu.draw_blurred_lyric_line(
+                                    tkey,
+                                    &line.translation,
+                                    area.x,
+                                    sub_y,
+                                    max_w,
+                                    tr_px,
+                                    (blur_sigma * 0.72).max(0.8),
+                                    1.0,
+                                    tr_c,
+                                );
+                            }
+                            sub_y += tr_h;
+                        }
+
                         if !line.bg_text.is_empty() {
                             let mut bg_c = pal.text_secondary;
                             bg_c.a *= op * 0.85;
                             let bg_px = (font_px * 0.56 * l_scale).max(13.0);
                             gpu.draw_text(
                                 &line.bg_text,
-                                RectF::new(area.x, y + base_lh * l_scale + 4.0, max_w, bg_px * 1.35),
+                                RectF::new(area.x, sub_y, max_w, bg_px * 1.35),
                                 bg_px,
                                 600,
                                 bg_c,
@@ -3954,6 +4014,25 @@ fn render_lyrics_or_queue(
                     }
                 }
                 state.hovered_lyric_idx = new_hovered;
+
+                // Subtle lyrics source attribution at the bottom of the scroll
+                if !state.lyrics_source.is_empty() {
+                    let sy = area.y + cur_y + 12.0 - scroll_y;
+                    if sy >= area.y && sy <= area.bottom() {
+                        let mut sc = pal.text_muted;
+                        sc.a *= 0.72 * panel_alpha;
+                        gpu.draw_text(
+                            &format!("歌詞來源：{}", state.lyrics_source),
+                            RectF::new(area.x, sy, max_w, 20.0),
+                            11.5,
+                            400,
+                            sc,
+                            false,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            false,
+                        );
+                    }
+                }
 
                 // Subtle right-edge scrollbar thumb
                 if max_scroll > 40.0 {
@@ -4897,6 +4976,22 @@ pub fn handle_action(
         UiAction::ToggleKaraoke => {
             state.settings.karaoke_words = !state.settings.karaoke_words;
             state.save_settings();
+        }
+        UiAction::ToggleLyricsTranslation => {
+            state.settings.lyrics_translation = !state.settings.lyrics_translation;
+            state.save_settings();
+            state.clear_blur_lyrics_flag = true;
+            if state.settings.lyrics_translation
+                && !state.lyrics_lines.is_empty()
+                && !crate::lyrics_ext::has_translations(&state.lyrics_lines)
+            {
+                state.refetch_current_lyrics();
+            }
+        }
+        UiAction::ToggleThirdPartyLyrics => {
+            state.settings.third_party_lyrics = !state.settings.third_party_lyrics;
+            state.save_settings();
+            state.refetch_current_lyrics();
         }
         UiAction::ToggleDiscordRpc => {
             state.settings.discord_rpc = !state.settings.discord_rpc;

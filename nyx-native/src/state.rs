@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use crate::am_agent::{self, AgentTrack, NativePlaybackSnapshot};
-use crate::am_api::{self, LyricLine, TimedWord};
+use crate::am_api::{self, LyricLine};
 use crate::art_cache;
 use crate::discord_rpc::{DiscordActivityPayload, DiscordRpcState, DEFAULT_DISCORD_APP_ID};
 use crate::physics::{AnimTrack, EaseKind, RectF, Spring1D, SPRING_LYRIC_BLUR, SPRING_LYRIC_FOCUS, SPRING_LYRIC_SCROLL, SPRING_PAGE_SCROLL, SPRING_PRESS_IN, SPRING_PRESS_OUT};
@@ -174,6 +174,7 @@ pub enum UiMsg {
     LyricsLoaded {
         song_id: String,
         lines: Vec<LyricLine>,
+        source_label: String,
     },
     SongRatingLoaded {
         song_id: String,
@@ -372,6 +373,7 @@ pub struct AppState {
     pub cinema_right_collapsed: bool,
     pub immersive_tab: ImmersiveTab,
     pub lyrics_song_id: String,
+    pub lyrics_source: String,
     pub lyrics_lines: Vec<LyricLine>,
     pub lyrics_loading: bool,
     pub lyric_focus_springs: Vec<Spring1D>,
@@ -514,6 +516,7 @@ impl AppState {
             cinema_right_collapsed: false,
             immersive_tab: ImmersiveTab::Lyrics,
             lyrics_song_id: String::new(),
+            lyrics_source: String::new(),
             lyrics_lines: Vec::new(),
             lyrics_loading: false,
             lyric_focus_springs: Vec::new(),
@@ -793,14 +796,25 @@ impl AppState {
                     self.artist_detail = Some(artist);
                     self.loading_text = None;
                 }
-                UiMsg::LyricsLoaded { song_id, lines } => {
+                UiMsg::LyricsLoaded {
+                    song_id,
+                    lines,
+                    source_label,
+                } => {
                     if song_id == self.lyrics_song_id {
-                        self.lyric_focus_springs = vec![Spring1D::settled(0.0); lines.len()];
-                        self.lyric_blur_springs = vec![Spring1D::settled(2.2); lines.len()];
-                        self.lyrics_scroll_spring.snap(0.0);
-                        self.lyrics_scroll_initialized = false;
-                        self.hovered_lyric_idx = None;
+                        let same_count =
+                            !self.lyrics_lines.is_empty() && self.lyrics_lines.len() == lines.len();
+                        if !same_count {
+                            self.lyric_focus_springs = vec![Spring1D::settled(0.0); lines.len()];
+                            self.lyric_blur_springs = vec![Spring1D::settled(2.2); lines.len()];
+                            if self.lyrics_lines.is_empty() {
+                                self.lyrics_scroll_spring.snap(0.0);
+                                self.lyrics_scroll_initialized = false;
+                            }
+                            self.hovered_lyric_idx = None;
+                        }
                         self.lyrics_lines = lines;
+                        self.lyrics_source = source_label;
                         self.lyrics_loading = false;
                         self.clear_blur_lyrics_flag = true;
                     }
@@ -946,19 +960,25 @@ impl AppState {
             }
 
             if !next_id.is_empty() && next_id != self.lyrics_song_id {
-                let cat_id = self
+                let (cat_id, title, artist, dur_ms) = self
                     .snap
                     .now_playing
                     .as_ref()
                     .map(|t| {
-                        if !t.catalog_id.is_empty() {
+                        let c = if !t.catalog_id.is_empty() {
                             t.catalog_id.clone()
                         } else {
                             t.id.clone()
-                        }
+                        };
+                        let d = if t.duration_ms > 0 {
+                            t.duration_ms
+                        } else {
+                            (self.snap.duration_sec * 1000.0).round() as u64
+                        };
+                        (c, t.title.clone(), t.artist.clone(), d)
                     })
                     .unwrap_or_default();
-                self.fetch_lyrics(next_id.clone(), cat_id.clone());
+                self.fetch_lyrics(next_id.clone(), cat_id.clone(), title, artist, dur_ms);
                 self.fetch_song_rating(next_id, cat_id);
                 dirty = true;
             }
@@ -1849,8 +1869,33 @@ impl AppState {
         });
     }
 
-    pub fn fetch_lyrics(&mut self, song_id: String, catalog_id: String) {
+    pub fn refetch_current_lyrics(&mut self) {
+        if let Some(t) = self.snap.now_playing.clone() {
+            let sid = t.effective_id().to_string();
+            let cid = if !t.catalog_id.is_empty() {
+                t.catalog_id
+            } else {
+                t.id
+            };
+            let d = if t.duration_ms > 0 {
+                t.duration_ms
+            } else {
+                (self.snap.duration_sec * 1000.0).round() as u64
+            };
+            self.fetch_lyrics(sid, cid, t.title, t.artist, d);
+        }
+    }
+
+    pub fn fetch_lyrics(
+        &mut self,
+        song_id: String,
+        catalog_id: String,
+        title: String,
+        artist: String,
+        duration_ms: u64,
+    ) {
         self.lyrics_song_id = song_id.clone();
+        self.lyrics_source.clear();
         self.lyrics_lines.clear();
         self.lyric_focus_springs.clear();
         self.lyric_blur_springs.clear();
@@ -1859,51 +1904,33 @@ impl AppState {
         self.hovered_lyric_idx = None;
         self.lyrics_loading = true;
         self.clear_blur_lyrics_flag = true;
+        let want_translation = self.settings.lyrics_translation;
+        let want_third_party = self.settings.third_party_lyrics;
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let lines = match am_api::rpc_get_lyrics(&json!({ "catalogId": catalog_id })).await {
-                Ok(v) => v
-                    .get("lines")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|item| {
-                                let parse_words = |key: &str| -> Option<Vec<TimedWord>> {
-                                    item.get(key).and_then(Value::as_array).map(|wa| {
-                                        wa.iter()
-                                            .filter_map(|w| {
-                                                Some(TimedWord {
-                                                    start: w.get("start").and_then(Value::as_i64),
-                                                    end: w.get("end").and_then(Value::as_i64),
-                                                    text: w.get("text")?.as_str()?.to_string(),
-                                                })
-                                            })
-                                            .collect()
-                                    })
-                                };
-                                Some(LyricLine {
-                                    start: item.get("start").and_then(Value::as_i64),
-                                    end: item.get("end").and_then(Value::as_i64),
-                                    text: item.get("text").and_then(Value::as_str)?.to_string(),
-                                    bg_text: item
-                                        .get("bgText")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    is_alt_voice: item
-                                        .get("isAltVoice")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false),
-                                    words: parse_words("words"),
-                                    bg_words: parse_words("bgWords"),
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                Err(_) => Vec::new(),
-            };
-            let _ = tx.send(UiMsg::LyricsLoaded { song_id, lines });
+            let tx_prog = tx.clone();
+            let sid_prog = song_id.clone();
+            let final_res = crate::lyrics_ext::resolve_enhanced_lyrics(
+                catalog_id,
+                title,
+                artist,
+                duration_ms,
+                want_translation,
+                want_third_party,
+                move |partial| {
+                    let _ = tx_prog.send(UiMsg::LyricsLoaded {
+                        song_id: sid_prog.clone(),
+                        lines: partial.lines,
+                        source_label: partial.source_label,
+                    });
+                },
+            )
+            .await;
+            let _ = tx.send(UiMsg::LyricsLoaded {
+                song_id,
+                lines: final_res.lines,
+                source_label: final_res.source_label,
+            });
         });
     }
 
