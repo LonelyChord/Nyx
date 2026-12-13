@@ -606,6 +606,11 @@ pub struct NyxAppView {
     rect_cin_vol: RectSlot,
     card_rects: RectMap,
     dragging_slider: Option<SliderKind>,
+    scrub_preview_sec: Option<f64>,
+    seek_hold_until: Option<Instant>,
+    last_vol_ipc_at: Instant,
+    last_agent_pos_sec: f64,
+    is_animating: bool,
     view_anim_start: Instant,
     fluid_phase: f32,
     accent_ink_cur: [f32; 3],
@@ -653,6 +658,7 @@ impl NyxAppView {
         let def_solid = 0x4f46e5;
         let now = Instant::now();
 
+        let init_pos = snap.position_sec;
         let view = Self {
             rt,
             rpc,
@@ -728,6 +734,11 @@ impl NyxAppView {
             rect_cin_vol: new_rect_slot(),
             card_rects: new_rect_map(),
             dragging_slider: None,
+            scrub_preview_sec: None,
+            seek_hold_until: None,
+            last_vol_ipc_at: now - Duration::from_secs(1),
+            last_agent_pos_sec: init_pos,
+            is_animating: false,
             view_anim_start: now,
             fluid_phase: 0.0,
             accent_ink_cur: rgb_u32_to_f32(def_ink),
@@ -772,11 +783,18 @@ impl NyxAppView {
         view
     }
 
-    /// Continuous 60/120fps extrapolated playhead position (eliminates COM poll jitter!).
+    /// Continuous monotonic 240Hz playhead position (zero COM poll jitter + instant scrub preview!).
     fn smooth_position_sec(&self) -> f64 {
+        if let Some(preview) = self.scrub_preview_sec {
+            return if self.snap.duration_sec > 0.0 {
+                preview.clamp(0.0, self.snap.duration_sec)
+            } else {
+                preview.max(0.0)
+            };
+        }
         let base = self.snap.position_sec;
         let est = if self.snap.playing {
-            base + self.snap_synced_at.elapsed().as_secs_f64().min(0.6)
+            base + self.snap_synced_at.elapsed().as_secs_f64().min(1.5)
         } else {
             base
         };
@@ -833,15 +851,18 @@ impl NyxAppView {
         }
     }
 
-    /// Advances all 60fps spring transitions, fluid aurora drift, jewel color lerps,
+    /// Advances all 240Hz spring transitions, fluid aurora drift, jewel color lerps,
     /// per-line lyric focus morph, and damped spring lyric auto-scroll.
     fn step_animations(&mut self, window: &mut Window) -> ThemeColors {
         let now = Instant::now();
-        let dt = now
-            .duration_since(self.last_frame_at)
-            .as_secs_f32()
-            .clamp(0.001, 0.05);
-        self.last_frame_at = now;
+        let raw_dt = now.duration_since(self.last_frame_at).as_secs_f32();
+        // Avoid double-stepping when an event triggers a second render in the same sub-ms
+        let dt = if raw_dt < 0.0005 {
+            0.0
+        } else {
+            self.last_frame_at = now;
+            raw_dt.min(0.033)
+        };
 
         let mut keep_animating = false;
 
@@ -928,9 +949,11 @@ impl NyxAppView {
             keep_animating = true;
         }
 
-        // 6. Fluid aurora drift while playing (0% idle when paused)
-        if self.snap.playing && self.settings.ambient_glow && self.settings.fluid_motion {
-            self.fluid_phase = (self.fluid_phase + dt * 0.34) % (std::f32::consts::TAU * 4.0);
+        // 6. Fluid aurora drift & silky VSync-locked playhead motion while playing
+        if self.snap.playing {
+            if self.settings.ambient_glow && self.settings.fluid_motion {
+                self.fluid_phase = (self.fluid_phase + dt * 0.34) % (std::f32::consts::TAU * 4.0);
+            }
             keep_animating = true;
         }
 
@@ -1037,6 +1060,7 @@ impl NyxAppView {
             }
         }
 
+        self.is_animating = keep_animating;
         if keep_animating {
             window.request_animation_frame();
         }
@@ -1235,17 +1259,55 @@ impl NyxAppView {
             SliderKind::DockSeek | SliderKind::CinemaSeek => {
                 let d = self.snap.duration_sec;
                 if d > 0.0 {
+                    // Instant 240Hz visual scrub preview; committed cleanly to AMPLibraryAgent on release!
+                    self.scrub_preview_sec = Some(d * frac);
                     self.manual_lyrics_scroll_until = None;
-                    self.snap.position_sec = d * frac;
-                    self.snap_synced_at = Instant::now();
-                    self.send_control("seek", Some(d * frac));
                 }
             }
             SliderKind::DockVol | SliderKind::CinemaVol => {
                 self.snap.volume = frac;
-                self.send_control("volume", Some(frac));
+                let now = Instant::now();
+                if now.duration_since(self.last_vol_ipc_at) >= Duration::from_millis(35) {
+                    self.last_vol_ipc_at = now;
+                    self.send_control("volume", Some(frac));
+                }
             }
         }
+    }
+
+    fn handle_slider_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let Some(kind) = self.dragging_slider {
+            if ev.dragging() {
+                self.apply_slider_position(kind, ev.position.x);
+                cx.notify();
+            } else {
+                self.finish_slider_drag(cx);
+            }
+        }
+    }
+
+    fn finish_slider_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(kind) = self.dragging_slider.take() else {
+            return;
+        };
+        match kind {
+            SliderKind::DockSeek | SliderKind::CinemaSeek => {
+                if let Some(target) = self.scrub_preview_sec.take() {
+                    let now = Instant::now();
+                    self.manual_lyrics_scroll_until = None;
+                    self.snap.position_sec = target;
+                    self.snap_synced_at = now;
+                    self.last_agent_pos_sec = target;
+                    self.seek_hold_until = Some(now + Duration::from_millis(450));
+                    self.send_control("seek", Some(target));
+                }
+            }
+            SliderKind::DockVol | SliderKind::CinemaVol => {
+                self.last_vol_ipc_at = Instant::now();
+                self.send_control("volume", Some(self.snap.volume));
+            }
+        }
+        cx.notify();
     }
 
     fn navigate_to(&mut self, target: ActiveView) {
@@ -1476,20 +1538,74 @@ impl NyxAppView {
             .map(|t| t.effective_id().to_string())
             .unwrap_or_default();
 
-        if fresh.playing
-            || fresh.connected != self.snap.connected
+        let now = Instant::now();
+        let est_pos = self.smooth_position_sec();
+        let track_changed = prev_id != next_id;
+        let state_changed = fresh.connected != self.snap.connected
             || fresh.playing != self.snap.playing
-            || (fresh.position_sec - self.snap.position_sec).abs() > 0.08
-            || (fresh.volume - self.snap.volume).abs() > 0.01
             || fresh.shuffle_mode != self.snap.shuffle_mode
             || fresh.repeat_mode != self.snap.repeat_mode
             || fresh.audio_format != self.snap.audio_format
-            || prev_id != next_id
-            || fresh.queue.len() != self.snap.queue.len()
-        {
+            || track_changed
+            || fresh.queue.len() != self.snap.queue.len();
+        let dragging_seek = matches!(
+            self.dragging_slider,
+            Some(SliderKind::DockSeek | SliderKind::CinemaSeek)
+        );
+        let dragging_vol = matches!(
+            self.dragging_slider,
+            Some(SliderKind::DockVol | SliderKind::CinemaVol)
+        );
+        let in_seek_hold = self.seek_hold_until.is_some_and(|until| now < until);
+        let vol_changed = !dragging_vol && (fresh.volume - self.snap.volume).abs() > 0.01;
+        let agent_pos_moved = (fresh.position_sec - self.last_agent_pos_sec).abs() > 0.005;
+
+        if state_changed || vol_changed || agent_pos_moved {
+            let keep_vol = self.snap.volume;
+            let keep_pos = self.snap.position_sec;
+            let keep_synced = self.snap_synced_at;
+            let agent_pos = fresh.position_sec;
             self.snap = fresh;
-            self.snap_synced_at = Instant::now();
-            dirty = true;
+            if dragging_vol {
+                self.snap.volume = keep_vol;
+            }
+            if dragging_seek || (in_seek_hold && !track_changed) {
+                self.snap.position_sec = keep_pos;
+                self.snap_synced_at = keep_synced;
+            } else if track_changed || state_changed {
+                self.snap_synced_at = now;
+                self.last_agent_pos_sec = agent_pos;
+            } else if agent_pos_moved {
+                self.last_agent_pos_sec = agent_pos;
+                if self.snap.playing {
+                    // Monotonic drift-corrected clock: prevents backward COM polling jitter!
+                    let drift = agent_pos - est_pos;
+                    if drift.abs() > 0.45 {
+                        self.snap.position_sec = agent_pos;
+                        self.snap_synced_at = now;
+                    } else if drift > 0.0 {
+                        self.snap.position_sec = est_pos + drift * 0.35;
+                        self.snap_synced_at = now;
+                    } else if drift < -0.18 {
+                        self.snap.position_sec = est_pos + drift * 0.12;
+                        self.snap_synced_at = now;
+                    } else {
+                        self.snap.position_sec = est_pos;
+                        self.snap_synced_at = now;
+                    }
+                } else {
+                    self.snap.position_sec = agent_pos;
+                    self.snap_synced_at = now;
+                }
+            } else {
+                // Same stale COM timestamp — keep monotonic clock untouched!
+                self.snap.position_sec = keep_pos;
+                self.snap_synced_at = keep_synced;
+            }
+            // Only force an out-of-phase redraw if state changed or VSync RAF isn't already running
+            if state_changed || vol_changed || !self.is_animating {
+                dirty = true;
+            }
         }
 
         if !next_id.is_empty() && next_id != self.lyrics_song_id {
@@ -4826,7 +4942,8 @@ impl NyxAppView {
 
                         div()
                             .relative()
-                            .pb(px(lift_pb))
+                            // Visual-only vertical crest lift (NEVER alters row layout height!)
+                            .top(px(-lift_pb))
                             .text_size(px(font_px))
                             .font_weight(weight)
                             // Local frontier peak glow (CJK stroke-density attenuated, dark mode only)
@@ -5040,8 +5157,11 @@ impl NyxAppView {
     ) -> Div {
         let pos_ms = (self.smooth_position_sec() * 1000.0) as i64;
         let active_lyric_idx = self.current_active_lyric_idx();
-        let active_font = (self.settings.lyrics_size * if cinema { 1.22 } else { 1.16 }).clamp(26.0, 44.0);
-        let inactive_font = (active_font * 0.77).max(20.0);
+        // Single stable lyric font size eliminates mid-transition line-wrap/height shudder!
+        // Active vs inactive hierarchy is expressed via crisp unblurred white vs Gaussian depth-of-field.
+        let lyrics_font = (self.settings.lyrics_size * if cinema { 1.16 } else { 1.08 })
+            .round()
+            .clamp(24.0, 42.0);
 
         let scroll_content = match self.immersive_tab {
             ImmersiveTab::Lyrics => {
@@ -5095,9 +5215,7 @@ impl NyxAppView {
                             let bg_text = line.bg_text.clone();
                             let alt = line.is_alt_voice;
 
-                            // Quantize animated font size to 1px steps to prevent GPUI DirectWrite
-                            // glyph-atlas RAM bloat from hundreds of fractional CJK font sizes at 240Hz!
-                            let line_font = lerp_f32(inactive_font, active_font, focus).round();
+                            let line_font = lyrics_font;
 
                             // Calibrated mainline depth-of-field progression (matches Images 5 & 6)
                             let base_op: f32 = match dist {
@@ -5363,6 +5481,9 @@ impl NyxAppView {
         div()
             .id("immersive-overlay")
             .occlude()
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                this.handle_slider_move(ev, cx);
+            }))
             .absolute()
             .inset_0()
             .rounded(px(20.0))
@@ -5725,6 +5846,9 @@ impl NyxAppView {
         div()
             .id("cinema-overlay")
             .occlude()
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                this.handle_slider_move(ev, cx);
+            }))
             .absolute()
             .inset_0()
             .opacity(cin_t)
@@ -6642,6 +6766,9 @@ impl NyxAppView {
                 div()
                     .id("playbar-capsule")
                     .occlude()
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                        this.handle_slider_move(ev, cx);
+                    }))
                     .relative()
                     .w_full()
                     .max_w(px(880.0))
@@ -7288,25 +7415,17 @@ impl Render for NyxAppView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if let Some(kind) = this.dragging_slider {
-                    if ev.dragging() {
-                        this.apply_slider_position(kind, ev.position.x);
-                        cx.notify();
-                    } else {
-                        this.dragging_slider = None;
-                    }
-                }
+                this.handle_slider_move(ev, cx);
             }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.dragging_slider = None;
+            .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                if ev.button == MouseButton::Left {
+                    this.finish_slider_drag(cx);
                     if this.play_pressed {
                         this.play_pressed = false;
                         cx.notify();
                     }
-                }),
-            )
+                }
+            }))
             .font_family("Segoe UI Variable Text")
             .relative()
             .size_full()
