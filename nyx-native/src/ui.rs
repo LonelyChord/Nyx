@@ -124,6 +124,7 @@ pub enum UiAction {
     LogoutApple,
     CheckForUpdates,
     DownloadAndInstallUpdate,
+    RefreshSpotifyHome,
 }
 
 #[derive(Clone, Debug)]
@@ -1427,6 +1428,67 @@ fn render_main_stage(
                     false,
                 );
                 y += 42.0;
+            } else if state.active_platform == ActivePlatform::Spotify && state.shelves.is_empty() {
+                let cw = content_w.min(560.0);
+                let ch = 252.0f32;
+                let cx = stage.x + (stage.w - cw) * 0.5;
+                let cy = (stage.y + ((stage.h - 110.0 - ch) * 0.44).max(28.0)).max(stage.y + 28.0);
+                let cr = RectF::new(cx, cy, cw, ch);
+                gpu.fill_squircle(cr, 18.0, pal.card_bg);
+                gpu.stroke_squircle(cr, 18.0, color_rgba(SPOTIFY_GREEN, 0.36 * pal.alpha), 1.0);
+                gpu.draw_text(
+                    "無法載入 Spotify 曲庫",
+                    RectF::new(cr.x + 24.0, cr.y + 22.0, cr.w - 48.0, 28.0),
+                    19.0,
+                    700,
+                    pal.text_primary,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                );
+                let detail_msg = state
+                    .spotify_error
+                    .as_deref()
+                    .unwrap_or("Spotify 未回傳任何歌單或曲目。請確認你的 Spotify Developer App 擁有者為 Premium，且此帳戶已加入 Dashboard 的 User Management 白名單。");
+                gpu.draw_text(
+                    detail_msg,
+                    RectF::new(cr.x + 24.0, cr.y + 58.0, cr.w - 48.0, 114.0),
+                    12.5,
+                    400,
+                    pal.text_secondary,
+                    true,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                );
+                let b_retry = RectF::new(cr.x + 24.0, cr.bottom() - 56.0, 112.0, 36.0);
+                let b_out = RectF::new(b_retry.right() + 10.0, cr.bottom() - 56.0, 144.0, 36.0);
+                gpu.fill_squircle(b_retry, 10.0, color_rgba(SPOTIFY_GREEN, pal.alpha));
+                gpu.draw_text(
+                    "重新整理",
+                    b_retry,
+                    12.5,
+                    700,
+                    color_rgba(0x08170d, pal.alpha),
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                );
+                frame.push_hit(b_retry, UiAction::RefreshSpotifyHome, true);
+
+                gpu.fill_squircle(b_out, 10.0, pal.input_bg);
+                gpu.stroke_squircle(b_out, 10.0, pal.border_bright, 1.0);
+                gpu.draw_text(
+                    "登出並更換帳戶",
+                    b_out,
+                    12.5,
+                    600,
+                    pal.text_primary,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                );
+                frame.push_hit(b_out, UiAction::LogoutSpotify, true);
+                y = cr.bottom() + 24.0;
             }
             let shelves = state.shelves.clone();
             for (si, shelf) in shelves.iter().enumerate() {
@@ -6702,5 +6764,13 @@ pub fn handle_action(
         UiAction::LogoutApple => state.logout_apple(),
         UiAction::CheckForUpdates => state.check_for_updates(false),
         UiAction::DownloadAndInstallUpdate => state.start_download_update(),
+        UiAction::RefreshSpotifyHome => {
+            state.spotify_error = None;
+            state.loading_text = Some("正在重新同步 Spotify 曲庫…".to_string());
+            state.load_home();
+            state.load_library();
+            state.poll_spotify_playback_now();
+            state.refresh_spotify_devices();
+        }
     }
 }

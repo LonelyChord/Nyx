@@ -423,6 +423,11 @@ async fn api_req(
             .ok()
             .and_then(|v| v.pointer("/error/message").and_then(Value::as_str).map(String::from))
             .unwrap_or(txt);
+        if status.as_u16() == 403 {
+            return Err(format!(
+                "Spotify API 拒絕存取 (403)：Spotify 目前要求 Developer App 擁有者與跨裝置播控帳號皆須為 Premium，且登入信箱須加入 Dashboard 的 User Management 白名單。（原始訊息：{msg}）"
+            ));
+        }
         return Err(format!("Spotify API ({status}): {msg}"));
     }
     let txt = resp.text().await.unwrap_or_default();
@@ -576,50 +581,73 @@ pub async fn fetch_home() -> Result<(Vec<ShelfData>, Vec<CollectionCard>, Vec<Ag
         api_req(Method::GET, "/v1/me/playlists", &q_pl, None),
     );
 
+    let mut first_err: Option<String> = None;
     let mut shelves = Vec::new();
 
-    if let Ok(pl_v) = my_pl_r {
-        let items: Vec<CollectionCard> = pl_v
-            .get("items")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(parse_sp_playlist_card).collect())
-            .unwrap_or_default();
-        if !items.is_empty() {
-            shelves.push(ShelfData {
-                title: "你的 Spotify 播放清單".to_string(),
-                items,
-            });
+    match my_pl_r {
+        Ok(pl_v) => {
+            let items: Vec<CollectionCard> = pl_v
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(parse_sp_playlist_card).collect())
+                .unwrap_or_default();
+            if !items.is_empty() {
+                shelves.push(ShelfData {
+                    title: "你的 Spotify 播放清單".to_string(),
+                    items,
+                });
+            }
+        }
+        Err(e) => {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
         }
     }
 
     // Deduplicated recent albums
-    if let Ok(rec_v) = recent_r {
-        let mut seen = std::collections::HashSet::new();
-        let mut rec_albums = Vec::new();
-        if let Some(arr) = rec_v.get("items").and_then(Value::as_array) {
-            for it in arr {
-                if let Some(al) = it.pointer("/track/album") {
-                    if let Some(c) = parse_sp_album_card(al) {
-                        if seen.insert(c.id.clone()) {
-                            rec_albums.push(c);
+    match recent_r {
+        Ok(rec_v) => {
+            let mut seen = std::collections::HashSet::new();
+            let mut rec_albums = Vec::new();
+            if let Some(arr) = rec_v.get("items").and_then(Value::as_array) {
+                for it in arr {
+                    if let Some(al) = it.pointer("/track/album") {
+                        if let Some(c) = parse_sp_album_card(al) {
+                            if seen.insert(c.id.clone()) {
+                                rec_albums.push(c);
+                            }
                         }
                     }
                 }
             }
+            if !rec_albums.is_empty() {
+                shelves.push(ShelfData {
+                    title: "最近常聽的專輯".to_string(),
+                    items: rec_albums,
+                });
+            }
         }
-        if !rec_albums.is_empty() {
-            shelves.push(ShelfData {
-                title: "最近常聽的專輯".to_string(),
-                items: rec_albums,
-            });
+        Err(e) => {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
         }
     }
 
-    let top_albums: Vec<CollectionCard> = new_rel_r
-        .ok()
-        .and_then(|v| v.pointer("/albums/items").and_then(Value::as_array).cloned())
-        .map(|a| a.iter().filter_map(parse_sp_album_card).collect())
-        .unwrap_or_default();
+    let top_albums: Vec<CollectionCard> = match new_rel_r {
+        Ok(v) => v
+            .pointer("/albums/items")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(parse_sp_album_card).collect())
+            .unwrap_or_default(),
+        Err(e) => {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+            Vec::new()
+        }
+    };
     if !top_albums.is_empty() {
         shelves.push(ShelfData {
             title: "最新發行".to_string(),
@@ -627,11 +655,25 @@ pub async fn fetch_home() -> Result<(Vec<ShelfData>, Vec<CollectionCard>, Vec<Ag
         });
     }
 
-    let top_songs: Vec<AgentTrack> = top_tr_r
-        .ok()
-        .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
-        .map(|a| a.iter().filter_map(|x| parse_sp_track(x, None)).collect())
-        .unwrap_or_default();
+    let top_songs: Vec<AgentTrack> = match top_tr_r {
+        Ok(v) => v
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|x| parse_sp_track(x, None)).collect())
+            .unwrap_or_default(),
+        Err(e) => {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+            Vec::new()
+        }
+    };
+
+    if shelves.is_empty() && top_songs.is_empty() {
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+    }
 
     Ok((shelves, top_albums, top_songs))
 }

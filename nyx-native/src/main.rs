@@ -41,7 +41,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT,
+    POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
@@ -55,6 +58,7 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -67,9 +71,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HICON,
-    IsIconic, IsWindowVisible, IsZoomed, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
-    PeekMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow,
+    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
+    HICON, IsIconic, IsWindowVisible, IsZoomed, LoadCursorW, LoadIconW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetCursor, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS,
     CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
     HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM,
@@ -85,6 +90,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_TRAYICON: u32 = WM_APP + 1;
+const WM_NYX_ACTIVATE: u32 = WM_APP + 2;
 const TRAY_ICON_ID: u32 = 1;
 const TRAY_CMD_SHOW: usize = 1001;
 const TRAY_CMD_TOGGLE: usize = 1002;
@@ -858,6 +864,14 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
 
+        WM_NYX_ACTIVATE => {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+            ctx.dirty = true;
+            LRESULT(0)
+        }
+
         WM_TRAYICON => {
             let ev = (lparam.0 & 0xffff) as u32;
             match ev {
@@ -1034,6 +1048,26 @@ fn current_mode_label(state: &AppState) -> &'static str {
 }
 
 fn main() {
+    // 0. Single-instance lock: prevent opening multiple Nyx windows; instead wake & focus the running one!
+    let instance_mutex: Option<HANDLE> = unsafe {
+        match CreateMutexW(None, false, w!("Local\\NyxNativeSingleInstanceMutex")) {
+            Ok(h) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    if let Ok(existing) = FindWindowW(w!("NyxNativeWindowClass"), PCWSTR::null()) {
+                        let _ = ShowWindow(existing, SW_SHOW);
+                        let _ = ShowWindow(existing, SW_RESTORE);
+                        let _ = SetForegroundWindow(existing);
+                        let _ = PostMessageW(Some(existing), WM_NYX_ACTIVATE, WPARAM(0), LPARAM(0));
+                    }
+                    let _ = CloseHandle(h);
+                    return;
+                }
+                Some(h)
+            }
+            Err(_) => None,
+        }
+    };
+
     // 1. Per-Monitor V2 DPI Awareness & 1ms OS timer resolution
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1241,5 +1275,8 @@ fn main() {
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = timeEndPeriod(1);
+        if let Some(h) = instance_mutex {
+            let _ = CloseHandle(h);
+        }
     }
 }

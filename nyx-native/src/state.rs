@@ -237,6 +237,7 @@ pub enum UiMsg {
     UpdateProgress(f32),
     UpdateReadyToRestart,
     UpdateFailed(String),
+    SpotifyError(String),
     Toast {
         text: String,
         is_error: bool,
@@ -381,6 +382,7 @@ pub struct AppState {
     pub spotify_devices: Vec<SpotifyDevice>,
     pub spotify_active_device: Option<SpotifyDevice>,
     pub spotify_device_menu_open: bool,
+    pub spotify_error: Option<String>,
     pub last_sp_poll_at: Instant,
     pub apple_token_input: String,
     pub apple_auth_in_progress: bool,
@@ -582,6 +584,7 @@ impl AppState {
             spotify_devices: Vec::new(),
             spotify_active_device: None,
             spotify_device_menu_open: false,
+            spotify_error: None,
             last_sp_poll_at: now - Duration::from_secs(5),
             apple_token_input: String::new(),
             apple_auth_in_progress: false,
@@ -877,6 +880,9 @@ impl AppState {
                     top_playlists,
                     top_songs,
                 } => {
+                    if platform == ActivePlatform::Spotify {
+                        self.spotify_error = None;
+                    }
                     if platform == self.active_platform {
                         self.shelves = shelves;
                         self.top_albums = top_albums;
@@ -1214,6 +1220,14 @@ impl AppState {
                 }
                 UiMsg::UpdateFailed(e) => {
                     self.update_status = UpdateStatus::Error(e.clone());
+                    let now = Instant::now();
+                    self.toast = Some((e, true, now, now + Duration::from_secs(5)));
+                }
+                UiMsg::SpotifyError(e) => {
+                    self.spotify_error = Some(e.clone());
+                    if self.active_platform == ActivePlatform::Spotify {
+                        self.loading_text = None;
+                    }
                     let now = Instant::now();
                     self.toast = Some((e, true, now, now + Duration::from_secs(5)));
                 }
@@ -2148,6 +2162,7 @@ impl AppState {
         self.spotify_devices.clear();
         self.spotify_active_device = None;
         self.spotify_device_menu_open = false;
+        self.spotify_error = None;
         if self.active_platform == ActivePlatform::Spotify {
             self.shelves.clear();
             self.top_albums.clear();
@@ -2502,10 +2517,7 @@ impl AppState {
                         });
                     }
                     Err(e) => {
-                        let _ = tx.send(UiMsg::Toast {
-                            text: format!("載入 Spotify 首頁失敗：{e}"),
-                            is_error: true,
-                        });
+                        let _ = tx.send(UiMsg::SpotifyError(e));
                     }
                 }
             });
