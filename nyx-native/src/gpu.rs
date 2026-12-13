@@ -15,18 +15,22 @@ use windows::core::{Interface, HSTRING, PCSTR, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F,
-    D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, D2D1CreateFactory, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Device,
-    ID2D1DeviceContext, ID2D1Effect, ID2D1Factory1, ID2D1PathGeometry, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    ID2D1DeviceContext, ID2D1Effect, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1PathGeometry,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_BITMAP_BRUSH_PROPERTIES1,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+    D2D1_COLOR_SPACE_SRGB, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
     D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
@@ -220,6 +224,9 @@ pub struct GpuEngine {
     pub dwrite: IDWriteFactory,
     pub tnum_typography: IDWriteTypography,
     pub brush: ID2D1SolidColorBrush,
+    pub karaoke_sweep_dark: ID2D1LinearGradientBrush,
+    pub karaoke_sweep_light: ID2D1LinearGradientBrush,
+    pub karaoke_glow_dark: ID2D1LinearGradientBrush,
     pub round_stroke: ID2D1StrokeStyle,
     pub blur_effect: ID2D1Effect,
 
@@ -379,6 +386,63 @@ impl GpuEngine {
         let brush = unsafe {
             dc.CreateSolidColorBrush(&color_rgba(0xffffff, 1.0), None)
                 .map_err(|e| e.to_string())?
+        };
+        let make_sweep_brush = |hex: u32, pending_a: f32| -> Result<ID2D1LinearGradientBrush, String> {
+            // Smooth 5-stop S-curve feathered intra-glyph sweep (lit 1.0 -> soft curve -> pending_a)
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.00, color: color_rgba(hex, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.25, color: color_rgba(hex, pending_a + (1.0 - pending_a) * 0.88) },
+                D2D1_GRADIENT_STOP { position: 0.50, color: color_rgba(hex, pending_a + (1.0 - pending_a) * 0.50) },
+                D2D1_GRADIENT_STOP { position: 0.75, color: color_rgba(hex, pending_a + (1.0 - pending_a) * 0.14) },
+                D2D1_GRADIENT_STOP { position: 1.00, color: color_rgba(hex, pending_a) },
+            ];
+            let col = unsafe {
+                dc.CreateGradientStopCollection(
+                    &stops,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                    D2D1_EXTEND_MODE_CLAMP,
+                    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+                )
+                .map_err(|e| e.to_string())?
+            };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { X: 0.0, Y: 0.0 },
+                endPoint: Vector2 { X: 100.0, Y: 0.0 },
+            };
+            unsafe {
+                dc.CreateLinearGradientBrush(&props, None, &col)
+                    .map_err(|e| e.to_string())
+            }
+        };
+        let karaoke_sweep_dark = make_sweep_brush(0xf5f5f7, 0.34)?;
+        let karaoke_sweep_light = make_sweep_brush(0x11141c, 0.34)?;
+        let karaoke_glow_dark = {
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.00, color: color_rgba(0xffffff, 0.0) },
+                D2D1_GRADIENT_STOP { position: 0.50, color: color_rgba(0xffffff, 1.0) },
+                D2D1_GRADIENT_STOP { position: 1.00, color: color_rgba(0xffffff, 0.0) },
+            ];
+            let col = unsafe {
+                dc.CreateGradientStopCollection(
+                    &stops,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                    D2D1_EXTEND_MODE_CLAMP,
+                    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+                )
+                .map_err(|e| e.to_string())?
+            };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { X: 0.0, Y: 0.0 },
+                endPoint: Vector2 { X: 100.0, Y: 0.0 },
+            };
+            unsafe {
+                dc.CreateLinearGradientBrush(&props, None, &col)
+                    .map_err(|e| e.to_string())?
+            }
         };
         let round_stroke = create_round_stroke_style(&d2d_factory).map_err(|e| e.to_string())?;
         let blur_effect = unsafe {
@@ -557,6 +621,9 @@ impl GpuEngine {
             dwrite,
             tnum_typography,
             brush,
+            karaoke_sweep_dark,
+            karaoke_sweep_light,
+            karaoke_glow_dark,
             round_stroke,
             blur_effect,
             vs_rect: vs_rect.unwrap(),
@@ -1710,6 +1777,62 @@ impl GpuEngine {
                     None,
                 );
             }
+        }
+    }
+
+    /// Draws a single karaoke word with TRUE pixel-level intra-glyph horizontal feathered linear gradient sweep
+    /// (zero per-frame brush allocation, full DirectWrite kerning preserved, 240Hz subpixel NO_SNAP!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_karaoke_word_sweep(
+        &mut self,
+        layout: &IDWriteTextLayout,
+        x: f32,
+        y: f32,
+        grad_start_x: f32,
+        grad_end_x: f32,
+        is_light: bool,
+        line_alpha: f32,
+        frontier_x: f32,
+        glow_radius: f32,
+        glow_alpha: f32,
+    ) {
+        self.begin_d2d();
+        let sweep_brush = if is_light {
+            &self.karaoke_sweep_light
+        } else {
+            &self.karaoke_sweep_dark
+        };
+        unsafe {
+            // Optional soft feathered luminous crest right at the moving sweep frontier (dark mode only)
+            if !is_light && glow_alpha > 0.015 && glow_radius > 4.0 {
+                self.karaoke_glow_dark.SetStartPoint(Vector2 {
+                    X: frontier_x - glow_radius,
+                    Y: y,
+                });
+                self.karaoke_glow_dark.SetEndPoint(Vector2 {
+                    X: frontier_x + glow_radius,
+                    Y: y,
+                });
+                self.karaoke_glow_dark.SetOpacity(glow_alpha.clamp(0.0, 0.35));
+                for &(dx, dy) in &[(-1.0, -0.8), (1.0, -0.8), (0.0, 1.1)] {
+                    self.dc.DrawTextLayout(
+                        Vector2 { X: x + dx, Y: y + dy },
+                        layout,
+                        &self.karaoke_glow_dark,
+                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                    );
+                }
+            }
+
+            sweep_brush.SetStartPoint(Vector2 { X: grad_start_x, Y: y });
+            sweep_brush.SetEndPoint(Vector2 { X: grad_end_x, Y: y });
+            sweep_brush.SetOpacity(line_alpha.clamp(0.0, 1.0));
+            self.dc.DrawTextLayout(
+                Vector2 { X: x, Y: y },
+                layout,
+                sweep_brush,
+                D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
         }
     }
 

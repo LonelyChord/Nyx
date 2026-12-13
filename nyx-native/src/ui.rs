@@ -2882,7 +2882,9 @@ fn render_lyrics_or_queue(
     gpu.pop_clip();
 }
 
-/// AM-Light subpixel (`NO_SNAP`) karaoke sweep with CJK stroke-density attenuated frontier peak glow.
+/// Native Apple Music pixel-level intra-glyph horizontal feathered linear gradient karaoke sweep!
+/// Smoothly glides a velvety S-curve light edge *inside* every letter & kanji stroke at 240Hz (`NO_SNAP`),
+/// preserving 100% native DirectWrite kerning, with smooth asymmetric float & CJK-attenuated frontier glow.
 #[allow(clippy::too_many_arguments)]
 fn draw_karaoke_line(
     gpu: &mut GpuEngine,
@@ -2899,95 +2901,101 @@ fn draw_karaoke_line(
     let mut cx = x0;
     let mut cy = y0;
     let line_step = font_px * 1.32;
-    let pending_a = if pal.is_light { 0.36 } else { 0.34 };
+    let pending_a = 0.34f32;
+    // Soft feathered light frontier width (~1.05 em for silky Apple Music intra-glyph gradient!)
+    let feather_px = (font_px * 1.05).clamp(22.0, 48.0);
 
     for w in words {
         let st = w.start.unwrap_or(0);
-        let en = w.end.unwrap_or(st + 320).max(st + 60);
-        let raw_prog = (pos_ms - st) as f32 / (en - st) as f32;
+        // Ensure ultra-short kana/syllables still glide cleanly across the strokes instead of popping
+        let raw_dur = (w.end.unwrap_or(st + 300) - st).max(115) as f32;
+        let raw_prog = (pos_ms - st) as f32 / raw_dur;
 
-        // Measure full word width first for clean line wrap
-        let word_w = gpu
-            .create_lyric_layout(&w.text, max_w, font_px, 700)
-            .map(|(_, lw, _)| lw)
-            .unwrap_or(font_px);
+        let Some((layout, word_w, _)) = gpu.create_lyric_layout(&w.text, max_w, font_px, 700) else {
+            continue;
+        };
         if cx > x0 && cx + word_w > x0 + max_w {
             cx = x0;
             cy += line_step;
         }
 
-        if raw_prog > 1.35 || raw_prog < -0.15 {
-            let a = (if raw_prog > 1.35 { 1.0 } else { pending_a }) * line_alpha;
-            if let Some((layout, lw, _)) = gpu.create_lyric_layout(&w.text, max_w, font_px, 700) {
-                let mut c = pal.text_primary;
-                c.a = a;
-                gpu.set_brush(c);
-                unsafe {
-                    gpu.dc.DrawTextLayout(
-                        Vector2 { X: cx, Y: cy },
-                        &layout,
-                        &gpu.brush,
-                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                    );
-                }
-                cx += lw;
-            }
-            continue;
-        }
+        // Map progress across the full pixel span including leading/trailing feather margins
+        // so p = 0.0 kisses the leftmost stroke and p = 1.0 completes the rightmost stroke seamlessly!
+        let sweep_pad = feather_px * 0.50;
+        let p_min = -(sweep_pad / word_w.max(8.0)) - 0.12;
+        let p_max = 1.0 + (sweep_pad / word_w.max(8.0)) + 0.35;
 
-        // Active sweeping word: per-character feathered sweep + CJK-attenuated frontier glow + NO_SNAP float!
-        let chars: Vec<char> = w.text.chars().collect();
-        let n = chars.len().max(1);
-        for (ci, ch) in chars.into_iter().enumerate() {
-            let s = ch.to_string();
-            let Some((layout, cw, _)) = gpu.create_lyric_layout(&s, max_w, font_px, 700) else {
-                continue;
-            };
-            let c_center = (ci as f32 + 0.5) / (n as f32);
-            let illum = ((raw_prog - c_center) / 0.42 + 0.5).clamp(0.0, 1.0);
-            let alpha = lerp(pending_a, 1.0, illum) * line_alpha;
-            let wave_dist = (raw_prog - c_center).abs();
-            let crest = if raw_prog >= -0.08 && raw_prog <= 1.25 && wave_dist < 0.48 {
-                ((1.0 - wave_dist / 0.48) * std::f32::consts::FRAC_PI_2).sin()
-            } else {
-                0.0
-            };
-            let lift = crest * 2.8;
-
-            // AM-Light CJK stroke-density attenuated frontier peak glow
-            if !pal.is_light && crest > 0.14 {
-                let g = crest * cjk_stroke_attenuation(ch) * 0.24 * line_alpha;
-                if g > 0.02 {
-                    gpu.set_brush(color_rgba(0xffffff, g));
-                    unsafe {
-                        for &(dx, dy) in &[(-0.9, -0.7), (0.9, -0.7), (0.0, 1.0)] {
-                            gpu.dc.DrawTextLayout(
-                                Vector2 {
-                                    X: cx + dx,
-                                    Y: cy - lift + dy,
-                                },
-                                &layout,
-                                &gpu.brush,
-                                D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
-                            );
-                        }
-                    }
-                }
-            }
-
+        if raw_prog <= p_min || raw_prog >= p_max {
+            let a = (if raw_prog >= p_max { 1.0 } else { pending_a }) * line_alpha;
             let mut c = pal.text_primary;
-            c.a = alpha;
+            c.a = a;
             gpu.set_brush(c);
             unsafe {
                 gpu.dc.DrawTextLayout(
-                    Vector2 { X: cx, Y: cy - lift },
+                    Vector2 { X: cx, Y: cy },
                     &layout,
                     &gpu.brush,
                     D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                 );
             }
-            cx += cw;
+            cx += word_w;
+            continue;
         }
+
+        // Continuous subpixel frontier X across [cx - sweep_pad .. cx + word_w + sweep_pad]
+        let p_sweep = raw_prog.clamp(-0.25, 1.35);
+        let frontier_x = lerp(cx - sweep_pad, cx + word_w + sweep_pad, p_sweep.clamp(0.0, 1.0));
+        let grad_start_x = frontier_x - feather_px * 0.55;
+        let grad_end_x = frontier_x + feather_px * 0.45;
+
+        // Smooth asymmetric word lift: glides gently up (-2.4px) as light enters, settles gracefully after 1.0
+        let lift_env = if raw_prog < 0.0 {
+            0.0
+        } else if raw_prog < 0.35 {
+            let t = raw_prog / 0.35;
+            t * t * (3.0 - 2.0 * t)
+        } else if raw_prog < 0.85 {
+            1.0
+        } else if raw_prog < 1.35 {
+            let t = 1.0 - (raw_prog - 0.85) / 0.50;
+            t * t * (3.0 - 2.0 * t)
+        } else {
+            0.0
+        };
+        let lift = lift_env * 2.4;
+
+        // Average CJK stroke-density attenuation for subtle moving frontier luminance (zero overexposure on dense kanji)
+        let mut att_sum = 0.0f32;
+        let mut att_cnt = 0u32;
+        for ch in w.text.chars() {
+            if !ch.is_whitespace() {
+                att_sum += cjk_stroke_attenuation(ch);
+                att_cnt += 1;
+            }
+        }
+        let avg_att = if att_cnt > 0 { att_sum / att_cnt as f32 } else { 1.0 };
+        let crest = if raw_prog > -0.05 && raw_prog < 1.10 {
+            let u = ((raw_prog + 0.05) / 1.15).clamp(0.0, 1.0);
+            (u * std::f32::consts::PI).sin()
+        } else {
+            0.0
+        };
+        let glow_alpha = crest * avg_att * 0.20 * line_alpha;
+
+        gpu.draw_karaoke_word_sweep(
+            &layout,
+            cx,
+            cy - lift,
+            grad_start_x,
+            grad_end_x,
+            pal.is_light,
+            line_alpha,
+            frontier_x,
+            feather_px * 0.72,
+            glow_alpha,
+        );
+
+        cx += word_w;
     }
 }
 
