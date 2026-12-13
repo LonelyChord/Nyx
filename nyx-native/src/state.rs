@@ -10,6 +10,7 @@ use crate::discord_rpc::{DiscordActivityPayload, DiscordRpcState, DEFAULT_DISCOR
 use crate::physics::{AnimTrack, EaseKind, RectF, Spring1D, SPRING_LYRIC_BLUR, SPRING_LYRIC_FOCUS, SPRING_LYRIC_SCROLL, SPRING_PAGE_SCROLL, SPRING_PRESS_IN, SPRING_PRESS_OUT};
 use crate::settings::{self, GpuiSettings};
 use crate::spotify_api::{self, SpotifyAuth, SpotifyDevice, SpotifyPlaybackState};
+use crate::updater::{self, UpdateCheckResult, UpdateInfo};
 use crate::win_audio::{self, AudioDeviceInfo};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -172,6 +173,16 @@ pub struct DecodedArt {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Clone, Debug)]
+pub enum UpdateStatus {
+    Idle,
+    Checking,
+    UpToDate(Option<String>),
+    Available(UpdateInfo),
+    Downloading(UpdateInfo, f32),
+    Error(String),
+}
+
 pub enum UiMsg {
     HomeLoaded {
         platform: ActivePlatform,
@@ -219,6 +230,13 @@ pub enum UiMsg {
     ProfileSynced,
     FontsReady,
     AppleAuthDone(Result<am_api::AuthStore, String>),
+    UpdateChecked {
+        silent: bool,
+        result: Result<UpdateCheckResult, String>,
+    },
+    UpdateProgress(f32),
+    UpdateReadyToRestart,
+    UpdateFailed(String),
     Toast {
         text: String,
         is_error: bool,
@@ -367,6 +385,8 @@ pub struct AppState {
     pub apple_token_input: String,
     pub apple_auth_in_progress: bool,
     pub apple_manual_token_open: bool,
+    pub update_status: UpdateStatus,
+    pub request_quit_for_update: bool,
     pub active_view: ActiveView,
     pub nav_history: Vec<ActiveView>,
     pub nav_scroll_history: Vec<f32>,
@@ -566,6 +586,8 @@ impl AppState {
             apple_token_input: String::new(),
             apple_auth_in_progress: false,
             apple_manual_token_open: false,
+            update_status: UpdateStatus::Idle,
+            request_quit_for_update: false,
             active_view: ActiveView::Home,
             nav_history: Vec::new(),
             nav_scroll_history: Vec::new(),
@@ -1143,6 +1165,57 @@ impl AppState {
                             ));
                         }
                     }
+                }
+                UiMsg::UpdateChecked { silent, result } => match result {
+                    Ok(UpdateCheckResult::Available(info)) => {
+                        let ver = info.version.clone();
+                        self.update_status = UpdateStatus::Available(info);
+                        let now = Instant::now();
+                        self.toast = Some((
+                            format!("發現新版本 v{ver}，可至「外觀與設定」一鍵更新"),
+                            false,
+                            now,
+                            now + Duration::from_secs(5),
+                        ));
+                    }
+                    Ok(UpdateCheckResult::UpToDate { latest_tag, .. }) => {
+                        self.update_status = UpdateStatus::UpToDate(latest_tag.clone());
+                        if !silent {
+                            let now = Instant::now();
+                            self.toast = Some((
+                                format!("目前已是最新版本（v{}）", updater::CURRENT_VERSION),
+                                false,
+                                now,
+                                now + Duration::from_secs(3),
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        self.update_status = UpdateStatus::Error(e.clone());
+                        if !silent {
+                            let now = Instant::now();
+                            self.toast = Some((
+                                e,
+                                true,
+                                now,
+                                now + Duration::from_secs(4),
+                            ));
+                        }
+                    }
+                },
+                UiMsg::UpdateProgress(p) => {
+                    if let UpdateStatus::Downloading(ref info, _) = self.update_status {
+                        let info_c = info.clone();
+                        self.update_status = UpdateStatus::Downloading(info_c, p);
+                    }
+                }
+                UiMsg::UpdateReadyToRestart => {
+                    self.request_quit_for_update = true;
+                }
+                UiMsg::UpdateFailed(e) => {
+                    self.update_status = UpdateStatus::Error(e.clone());
+                    let now = Instant::now();
+                    self.toast = Some((e, true, now, now + Duration::from_secs(5)));
                 }
                 UiMsg::Toast { text, is_error } => {
                     let now = Instant::now();
@@ -1925,6 +1998,55 @@ impl AppState {
         self.rt.spawn(async move {
             let res = spotify_api::start_oauth_pkce(cid).await;
             let _ = tx.send(UiMsg::SpotifyAuthDone(res));
+        });
+    }
+
+    pub fn check_for_updates(&mut self, silent: bool) {
+        if matches!(
+            self.update_status,
+            UpdateStatus::Checking | UpdateStatus::Downloading(_, _)
+        ) {
+            return;
+        }
+        self.update_status = UpdateStatus::Checking;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if silent {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            let result = updater::check_for_updates().await;
+            let _ = tx.send(UiMsg::UpdateChecked { silent, result });
+        });
+    }
+
+    pub fn start_download_update(&mut self) {
+        let info = match self.update_status.clone() {
+            UpdateStatus::Available(i) => i,
+            _ => return,
+        };
+        self.update_status = UpdateStatus::Downloading(info.clone(), 0.01);
+        let now = Instant::now();
+        self.toast = Some((
+            format!("開始下載 v{}，完成後將自動重啟套用更新…", info.version),
+            false,
+            now,
+            now + Duration::from_secs(4),
+        ));
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let tx_p = tx.clone();
+            match updater::download_and_prepare_update(info, move |frac| {
+                let _ = tx_p.send(UiMsg::UpdateProgress(frac));
+            })
+            .await
+            {
+                Ok(()) => {
+                    let _ = tx.send(UiMsg::UpdateReadyToRestart);
+                }
+                Err(e) => {
+                    let _ = tx.send(UiMsg::UpdateFailed(e));
+                }
+            }
         });
     }
 

@@ -11,9 +11,10 @@ use crate::icons::{draw_icon, Icon};
 use crate::physics::{cjk_stroke_attenuation, lerp, lerp_clamped, RectF};
 use crate::state::{
     format_ms, format_time, rgb_f32_to_u32, ActivePlatform, ActiveView, AppState, CollectionCard,
-    DragTarget, FlightTarget, ImmersiveTab, InputField, PageTransitionDir,
+    DragTarget, FlightTarget, ImmersiveTab, InputField, PageTransitionDir, UpdateStatus,
 };
 use crate::spotify_api;
+use crate::updater;
 use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -121,6 +122,8 @@ pub enum UiAction {
     SubmitAppleManualToken,
     ToggleAppleManualToken,
     LogoutApple,
+    CheckForUpdates,
+    DownloadAndInstallUpdate,
 }
 
 #[derive(Clone, Debug)]
@@ -806,6 +809,7 @@ fn render_topbar(
                 false,
             );
             frame.push_hit(pr, UiAction::ToggleSpotifyDeviceMenu, true);
+            rx = pr.x - 6.0;
         }
     } else if state.snap.connected && state.snap.now_playing.is_some() {
         rx -= 30.0;
@@ -857,7 +861,59 @@ fn render_topbar(
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 true,
             );
+            rx = br.x - 6.0;
         }
+    }
+
+    // Optional glowing Topbar Update Pill (only visible when a newer GitHub Release exists or is downloading!)
+    match &state.update_status {
+        UpdateStatus::Available(info) => {
+            let txt = format!("↑ 更新 v{}", info.version);
+            let pw = (txt.chars().count() as f32 * 7.8 + 20.0).clamp(96.0, 148.0);
+            let pr = RectF::new(rx - pw - 6.0, 10.0, pw, 24.0);
+            let hov = pr.contains(mx, my);
+            let mut bg = pal.accent_soft;
+            bg.a = (if hov { 0.36 } else { 0.24 }) * alpha;
+            let mut bd = pal.accent_ink;
+            bd.a = (if hov { 0.85 } else { 0.55 }) * alpha;
+            gpu.fill_squircle(pr, 12.0, bg);
+            gpu.stroke_squircle(pr, 12.0, bd, 1.0);
+            let mut tc = pal.accent_ink;
+            tc.a *= alpha;
+            gpu.draw_text(
+                &txt,
+                pr,
+                11.0,
+                700,
+                tc,
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            );
+            frame.push_hit(pr, UiAction::Nav(ActiveView::Settings), true);
+        }
+        UpdateStatus::Downloading(_, frac) => {
+            let txt = format!("下載更新 {:.0}%", (frac * 100.0).clamp(0.0, 100.0));
+            let pw = 104.0f32;
+            let pr = RectF::new(rx - pw - 6.0, 10.0, pw, 24.0);
+            let mut bg = pal.accent_soft;
+            bg.a = 0.28 * alpha;
+            gpu.fill_squircle(pr, 12.0, bg);
+            let mut tc = pal.accent_ink;
+            tc.a *= alpha;
+            gpu.draw_text(
+                &txt,
+                pr,
+                11.0,
+                600,
+                tc,
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            );
+            frame.push_hit(pr, UiAction::Nav(ActiveView::Settings), true);
+        }
+        _ => {}
     }
 }
 
@@ -3490,6 +3546,167 @@ fn render_settings_view(
         frame.push_hit(go_r, UiAction::StartSpotifyLogin, true);
     }
     y += sp_card_h + 18.0;
+
+    // Software Update card (GitHub Releases `native-v*` auto-check & 1-click self-update)
+    let is_dl = matches!(state.update_status, UpdateStatus::Downloading(_, _));
+    let up_card_h = if is_dl { 114.0f32 } else { 98.0f32 };
+    let up_r = RectF::new(x0, y, cw, up_card_h);
+    let up_has_new = matches!(
+        state.update_status,
+        UpdateStatus::Available(_) | UpdateStatus::Downloading(_, _)
+    );
+    gpu.fill_squircle(up_r, 16.0, pal.card_bg);
+    gpu.stroke_squircle(
+        up_r,
+        16.0,
+        if up_has_new { pal.accent_ink } else { pal.border_subtle },
+        1.0,
+    );
+    gpu.draw_text(
+        &format!("版本與軟體更新（Nyx Native v{}）", updater::CURRENT_VERSION),
+        RectF::new(up_r.x + 18.0, up_r.y + 14.0, cw - 36.0, 22.0),
+        13.5,
+        600,
+        pal.accent_ink,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    let (up_line1, up_line2, up_is_err) = match &state.update_status {
+        UpdateStatus::Idle => (
+            "GitHub Releases 自動檢查更新".to_string(),
+            "啟動時於背景靜默檢查，發現新版本可直接一鍵下載並重啟套用".to_string(),
+            false,
+        ),
+        UpdateStatus::Checking => (
+            "正在向 GitHub 檢查最新版本…".to_string(),
+            "比對 LonelyChord/Nyx 官方發行版本中".to_string(),
+            false,
+        ),
+        UpdateStatus::UpToDate(tag_opt) => {
+            let sub = tag_opt
+                .as_deref()
+                .map(|t| format!("目前版本 v{} 已與最新發行（{t}）同步", updater::CURRENT_VERSION))
+                .unwrap_or_else(|| format!("目前版本 v{} 已是最新", updater::CURRENT_VERSION));
+            ("目前已是最新版本".to_string(), sub, false)
+        }
+        UpdateStatus::Available(info) => {
+            let mb = (info.size_bytes as f64) / (1024.0 * 1024.0);
+            (
+                format!("發現新版本 v{}（{}）", info.version, info.tag),
+                format!("可攜版更新檔約 {mb:.1} MB，下載完成將自動替換並重新啟動"),
+                false,
+            )
+        }
+        UpdateStatus::Downloading(info, frac) => (
+            format!(
+                "正在下載 v{}… {:.0}%",
+                info.version,
+                (frac * 100.0).clamp(0.0, 100.0)
+            ),
+            "完成後將自動解壓、替換執行檔並重新啟動 Nyx".to_string(),
+            false,
+        ),
+        UpdateStatus::Error(e) => (
+            "檢查或下載更新失敗".to_string(),
+            e.clone(),
+            true,
+        ),
+    };
+    gpu.draw_text(
+        &up_line1,
+        RectF::new(up_r.x + 18.0, up_r.y + 42.0, cw - 290.0, 22.0),
+        13.5,
+        600,
+        if up_is_err { color_rgba(RED_ERR, pal.alpha) } else { pal.text_primary },
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    gpu.draw_text(
+        &up_line2,
+        RectF::new(up_r.x + 18.0, up_r.y + 66.0, cw - 290.0, 18.0),
+        12.0,
+        400,
+        pal.text_muted,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+
+    match &state.update_status {
+        UpdateStatus::Available(info) => {
+            let b_go = RectF::new(up_r.right() - 108.0, up_r.y + 46.0, 90.0, 34.0);
+            let b_log = RectF::new(b_go.x - 86.0, up_r.y + 46.0, 78.0, 34.0);
+            let b_chk = RectF::new(b_log.x - 84.0, up_r.y + 46.0, 76.0, 34.0);
+
+            for (r, lbl, act) in [
+                (b_chk, "重新檢查", UiAction::CheckForUpdates),
+                (b_log, "更新日誌", UiAction::OpenExternalUrl(info.release_url.clone())),
+            ] {
+                gpu.fill_squircle(r, 9.0, pal.input_bg);
+                gpu.stroke_squircle(r, 9.0, pal.border_subtle, 1.0);
+                gpu.draw_text(
+                    lbl,
+                    r,
+                    12.0,
+                    600,
+                    pal.text_secondary,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                );
+                frame.push_hit(r, act, true);
+            }
+            gpu.fill_squircle(b_go, 9.0, pal.accent_solid);
+            gpu.draw_text(
+                "立即更新",
+                b_go,
+                12.5,
+                700,
+                color_rgba(0xffffff, pal.alpha),
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            );
+            frame.push_hit(b_go, UiAction::DownloadAndInstallUpdate, true);
+        }
+        UpdateStatus::Downloading(_, frac) => {
+            let bar_r = RectF::new(up_r.x + 18.0, up_r.bottom() - 16.0, cw - 36.0, 6.0);
+            gpu.fill_squircle(bar_r, 3.0, pal.slider_track);
+            let fw = (bar_r.w * frac.clamp(0.02, 1.0)).max(6.0);
+            gpu.fill_squircle(
+                RectF::new(bar_r.x, bar_r.y, fw, bar_r.h),
+                3.0,
+                pal.accent_solid,
+            );
+        }
+        _ => {
+            let checking = matches!(state.update_status, UpdateStatus::Checking);
+            let b_chk = RectF::new(up_r.right() - 114.0, up_r.y + 46.0, 96.0, 34.0);
+            gpu.fill_squircle(b_chk, 9.0, if checking { pal.accent_soft } else { pal.input_bg });
+            gpu.stroke_squircle(
+                b_chk,
+                9.0,
+                if checking { pal.accent_ink } else { pal.border_bright },
+                1.0,
+            );
+            gpu.draw_text(
+                if checking { "檢查中…" } else { "檢查更新" },
+                b_chk,
+                12.5,
+                600,
+                pal.text_primary,
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            );
+            if !checking {
+                frame.push_hit(b_chk, UiAction::CheckForUpdates, true);
+            }
+        }
+    }
+    y += up_card_h + 18.0;
 
     // Appearance & Motion toggles card
     let card_r = RectF::new(x0, y, cw, 868.0);
@@ -6483,5 +6700,7 @@ pub fn handle_action(
             state.apple_manual_token_open = !state.apple_manual_token_open;
         }
         UiAction::LogoutApple => state.logout_apple(),
+        UiAction::CheckForUpdates => state.check_for_updates(false),
+        UiAction::DownloadAndInstallUpdate => state.start_download_update(),
     }
 }

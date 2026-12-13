@@ -28,6 +28,7 @@ mod spotify_api;
 mod squircle;
 mod state;
 mod ui;
+mod updater;
 
 use crate::discord_rpc::DiscordRpcState;
 use crate::gpu::GpuEngine;
@@ -1128,13 +1129,14 @@ fn main() {
     let ch = (cr.bottom - cr.top).max(1) as u32;
 
     let gpu = GpuEngine::new(hwnd, cw, ch, dpr).expect("Failed to initialize GPU engine");
-    let app_state = AppState::new(rt.handle().clone(), rpc);
+    let mut app_state = AppState::new(rt.handle().clone(), rpc);
     app_state.load_home();
     app_state.load_library();
     if app_state.active_platform == ActivePlatform::Spotify && spotify_api::is_authorized() {
         app_state.poll_spotify_playback_now();
         app_state.refresh_spotify_devices();
     }
+    app_state.check_for_updates(true);
 
     let mut ctx = Box::new(WindowCtx {
         hwnd,
@@ -1201,6 +1203,15 @@ fn main() {
         }
 
         let poll_dirty = ctx.state.poll_updates();
+        if ctx.state.request_quit_for_update {
+            ctx.state.request_quit_for_update = false;
+            ctx.force_quit = true;
+            remove_tray_icon(hwnd);
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            break;
+        }
         let hidden_or_min = unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
         let animating = if hidden_or_min {
             false
