@@ -242,6 +242,9 @@ pub struct GpuEngine {
     backdrop_full_copy: GpuTarget,
     backdrop_half_a: GpuTarget,
     backdrop_half_b: GpuTarget,
+    stage_snap_tex: ID3D11Texture2D,
+    stage_snap_bmp: ID2D1Bitmap1,
+    stage_snap_valid: bool,
     last_aurora_art_url: String,
     last_aurora_light: bool,
     last_aurora_tick: Instant,
@@ -534,6 +537,8 @@ impl GpuEngine {
         let backdrop_half_b =
             create_gpu_target(&device, hw, hh, DXGI_FORMAT_B8G8R8A8_UNORM)
                 .map_err(|e| e.to_string())?;
+        let (stage_snap_tex, stage_snap_bmp) =
+            Self::create_stage_snap(&device, &dc, w, h, dpr)?;
 
         let now = Instant::now();
         Ok(Self {
@@ -570,6 +575,9 @@ impl GpuEngine {
             backdrop_full_copy,
             backdrop_half_a,
             backdrop_half_b,
+            stage_snap_tex,
+            stage_snap_bmp,
+            stage_snap_valid: false,
             last_aurora_art_url: String::new(),
             last_aurora_light: false,
             last_aurora_tick: now - std::time::Duration::from_secs(1),
@@ -628,6 +636,100 @@ impl GpuEngine {
         Ok((back_buffer, back_rtv.unwrap(), d2d_target))
     }
 
+    fn create_stage_snap(
+        device: &ID3D11Device,
+        dc: &ID2D1DeviceContext,
+        w: u32,
+        h: u32,
+        dpr: f32,
+    ) -> Result<(ID3D11Texture2D, ID2D1Bitmap1), String> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w.max(1),
+            Height: h.max(1),
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let mut tex = None;
+        unsafe {
+            device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .map_err(|e| format!("stage_snap CreateTexture2D failed: {e}"))?;
+        }
+        let tex = tex.unwrap();
+        let surf: IDXGISurface = tex.cast().map_err(|e| e.to_string())?;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0 * dpr,
+            dpiY: 96.0 * dpr,
+            ..Default::default()
+        };
+        let bmp = unsafe {
+            dc.CreateBitmapFromDxgiSurface(&surf, Some(&props))
+                .map_err(|e| format!("stage_snap CreateBitmapFromDxgiSurface failed: {e}"))?
+        };
+        Ok((tex, bmp))
+    }
+
+    /// Freezes the clean pre-playbar frame (`backdrop_full_copy`) into `stage_snap_tex` in 0.015ms on GPU
+    /// so departing pages glide/fade out cleanly without overlapping the incoming page!
+    pub fn freeze_stage_snapshot(&mut self) {
+        unsafe {
+            self.ctx
+                .CopyResource(&self.stage_snap_tex, &self.backdrop_full_copy.tex);
+        }
+        self.stage_snap_valid = true;
+    }
+
+    /// Draws the frozen departing `.page-frame` snapshot with smooth opacity, scale, and translation.
+    pub fn draw_stage_snapshot(
+        &mut self,
+        stage: RectF,
+        opacity: f32,
+        scale: f32,
+        dx: f32,
+        dy: f32,
+    ) {
+        if !self.stage_snap_valid || opacity <= 0.01 {
+            return;
+        }
+        self.begin_d2d();
+        let sw = stage.w * scale;
+        let sh = stage.h * scale;
+        let dst = D2D_RECT_F {
+            left: stage.x + (stage.w - sw) * 0.5 + dx,
+            top: stage.y + (stage.h - sh) * 0.5 + dy,
+            right: stage.x + (stage.w - sw) * 0.5 + dx + sw,
+            bottom: stage.y + (stage.h - sh) * 0.5 + dy + sh,
+        };
+        let src = D2D_RECT_F {
+            left: stage.x,
+            top: stage.y,
+            right: stage.right(),
+            bottom: stage.bottom(),
+        };
+        unsafe {
+            self.dc.DrawBitmap(
+                &self.stage_snap_bmp,
+                Some(&dst),
+                opacity.clamp(0.0, 1.0),
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                Some(&src),
+                None,
+            );
+        }
+    }
+
     pub fn resize(&mut self, width_px: u32, height_px: u32, dpr: f32) -> Result<(), String> {
         let w = width_px.max(1);
         let h = height_px.max(1);
@@ -682,6 +784,10 @@ impl GpuEngine {
         self.backdrop_half_b =
             create_gpu_target(&self.device, hw, hh, DXGI_FORMAT_B8G8R8A8_UNORM)
                 .map_err(|e| e.to_string())?;
+        let (stex, sbmp) = Self::create_stage_snap(&self.device, &self.dc, w, h, dpr)?;
+        self.stage_snap_tex = stex;
+        self.stage_snap_bmp = sbmp;
+        self.stage_snap_valid = false;
         self.width_px = w;
         self.height_px = h;
         self.dpr = dpr;

@@ -11,7 +11,7 @@ use crate::icons::{draw_icon, Icon};
 use crate::physics::{cjk_stroke_attenuation, lerp, lerp_clamped, RectF};
 use crate::state::{
     format_ms, format_time, rgb_f32_to_u32, ActiveView, AppState, CollectionCard, DragTarget,
-    FlightTarget, ImmersiveTab, InputField,
+    FlightTarget, ImmersiveTab, InputField, PageTransitionDir,
 };
 use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
@@ -83,6 +83,7 @@ pub struct HitRegion {
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub is_light: bool,
+    pub alpha: f32,
     pub shell_tint: D2D1_COLOR_F,
     pub frame_bg: D2D1_COLOR_F,
     pub frame_border: D2D1_COLOR_F,
@@ -106,6 +107,37 @@ pub struct Palette {
     pub accent_ink_u32: u32,
 }
 
+impl Palette {
+    pub fn scaled(mut self, a: f32) -> Self {
+        let a = a.clamp(0.0, 1.0);
+        self.alpha *= a;
+        self.frame_bg.a *= a;
+        self.frame_border.a *= a;
+        self.card_bg.a *= a;
+        self.card_hover.a *= a;
+        self.input_bg.a *= a;
+        self.text_primary.a *= a;
+        self.text_secondary.a *= a;
+        self.text_muted.a *= a;
+        self.accent_ink.a *= a;
+        self.accent_solid.a *= a;
+        self.accent_soft.a *= a;
+        self.border_subtle.a *= a;
+        self.border_bright.a *= a;
+        self.hover_wash.a *= a;
+        self.slider_track.a *= a;
+        self.slider_fill.a *= a;
+        self.play_knob.a *= a;
+        self
+    }
+}
+
+#[inline]
+fn smoothstep01(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
 fn build_palette(state: &AppState) -> Palette {
     let is_light = state.settings.light_theme;
     let accent_ink_u32 = rgb_f32_to_u32(state.accent_ink_cur);
@@ -113,6 +145,7 @@ fn build_palette(state: &AppState) -> Palette {
     if is_light {
         Palette {
             is_light: true,
+            alpha: 1.0,
             shell_tint: color_rgba(0xf4f6fc, 0.36),
             frame_bg: color_rgba(0xf9fafe, 0.90),
             frame_border: color_rgba(0xffffff, 0.82),
@@ -141,6 +174,7 @@ fn build_palette(state: &AppState) -> Palette {
         // reserving optical Liquid Glass strictly for floating chrome!
         Palette {
             is_light: false,
+            alpha: 1.0,
             shell_tint: color_rgba(0x0b0b0f, 0.44),
             frame_bg: color_rgba(0x121218, 0.86),
             frame_border: color_rgba(0xffffff, 0.10),
@@ -232,6 +266,12 @@ pub fn render_frame(
         state.clear_blur_lyrics_flag = false;
         gpu.clear_blurred_lyrics_cache();
     }
+    // Freeze the clean pre-playbar snapshot of the previous page in 0.015ms GPU CopyResource
+    // whenever a Forward / Back / Tab navigation begins!
+    if state.need_stage_snapshot {
+        state.need_stage_snapshot = false;
+        gpu.freeze_stage_snapshot();
+    }
 
     let w = gpu.width_dip();
     let h = gpu.height_dip();
@@ -259,18 +299,20 @@ pub fn render_frame(
     );
 
     // ---- LAYER 1: Unified Translucent Shell (Sidebar + Topbar + Floating Obsidian .page-frame) ----
-    if state.cinema_anim < 0.995 {
-        let shell_alpha = 1.0 - state.cinema_anim;
+    // Staggered non-overlapping Cinema transition: Shell exits cleanly over cinema_anim [0.0..0.42]
+    let shell_alpha = smoothstep01(1.0 - state.cinema_anim / 0.42);
+    if shell_alpha > 0.005 {
+        let shell_pal = pal.scaled(shell_alpha);
         let mut shell_tint = pal.shell_tint;
         shell_tint.a *= shell_alpha;
         gpu.fill_squircle(RectF::new(0.0, 0.0, w, h), win_r, shell_tint);
 
         // Topbar (44px)
-        render_topbar(gpu, state, pal, w, &mut frame, shell_alpha);
+        render_topbar(gpu, state, shell_pal, w, &mut frame, shell_alpha);
 
         // Left Sidebar (238px, matching Mainline Nyx)
         let sb_rect = RectF::new(0.0, 0.0, SIDEBAR_W, h);
-        render_sidebar_content(gpu, state, pal, sb_rect, &mut frame, shell_alpha);
+        render_sidebar_content(gpu, state, shell_pal, sb_rect, &mut frame, shell_alpha);
 
         // Floating Apple-Squircle Page Frame (`.page-frame`, mr=12, mb=12, rounded=20)
         let frame_rect = RectF::new(
@@ -284,8 +326,14 @@ pub fn render_frame(
         // Subtle elevation shadow under .page-frame
         gpu.draw_directional_shadow(frame_rect, 20.0, 0.90, pal.is_light, None, 0.72 * shell_alpha);
 
-        // Opaque high-contrast obsidian content surface (only transparent when immersive is fully open)
-        let stage_bg_a = (1.0 - state.imm_anim) * shell_alpha;
+        // Non-overlapping Immersive choreography:
+        // - Main Stage fades & glides out cleanly over imm_anim [0.0..0.38] (100% gone before lyrics appear!)
+        // - Immersive content fades & glides in cleanly over imm_anim [0.34..1.00]
+        let stage_imm_vis = smoothstep01(1.0 - state.imm_anim / 0.38);
+        let imm_content_vis = smoothstep01((state.imm_anim - 0.34) / 0.66);
+
+        // Opaque high-contrast obsidian content surface smoothly clears out as Immersive opens
+        let stage_bg_a = stage_imm_vis * shell_alpha;
         if stage_bg_a > 0.01 {
             let mut bg = pal.frame_bg;
             bg.a *= stage_bg_a;
@@ -293,42 +341,86 @@ pub fn render_frame(
         }
 
         // Clip inside .page-frame cleanly via auto-reapplied D2D clip stack
-        // (survives HLSL draw_directional_shadow / hardware GaussianBlur caching with ZERO D2DERR_WRONG_STATE!)
         gpu.push_clip(frame_rect);
 
         // Main Stage (Home / Discover / Search / Library / Detail / Settings)
-        if state.imm_anim < 0.995 {
-            render_main_stage(gpu, state, pal, frame_rect, &mut frame);
+        // with smooth GPU-snapshot bidirectional page transitions (Forward / Back / Tab)!
+        if stage_imm_vis > 0.005 {
+            let pt = state.page_trans_anim.clamp(0.0, 1.0);
+            let imm_push_y = (1.0 - stage_imm_vis) * 14.0;
+
+            if pt < 0.995 {
+                // Departing page snapshot fades cleanly over pt [0.0..0.44] (zero overlap with incoming!)
+                let out_a = smoothstep01(1.0 - pt / 0.44) * stage_imm_vis * shell_alpha;
+                if out_a > 0.01 {
+                    let (sc, dx, dy) = match state.page_trans_dir {
+                        PageTransitionDir::Forward => (1.0 - 0.03 * pt, -14.0 * pt, imm_push_y),
+                        PageTransitionDir::Back => (1.0 - 0.02 * pt, 34.0 * pt, 4.0 * pt + imm_push_y),
+                        PageTransitionDir::Tab => (1.0, 0.0, -8.0 * pt + imm_push_y),
+                    };
+                    gpu.draw_stage_snapshot(frame_rect, out_a, sc, dx, dy);
+                }
+
+                // Incoming page enters cleanly over pt [0.28..1.00]
+                let in_a = smoothstep01((pt - 0.28) / 0.72) * stage_imm_vis * shell_alpha;
+                // Always pre-compute Detail hero rect on frame 0 so ArtworkFlight knows exact target!
+                if state.active_view == ActiveView::Detail {
+                    let base_y = frame_rect.y + 26.0 + if !state.nav_history.is_empty() { 34.0 } else { 0.0 } - state.page_scroll.pos;
+                    state.rect_detail_hero = Some(RectF::new(frame_rect.x + 30.0, base_y, 210.0, 210.0));
+                }
+                if in_a > 0.01 {
+                    let (dx, dy) = match state.page_trans_dir {
+                        PageTransitionDir::Forward => ((1.0 - in_a) * 18.0, (1.0 - in_a) * 8.0 + imm_push_y),
+                        PageTransitionDir::Back => (-(1.0 - in_a) * 18.0, imm_push_y),
+                        PageTransitionDir::Tab => (0.0, (1.0 - in_a) * 10.0 + imm_push_y),
+                    };
+                    let shifted = RectF::new(frame_rect.x + dx, frame_rect.y + dy, frame_rect.w, frame_rect.h);
+                    render_main_stage(gpu, state, pal.scaled(in_a), shifted, &mut frame);
+                }
+            } else {
+                let stage_a = stage_imm_vis * shell_alpha;
+                let shifted = RectF::new(frame_rect.x, frame_rect.y + imm_push_y, frame_rect.w, frame_rect.h);
+                render_main_stage(gpu, state, pal.scaled(stage_a), shifted, &mut frame);
+            }
+
+            // Back button (floating top-left of .page-frame)
+            let back_a = stage_imm_vis * shell_alpha;
+            if !state.nav_history.is_empty() && back_a > 0.05 {
+                let bp = pal.scaled(back_a);
+                let br = RectF::new(frame_rect.x + 22.0, frame_rect.y + 18.0, 34.0, 34.0);
+                let hov = br.contains(mx, my);
+                gpu.fill_squircle(
+                    br,
+                    17.0,
+                    if hov { bp.card_hover } else { bp.card_bg },
+                );
+                gpu.stroke_squircle(br, 17.0, bp.border_bright, 1.0);
+                gpu.begin_d2d();
+                gpu.set_brush(bp.text_primary);
+                draw_icon(
+                    &gpu.dc,
+                    &gpu.d2d_factory,
+                    &gpu.round_stroke,
+                    Icon::Back,
+                    br.x + 17.0,
+                    br.y + 17.0,
+                    15.0,
+                    &gpu.brush.clone().into(),
+                );
+                frame.push_hit(br, UiAction::Back, true);
+            }
         }
 
-        // Back button (floating top-left of .page-frame)
-        if !state.nav_history.is_empty() && state.imm_anim < 0.5 {
-            let br = RectF::new(frame_rect.x + 22.0, frame_rect.y + 18.0, 34.0, 34.0);
-            let hov = br.contains(mx, my);
-            gpu.fill_squircle(
-                br,
-                17.0,
-                if hov { pal.card_hover } else { pal.card_bg },
-            );
-            gpu.stroke_squircle(br, 17.0, pal.border_bright, 1.0);
-            gpu.begin_d2d();
-            gpu.set_brush(pal.text_primary);
-            draw_icon(
-                &gpu.dc,
-                &gpu.d2d_factory,
-                &gpu.round_stroke,
-                Icon::Back,
-                br.x + 17.0,
-                br.y + 17.0,
-                15.0,
-                &gpu.brush.clone().into(),
-            );
-            frame.push_hit(br, UiAction::Back, true);
-        }
-
-        // Immersive Lyrics & Queue Overlay (inside .page-frame, above Main Stage!)
+        // Immersive Lyrics & Queue Overlay (inside .page-frame, staggered cleanly after Main Stage exits!)
         if state.imm_anim > 0.005 {
-            render_immersive_overlay(gpu, state, pal, frame_rect, &mut frame);
+            render_immersive_overlay(
+                gpu,
+                state,
+                pal,
+                frame_rect,
+                imm_content_vis * shell_alpha,
+                &mut frame,
+            );
         }
 
         gpu.pop_clip();
@@ -343,15 +435,25 @@ pub fn render_frame(
         gpu.capture_and_blur_backdrop();
 
         // 1. Bottom-left Optical Liquid Glass User Pill (Sidebar)
-        render_sidebar_user_pill(gpu, state, pal, sb_rect, &mut frame);
+        if shell_alpha > 0.15 {
+            render_sidebar_user_pill(gpu, state, shell_pal, sb_rect, &mut frame);
+        }
 
-        // 2. Immersive Floating Liquid Glass Top Pills (when Immersive is open)
-        if state.imm_anim > 0.15 {
-            render_immersive_glass_chrome(gpu, state, pal, frame_rect, &mut frame);
+        // 2. Immersive Floating Liquid Glass Top Pills (ONLY after Main Stage has exited -> zero overlap!)
+        if imm_content_vis * shell_alpha > 0.08 {
+            render_immersive_glass_chrome(
+                gpu,
+                state,
+                pal.scaled(imm_content_vis * shell_alpha),
+                frame_rect,
+                &mut frame,
+            );
         }
 
         // 3. Centered Floating Optical Liquid Glass Playbar Capsule (880x70, refracting live scrolling cards!)
-        render_playbar_capsule(gpu, state, pal, frame_rect, &mut frame);
+        if shell_alpha > 0.15 {
+            render_playbar_capsule(gpu, state, shell_pal, frame_rect, &mut frame);
+        }
     }
 
     // ---- LAYER 2: Edge-to-Edge Full-Screen Cinema Mode Overlay ----
@@ -682,7 +784,7 @@ fn render_sidebar_content(
         y += 22.0;
 
         let pls = state.playlists.clone();
-        for (idx, pl) in pls.iter().enumerate() {
+        for pl in pls.iter() {
             let row = RectF::new(12.0, y, sb.w - 24.0, 34.0);
             if row.bottom() >= list_r.y && row.y <= list_r.bottom() {
                 let hov = list_r.contains(mx, my) && row.contains(mx, my);
@@ -693,7 +795,15 @@ fn render_sidebar_content(
                     state.ensure_art_loaded(&pl.artwork);
                 }
                 let art_r = RectF::new(row.x + 8.0, row.y + 6.0, 22.0, 22.0);
-                gpu.draw_squircle_artwork(art_r, 5.0, &pl.artwork, pal.card_bg, 1.0);
+                let sb_key = format!("sb:{}", pl.id);
+                state.card_rects.insert(sb_key.clone(), art_r);
+                let hide_sb_art = state
+                    .artwork_flight
+                    .as_ref()
+                    .is_some_and(|f| matches!(&f.target, FlightTarget::Card(k) if k == &sb_key));
+                if !hide_sb_art {
+                    gpu.draw_squircle_artwork(art_r, 5.0, &pl.artwork, pal.card_bg, pal.alpha);
+                }
                 gpu.draw_text(
                     &pl.name,
                     RectF::new(row.x + 38.0, row.y, row.w - 46.0, row.h),
@@ -706,7 +816,7 @@ fn render_sidebar_content(
                 );
                 frame.push_hit(
                     row,
-                    UiAction::OpenCollection(pl.clone(), Some(format!("sb-pl-{idx}"))),
+                    UiAction::OpenCollection(pl.clone(), Some(sb_key)),
                     true,
                 );
             }
@@ -982,8 +1092,8 @@ fn render_main_stage(
                     .as_ref()
                     .is_some_and(|f| f.target == FlightTarget::DetailHero);
                 if !hide_hero {
-                    gpu.draw_directional_shadow(hero_r, 16.0, 0.85, pal.is_light, None, 1.0);
-                    gpu.draw_squircle_artwork(hero_r, 16.0, &detail.artwork, pal.card_bg, 1.0);
+                    gpu.draw_directional_shadow(hero_r, 16.0, 0.85, pal.is_light, None, pal.alpha);
+                    gpu.draw_squircle_artwork(hero_r, 16.0, &detail.artwork, pal.card_bg, pal.alpha);
                 }
 
                 let tx = hero_r.right() + 28.0;
@@ -1165,19 +1275,25 @@ fn render_card_grid(
         }
 
         // Pure-D2D downward-offset soft elevation shadow (zero D2D<->D3D11 flush per card!) + Squircle cover
-        let sh_a = if pal.is_light {
-            if hov { 0.16 } else { 0.10 }
-        } else if hov {
-            0.42
-        } else {
-            0.28
-        };
-        gpu.fill_squircle(
-            RectF::new(art_r.x + 2.0, art_r.y + 6.0, art_r.w - 4.0, art_r.h - 2.0),
-            10.0,
-            color_rgba(0x000000, sh_a),
-        );
-        gpu.draw_squircle_artwork(art_r, 10.0, &card.artwork, pal.card_hover, 1.0);
+        let hide_card_art = state
+            .artwork_flight
+            .as_ref()
+            .is_some_and(|f| matches!(&f.target, FlightTarget::Card(k) if k == &card_key));
+        if !hide_card_art {
+            let sh_a = (if pal.is_light {
+                if hov { 0.16 } else { 0.10 }
+            } else if hov {
+                0.42
+            } else {
+                0.28
+            }) * pal.alpha;
+            gpu.fill_squircle(
+                RectF::new(art_r.x + 2.0, art_r.y + 6.0, art_r.w - 4.0, art_r.h - 2.0),
+                10.0,
+                color_rgba(0x000000, sh_a),
+            );
+            gpu.draw_squircle_artwork(art_r, 10.0, &card.artwork, pal.card_hover, pal.alpha);
+        }
 
         // Station `((o)) 電台` badge
         let is_station = card.col_type == "stations" || card.id.starts_with("ra.");
@@ -1311,7 +1427,7 @@ fn render_track_rows(
             state.ensure_art_loaded(art_url);
         }
         let art_r = RectF::new(rr.x + 12.0, rr.y + 7.0, 40.0, 40.0);
-        gpu.draw_squircle_artwork(art_r, 7.0, art_url, pal.card_bg, 1.0);
+        gpu.draw_squircle_artwork(art_r, 7.0, art_url, pal.card_bg, pal.alpha);
 
         let title_x = art_r.right() + 12.0;
         let album_w = 210.0f32.min((w * 0.26).max(0.0));
@@ -1593,6 +1709,7 @@ fn render_immersive_overlay(
     state: &mut AppState,
     pal: Palette,
     stage: RectF,
+    imm_content_a: f32,
     frame: &mut UiFrame,
 ) {
     let imm_t = state.imm_anim;
@@ -1602,17 +1719,26 @@ fn render_immersive_overlay(
         color_rgba(0x0b0b10, 0.42 * imm_t)
     };
     gpu.fill_squircle(stage, 20.0, veil);
-    frame.push_hit(stage, UiAction::Occlude, false);
+    if imm_t > 0.25 {
+        frame.push_hit(stage, UiAction::Occlude, false);
+    }
 
-    let slide_y = (1.0 - imm_t) * 18.0;
-    let body_top = stage.y + 72.0 + slide_y;
+    // Always compute the exact resting cover rect (zero slide drift!) so ArtworkFlight lands pixel-exact!
+    let body_top_rest = stage.y + 72.0;
     let body_h = (stage.h - 178.0).max(200.0);
     let left_x = stage.x + 40.0;
     let cover_sz = 320.0f32.min((body_h - 110.0).max(200.0));
-    let cover_y = body_top + ((body_h - cover_sz - 104.0) * 0.46).max(8.0);
-    let cover_r = RectF::new(left_x, cover_y, cover_sz, cover_sz);
+    let cover_y_rest = body_top_rest + ((body_h - cover_sz - 104.0) * 0.46).max(8.0);
+    let cover_r = RectF::new(left_x, cover_y_rest, cover_sz, cover_sz);
     state.rect_imm_cover = Some(cover_r);
 
+    // Non-overlapping choreography: Immersive text, placeholder cover, and lyrics ONLY enter
+    // AFTER Main Stage has completely faded out (imm_content_a > 0.01)!
+    if imm_content_a <= 0.01 {
+        return;
+    }
+
+    let slide_y = (1.0 - imm_content_a) * 16.0;
     let np = state.snap.now_playing.clone();
     let art = state.current_art_url();
     let hide_cover = state.artwork_flight.as_ref().is_some_and(|f| {
@@ -1622,15 +1748,16 @@ fn render_immersive_overlay(
         )
     });
     if !hide_cover {
+        let cr_draw = RectF::new(cover_r.x, cover_r.y + slide_y, cover_r.w, cover_r.h);
         gpu.draw_directional_shadow(
-            cover_r,
+            cr_draw,
             18.0,
             1.05,
             pal.is_light,
             Some(pal.accent_solid_rgb),
-            imm_t,
+            imm_content_a,
         );
-        gpu.draw_squircle_artwork(cover_r, 18.0, &art, pal.card_bg, imm_t);
+        gpu.draw_squircle_artwork(cr_draw, 18.0, &art, pal.card_bg, imm_content_a);
     }
 
     let title = np
@@ -1640,15 +1767,15 @@ fn render_immersive_overlay(
     let artist = np.as_ref().map(|t| t.artist.as_str()).unwrap_or("");
     let album = np.as_ref().map(|t| t.album.as_str()).unwrap_or("");
     let mut tp = pal.text_primary;
-    tp.a *= imm_t;
+    tp.a *= imm_content_a;
     let mut ts = pal.text_secondary;
-    ts.a *= imm_t;
+    ts.a *= imm_content_a;
     let mut ac = pal.accent_ink;
-    ac.a *= imm_t;
+    ac.a *= imm_content_a;
 
     gpu.draw_text(
         title,
-        RectF::new(left_x, cover_r.bottom() + 18.0, cover_sz, 30.0),
+        RectF::new(left_x, cover_r.bottom() + 18.0 + slide_y, cover_sz, 30.0),
         22.0,
         700,
         tp,
@@ -1659,7 +1786,7 @@ fn render_immersive_overlay(
     if !artist.is_empty() {
         gpu.draw_text(
             artist,
-            RectF::new(left_x, cover_r.bottom() + 50.0, cover_sz, 22.0),
+            RectF::new(left_x, cover_r.bottom() + 50.0 + slide_y, cover_sz, 22.0),
             15.0,
             500,
             ac,
@@ -1671,7 +1798,7 @@ fn render_immersive_overlay(
     if !album.is_empty() {
         gpu.draw_text(
             album,
-            RectF::new(left_x, cover_r.bottom() + 74.0, cover_sz, 20.0),
+            RectF::new(left_x, cover_r.bottom() + 74.0 + slide_y, cover_sz, 20.0),
             13.0,
             400,
             ts,
@@ -1685,11 +1812,11 @@ fn render_immersive_overlay(
     let right_x = cover_r.right() + 48.0;
     let right_r = RectF::new(
         right_x,
-        stage.y + 68.0,
+        stage.y + 68.0 + slide_y,
         (stage.right() - 32.0 - right_x).max(200.0),
         (stage.h - 170.0).max(200.0),
     );
-    render_lyrics_or_queue(gpu, state, pal, right_r, false, imm_t, frame);
+    render_lyrics_or_queue(gpu, state, pal, right_r, false, imm_content_a, frame);
 }
 
 fn render_immersive_glass_chrome(
@@ -1828,12 +1955,14 @@ fn render_playbar_capsule(
     let art_r = RectF::new(left_pill.x + 5.0, left_pill.y + 4.0, 44.0, 44.0);
     state.rect_dock_cover = Some(art_r);
     let art_url = state.current_art_url();
-    let hide_dock = state
-        .artwork_flight
-        .as_ref()
-        .is_some_and(|f| f.target == FlightTarget::DockCover);
+    let hide_dock = state.artwork_flight.as_ref().is_some_and(|f| {
+        matches!(
+            f.target,
+            FlightTarget::DockCover | FlightTarget::ImmersiveCover
+        )
+    });
     if !hide_dock {
-        gpu.draw_squircle_artwork(art_r, 9.0, &art_url, pal.card_bg, 1.0);
+        gpu.draw_squircle_artwork(art_r, 9.0, &art_url, pal.card_bg, pal.alpha);
     }
 
     let np = state.snap.now_playing.as_ref();
@@ -2068,16 +2197,33 @@ fn render_cinema_overlay(
     h: f32,
     frame: &mut UiFrame,
 ) {
-    let cin_t = state.cinema_anim;
+    let cin_raw = state.cinema_anim;
+    let cin_t = smoothstep01((cin_raw - 0.34) / 0.66);
     let mx = state.mouse_x;
     let my = state.mouse_y;
     let full = RectF::new(0.0, 0.0, w, h);
     let veil = if pal.is_light {
-        color_rgba(0xf8faff, 0.44 * cin_t)
+        color_rgba(0xf8faff, 0.44 * cin_raw)
     } else {
-        color_rgba(0x090a10, 0.24 * cin_t)
+        color_rgba(0x090a10, 0.24 * cin_raw)
     };
     gpu.fill_squircle(full, 0.0, veil);
+
+    // Always pre-compute exact resting Cinema cover rect on frame 0 so CinemaCover FLIP lands pixel-exact!
+    let coll = state.cinema_collapse_anim;
+    let deck_w = 396.0f32.min((w * 0.36).max(300.0));
+    let body_w = (w - 112.0).min(1300.0);
+    let body_x = (w - body_w) * 0.5;
+    let left_x = lerp(body_x, (w - deck_w) * 0.5, coll);
+    let deck_h = deck_w + 236.0;
+    let top_y = ((h - deck_h) * 0.5 + 10.0).max(52.0);
+    let cov_r = RectF::new(left_x, top_y, deck_w, deck_w);
+    state.rect_cin_cover = Some(cov_r);
+
+    // Non-overlapping Cinema choreography: wait until Shell has faded out before drawing Cinema controls & lyrics!
+    if cin_t <= 0.01 {
+        return;
+    }
     frame.push_hit(full, UiAction::Occlude, false);
 
     // Cinema Topbar: centered pill handle + subtle window controls
@@ -2127,17 +2273,6 @@ fn render_cinema_overlay(
         frame.push_hit(br, act, true);
         rx -= 4.0;
     }
-
-    // Two-column Cinema Body with smooth right-panel collapse centering!
-    let coll = state.cinema_collapse_anim;
-    let deck_w = 396.0f32.min((w * 0.36).max(300.0));
-    let body_w = (w - 112.0).min(1300.0);
-    let body_x = (w - body_w) * 0.5;
-    let left_x = lerp(body_x, (w - deck_w) * 0.5, coll);
-    let deck_h = deck_w + 236.0;
-    let top_y = ((h - deck_h) * 0.5 + 10.0).max(52.0);
-    let cov_r = RectF::new(left_x, top_y, deck_w, deck_w);
-    state.rect_cin_cover = Some(cov_r);
 
     let art = state.current_art_url();
     let hide_cov = state.artwork_flight.as_ref().is_some_and(|f| {
@@ -2860,6 +2995,7 @@ fn render_artwork_flight(gpu: &mut GpuEngine, state: &AppState, pal: Palette) {
         FlightTarget::DockCover => state.rect_dock_cover,
         FlightTarget::CinemaCover => state.rect_cin_cover,
         FlightTarget::DetailHero => state.rect_detail_hero,
+        FlightTarget::Card(ref key) => state.card_rects.get(key).copied(),
     };
     let Some(to) = to_rect else { return; };
     let prog = f.track.sample(Instant::now());

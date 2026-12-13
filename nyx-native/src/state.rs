@@ -53,12 +53,20 @@ pub enum DragTarget {
     CinemaVol,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlightTarget {
     ImmersiveCover,
     DockCover,
     CinemaCover,
     DetailHero,
+    Card(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageTransitionDir {
+    Forward,
+    Back,
+    Tab,
 }
 
 #[derive(Clone, Debug)]
@@ -270,6 +278,8 @@ pub struct AppState {
     pub settings: GpuiSettings,
     pub active_view: ActiveView,
     pub nav_history: Vec<ActiveView>,
+    pub nav_scroll_history: Vec<f32>,
+    pub detail_source_card_key: Option<String>,
     pub focused_input: InputField,
     pub search_query: String,
     pub display_name_input: String,
@@ -334,10 +344,14 @@ pub struct AppState {
     pub cinema_track: AnimTrack,
     pub cinema_collapse_track: AnimTrack,
     pub imm_tab_pill_track: AnimTrack,
+    pub page_trans_track: AnimTrack,
+    pub page_trans_dir: PageTransitionDir,
     pub imm_anim: f32,
     pub cinema_anim: f32,
     pub cinema_collapse_anim: f32,
     pub imm_tab_pill_anim: f32,
+    pub page_trans_anim: f32,
+    pub need_stage_snapshot: bool,
     pub artwork_flight: Option<ArtworkFlight>,
     pub play_press_spring: Spring1D,
     pub play_pressed: bool,
@@ -403,6 +417,8 @@ impl AppState {
             settings: loaded_settings,
             active_view: ActiveView::Home,
             nav_history: Vec::new(),
+            nav_scroll_history: Vec::new(),
+            detail_source_card_key: None,
             focused_input: InputField::None,
             search_query: String::new(),
             display_name_input: init_name,
@@ -457,10 +473,14 @@ impl AppState {
             cinema_track: AnimTrack::settled(0.0, now),
             cinema_collapse_track: AnimTrack::settled(0.0, now),
             imm_tab_pill_track: AnimTrack::settled(0.0, now),
+            page_trans_track: AnimTrack::settled(1.0, now),
+            page_trans_dir: PageTransitionDir::Tab,
             imm_anim: 0.0,
             cinema_anim: 0.0,
             cinema_collapse_anim: 0.0,
             imm_tab_pill_anim: 0.0,
+            page_trans_anim: 1.0,
+            need_stage_snapshot: false,
             artwork_flight: None,
             play_press_spring: Spring1D::settled(1.0),
             play_pressed: false,
@@ -859,6 +879,10 @@ impl AppState {
         if self.imm_tab_pill_track.is_active(now) {
             active = true;
         }
+        self.page_trans_anim = self.page_trans_track.sample(now);
+        if self.page_trans_track.is_active(now) {
+            active = true;
+        }
         if let Some(ref f) = self.artwork_flight {
             if f.track.is_active(now) {
                 active = true;
@@ -975,11 +999,31 @@ impl AppState {
 
     // ---- Navigation & Continuity Transitions ----
 
+    pub fn trigger_page_transition(&mut self, dir: PageTransitionDir, dur_s: f32) {
+        let now = Instant::now();
+        self.need_stage_snapshot = true;
+        self.page_trans_dir = dir;
+        self.page_trans_track = AnimTrack::settled(0.0, now);
+        self.page_trans_track
+            .set_target(1.0, dur_s, EaseKind::NyxSpring, now);
+        self.page_trans_anim = 0.0;
+    }
+
     pub fn navigate_to(&mut self, view: ActiveView) {
+        let dir = if view == ActiveView::Detail {
+            PageTransitionDir::Forward
+        } else {
+            PageTransitionDir::Tab
+        };
         if self.active_view != view {
+            if !self.immersive_open && !self.cinema_mode {
+                self.trigger_page_transition(dir, if dir == PageTransitionDir::Forward { 0.40 } else { 0.30 });
+            }
             self.nav_history.push(self.active_view);
+            self.nav_scroll_history.push(self.page_scroll.pos);
             if self.nav_history.len() > 24 {
                 self.nav_history.remove(0);
+                self.nav_scroll_history.remove(0);
             }
             self.active_view = view;
             self.page_scroll.snap(0.0);
@@ -991,10 +1035,39 @@ impl AppState {
     }
 
     pub fn navigate_back(&mut self) {
-        if let Some(prev) = self.nav_history.pop() {
-            self.active_view = prev;
-            self.page_scroll.snap(0.0);
+        let Some(prev) = self.nav_history.pop() else {
+            return;
+        };
+        let prev_scroll = self.nav_scroll_history.pop().unwrap_or(0.0);
+        let leaving_detail = self.active_view == ActiveView::Detail;
+
+        // Launch reverse 1:1 Shared-Element FLIP from Detail Hero -> Origin Card!
+        if leaving_detail {
+            if let (Some(from_rect), Some(ref detail)) = (self.rect_detail_hero, &self.detail) {
+                let target_key = self.detail_source_card_key.clone().filter(|k| self.card_rects.contains_key(k));
+                if let Some(key) = target_key {
+                    let now = Instant::now();
+                    let to_r = if key.starts_with("sb:") { 6.0 } else { 10.0 };
+                    self.artwork_flight = Some(ArtworkFlight {
+                        from_rect,
+                        from_radius: 16.0,
+                        to_radius: to_r,
+                        artwork_url: detail.artwork.clone(),
+                        target: FlightTarget::Card(key),
+                        track: {
+                            let mut t = AnimTrack::settled(0.0, now);
+                            t.set_target(1.0, 0.40, EaseKind::NyxSpring, now);
+                            t
+                        },
+                    });
+                }
+            }
         }
+
+        self.trigger_page_transition(PageTransitionDir::Back, 0.38);
+        self.active_view = prev;
+        self.page_scroll.snap(prev_scroll);
+        self.focused_input = InputField::None;
     }
 
     pub fn set_immersive(&mut self, open: bool) {
@@ -1004,19 +1077,21 @@ impl AppState {
         }
         let art_url = self.current_art_url();
         if open {
-            if let Some(from) = self.rect_dock_cover {
-                self.artwork_flight = Some(ArtworkFlight {
-                    from_rect: from,
-                    from_radius: 9.0,
-                    to_radius: 18.0,
-                    artwork_url: art_url,
-                    target: FlightTarget::ImmersiveCover,
-                    track: {
-                        let mut t = AnimTrack::settled(0.0, now);
-                        t.set_target(1.0, 0.44, EaseKind::NyxSpring, now);
-                        t
-                    },
-                });
+            if !art_url.is_empty() {
+                if let Some(from) = self.rect_dock_cover {
+                    self.artwork_flight = Some(ArtworkFlight {
+                        from_rect: from,
+                        from_radius: 9.0,
+                        to_radius: 18.0,
+                        artwork_url: art_url,
+                        target: FlightTarget::ImmersiveCover,
+                        track: {
+                            let mut t = AnimTrack::settled(0.0, now);
+                            t.set_target(1.0, 0.44, EaseKind::NyxSpring, now);
+                            t
+                        },
+                    });
+                }
             }
             self.immersive_open = true;
             self.cinema_mode = false;
@@ -1028,19 +1103,21 @@ impl AppState {
             } else {
                 self.rect_imm_cover
             };
-            if let Some(fr) = from {
-                self.artwork_flight = Some(ArtworkFlight {
-                    from_rect: fr,
-                    from_radius: if self.cinema_mode { 16.0 } else { 18.0 },
-                    to_radius: 9.0,
-                    artwork_url: art_url,
-                    target: FlightTarget::DockCover,
-                    track: {
-                        let mut t = AnimTrack::settled(0.0, now);
-                        t.set_target(1.0, 0.42, EaseKind::NyxSpring, now);
-                        t
-                    },
-                });
+            if !art_url.is_empty() {
+                if let Some(fr) = from {
+                    self.artwork_flight = Some(ArtworkFlight {
+                        from_rect: fr,
+                        from_radius: if self.cinema_mode { 16.0 } else { 18.0 },
+                        to_radius: 9.0,
+                        artwork_url: art_url,
+                        target: FlightTarget::DockCover,
+                        track: {
+                            let mut t = AnimTrack::settled(0.0, now);
+                            t.set_target(1.0, 0.42, EaseKind::NyxSpring, now);
+                            t
+                        },
+                    });
+                }
             }
             self.immersive_open = false;
             self.cinema_mode = false;
@@ -1056,20 +1133,22 @@ impl AppState {
         }
         let art_url = self.current_art_url();
         if open {
-            let from = self.rect_imm_cover.or(self.rect_dock_cover);
-            if let Some(fr) = from {
-                self.artwork_flight = Some(ArtworkFlight {
-                    from_rect: fr,
-                    from_radius: if self.immersive_open { 18.0 } else { 9.0 },
-                    to_radius: 16.0,
-                    artwork_url: art_url,
-                    target: FlightTarget::CinemaCover,
-                    track: {
-                        let mut t = AnimTrack::settled(0.0, now);
-                        t.set_target(1.0, 0.48, EaseKind::NyxSpring, now);
-                        t
-                    },
-                });
+            if !art_url.is_empty() {
+                let from = self.rect_imm_cover.or(self.rect_dock_cover);
+                if let Some(fr) = from {
+                    self.artwork_flight = Some(ArtworkFlight {
+                        from_rect: fr,
+                        from_radius: if self.immersive_open { 18.0 } else { 9.0 },
+                        to_radius: 16.0,
+                        artwork_url: art_url,
+                        target: FlightTarget::CinemaCover,
+                        track: {
+                            let mut t = AnimTrack::settled(0.0, now);
+                            t.set_target(1.0, 0.48, EaseKind::NyxSpring, now);
+                            t
+                        },
+                    });
+                }
             }
             self.immersive_open = true;
             self.cinema_mode = true;
@@ -1077,19 +1156,21 @@ impl AppState {
             self.cinema_track.set_target(1.0, 0.46, EaseKind::NyxSpring, now);
             self.audio_device = win_audio::get_default_output_device();
         } else {
-            if let Some(fr) = self.rect_cin_cover {
-                self.artwork_flight = Some(ArtworkFlight {
-                    from_rect: fr,
-                    from_radius: 16.0,
-                    to_radius: 18.0,
-                    artwork_url: art_url,
-                    target: FlightTarget::ImmersiveCover,
-                    track: {
-                        let mut t = AnimTrack::settled(0.0, now);
-                        t.set_target(1.0, 0.44, EaseKind::NyxSpring, now);
-                        t
-                    },
-                });
+            if !art_url.is_empty() {
+                if let Some(fr) = self.rect_cin_cover {
+                    self.artwork_flight = Some(ArtworkFlight {
+                        from_rect: fr,
+                        from_radius: 16.0,
+                        to_radius: 18.0,
+                        artwork_url: art_url,
+                        target: FlightTarget::ImmersiveCover,
+                        track: {
+                            let mut t = AnimTrack::settled(0.0, now);
+                            t.set_target(1.0, 0.44, EaseKind::NyxSpring, now);
+                            t
+                        },
+                    });
+                }
             }
             self.cinema_mode = false;
             self.cinema_track.set_target(0.0, 0.42, EaseKind::NyxSpring, now);
@@ -1228,11 +1309,13 @@ impl AppState {
 
     pub fn open_collection(&mut self, card: CollectionCard, card_key: Option<&str>) {
         let now = Instant::now();
+        self.detail_source_card_key = card_key.map(String::from);
         if let Some(key) = card_key {
             if let Some(fr) = self.card_rects.get(key).copied() {
+                let from_r = if key.starts_with("sb:") { 6.0 } else { 10.0 };
                 self.artwork_flight = Some(ArtworkFlight {
                     from_rect: fr,
-                    from_radius: 10.0,
+                    from_radius: from_r,
                     to_radius: 16.0,
                     artwork_url: card.artwork.clone(),
                     target: FlightTarget::DetailHero,
@@ -1244,6 +1327,7 @@ impl AppState {
                 });
             }
         }
+        let same_detail = self.active_view == ActiveView::Detail;
         self.detail = Some(CollectionDetail {
             id: card.id.clone(),
             col_type: card.col_type.clone(),
@@ -1252,7 +1336,15 @@ impl AppState {
             artwork: card.artwork.clone(),
             tracks: Vec::new(),
         });
-        self.navigate_to(ActiveView::Detail);
+        if same_detail {
+            self.trigger_page_transition(PageTransitionDir::Forward, 0.36);
+            self.page_scroll.snap(0.0);
+            if self.immersive_open || self.cinema_mode {
+                self.set_immersive(false);
+            }
+        } else {
+            self.navigate_to(ActiveView::Detail);
+        }
         let tx = self.tx.clone();
         let ctype = card.col_type;
         let cid = card.id;
