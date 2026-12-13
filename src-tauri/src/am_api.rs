@@ -475,6 +475,7 @@ pub fn format_artwork(artwork_obj: Option<&Value>, size: u32) -> String {
     let s = size.to_string();
     url.replace("{w}", &s)
         .replace("{h}", &s)
+        .replace("{c}", "cc")
         .replace("{f}", "webp")
 }
 
@@ -1782,6 +1783,64 @@ pub async fn resolve_track_station(catalog_id: &str, id: &str) -> Result<(String
         .to_string();
     let tracks = fetch_station_tracks(&st_id).await?;
     Ok((st_id, st_name, tracks))
+}
+
+/// Fetches the signed-in Apple Music user's profile avatar & name from
+/// `/v1/me/social/profile` (with `/v1/me/account` fallback) and persists into `am_auth.json`.
+pub async fn fetch_user_profile() -> Option<(String, String)> {
+    if !is_authorized() {
+        return None;
+    }
+    let mut found_name = String::new();
+    let mut found_avatar = String::new();
+
+    if let Ok(v) = api_request(Method::GET, "/v1/me/social/profile", &[], None, true).await {
+        if let Some(attr) = v.pointer("/data/0/attributes") {
+            if let Some(nm) = attr
+                .get("name")
+                .or_else(|| attr.get("handle"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                found_name = nm.to_string();
+            }
+            let av = format_artwork(attr.get("artwork"), 160);
+            if !av.is_empty() {
+                found_avatar = av;
+            }
+        }
+    }
+
+    if found_avatar.is_empty() {
+        if let Ok(v) = api_request(Method::GET, "/v1/me/account", &[], None, true).await {
+            if let Some(attr) = v.pointer("/data/0/attributes") {
+                let av = format_artwork(attr.get("avatarArtwork"), 160);
+                if !av.is_empty() {
+                    found_avatar = av;
+                }
+            }
+        }
+    }
+
+    if !found_name.is_empty() || !found_avatar.is_empty() {
+        if let Ok(mut g) = AUTH_STATE.write() {
+            let mut changed = false;
+            if g.user_name.is_empty() && !found_name.is_empty() {
+                g.user_name = found_name.clone();
+                changed = true;
+            }
+            if !found_avatar.is_empty() && g.user_avatar != found_avatar {
+                g.user_avatar = found_avatar.clone();
+                changed = true;
+            }
+            if changed {
+                save_auth_to_disk(&g);
+            }
+        }
+        return Some((found_name, found_avatar));
+    }
+    None
 }
 
 #[cfg(test)]

@@ -1324,8 +1324,13 @@ fn render_card_grid(
             );
         }
 
-        // Hover Play Button
-        frame.push_hit(cr, UiAction::OpenCollection(card.clone(), Some(card_key)), true);
+        // Card click: Stations start playing immediately; Playlists/Albums open Detail with Continuity FLIP!
+        let card_act = if is_station {
+            UiAction::PlayCollection("stations".to_string(), card.id.clone())
+        } else {
+            UiAction::OpenCollection(card.clone(), Some(card_key))
+        };
+        frame.push_hit(cr, card_act, true);
         if hov {
             let pb = RectF::new(art_r.right() - 46.0, art_r.bottom() - 46.0, 38.0, 38.0);
             gpu.fill_squircle(pb, 19.0, pal.accent_solid);

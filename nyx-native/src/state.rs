@@ -140,6 +140,7 @@ pub enum UiMsg {
         loved: bool,
     },
     ArtDecoded(DecodedArt),
+    ProfileSynced,
     Toast {
         text: String,
         is_error: bool,
@@ -563,7 +564,13 @@ impl AppState {
         let tx = self.tx.clone();
         let rt = self.rt.clone();
         rt.spawn(async move {
-            let local_path: Option<PathBuf> = if key.starts_with("http://") || key.starts_with("https://") {
+            let raw_bytes: Option<Vec<u8>> = if key.starts_with("data:image/") {
+                key.find("base64,").and_then(|pos| {
+                    use base64::Engine as _;
+                    let b64 = key[pos + 7..].trim();
+                    base64::engine::general_purpose::STANDARD.decode(b64).ok()
+                })
+            } else if key.starts_with("http://") || key.starts_with("https://") {
                 // Use existing disk cache via art_cache::get_or_fetch
                 let mut found = None;
                 for _ in 0..45 {
@@ -573,16 +580,16 @@ impl AppState {
                     }
                     tokio::time::sleep(Duration::from_millis(80)).await;
                 }
-                found
+                found.and_then(|p| fs::read(&p).ok())
             } else {
-                let p = PathBuf::from(&key);
-                if p.exists() { Some(p) } else { None }
+                let clean = key.trim().trim_matches('"').trim_matches('\'');
+                let p = PathBuf::from(clean);
+                if p.exists() { fs::read(&p).ok() } else { None }
             };
 
-            if let Some(path) = local_path {
+            if let Some(bytes) = raw_bytes {
                 let key_c = key.clone();
                 let decoded = tokio::task::spawn_blocking(move || {
-                    let bytes = fs::read(&path).ok()?;
                     let img = image::load_from_memory(&bytes).ok()?;
                     // Cap decoded texture at 512x512 for razor-sharp covers with tiny VRAM!
                     let img = if img.width() > 512 || img.height() > 512 {
@@ -733,6 +740,12 @@ impl AppState {
                 }
                 UiMsg::ArtDecoded(d) => {
                     self.pending_gpu_art.push(d);
+                }
+                UiMsg::ProfileSynced => {
+                    let av = am_api::get_auth_snapshot().user_avatar;
+                    if !av.is_empty() {
+                        self.ensure_art_loaded(&av);
+                    }
                 }
                 UiMsg::Toast { text, is_error } => {
                     let now = Instant::now();
@@ -1286,15 +1299,40 @@ impl AppState {
 
     pub fn play_collection_now(&self, col_type: String, id: String) {
         let tx = self.tx.clone();
+        let is_station = col_type == "stations" || col_type == "station" || id.starts_with("ra.");
+        if is_station {
+            let _ = tx.send(UiMsg::Toast {
+                text: "正在啟動電台…".to_string(),
+                is_error: false,
+            });
+        }
         self.rt.spawn(async move {
-            let res = am_api::fetch_collection_tracks(&col_type, &id, None, 5).await;
+            let res: Result<Vec<AgentTrack>, String> = if is_station {
+                am_api::fetch_station_tracks(&id).await
+            } else {
+                am_api::fetch_collection_tracks(&col_type, &id, Some("zh-TW"), 5)
+                    .await
+                    .map(|(_obj, tr)| tr)
+            };
             match res {
-                Ok((_obj, tracks)) => {
+                Ok(tracks) => {
                     if !tracks.is_empty() {
-                        let _ = tokio::task::spawn_blocking(move || {
+                        let play_res = tokio::task::spawn_blocking(move || {
                             am_agent::play_tracks(tracks, 0, false, true)
                         })
-                        .await;
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        if let Err(e) = play_res {
+                            let _ = tx.send(UiMsg::Toast {
+                                text: format!("播放失敗：{e}"),
+                                is_error: true,
+                            });
+                        }
+                    } else {
+                        let _ = tx.send(UiMsg::Toast {
+                            text: "目前沒有可播放的曲目".to_string(),
+                            is_error: true,
+                        });
                     }
                 }
                 Err(e) => {
@@ -1308,6 +1346,10 @@ impl AppState {
     }
 
     pub fn open_collection(&mut self, card: CollectionCard, card_key: Option<&str>) {
+        if card.col_type == "stations" || card.col_type == "station" || card.id.starts_with("ra.") {
+            self.play_collection_now("stations".to_string(), card.id);
+            return;
+        }
         let now = Instant::now();
         self.detail_source_card_key = card_key.map(String::from);
         if let Some(key) = card_key {
@@ -1399,7 +1441,15 @@ impl AppState {
     pub fn load_home(&self) {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let home_v = am_api::rpc_get_home(&json!({})).await.ok();
+            let empty = json!({});
+            let (home_res, prof) = tokio::join!(
+                am_api::rpc_get_home(&empty),
+                am_api::fetch_user_profile(),
+            );
+            if prof.is_some() {
+                let _ = tx.send(UiMsg::ProfileSynced);
+            }
+            let home_v = home_res.ok();
             let mut shelves = Vec::new();
             if let Some(ref h) = home_v {
                 if let Some(arr) = h.get("shelves").and_then(Value::as_array) {
