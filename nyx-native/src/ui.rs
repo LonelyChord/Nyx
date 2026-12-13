@@ -103,6 +103,7 @@ pub enum UiAction {
     SetEnglishFont(String),
     SetAnimSpeed(f32),
     SetAudioQuality(String),
+    ToggleSoundCheck,
     ToggleCloseToTray,
     ApplyProfile,
 }
@@ -2432,7 +2433,7 @@ fn render_settings_view(
     y += 126.0;
 
     // Appearance & Motion toggles card
-    let card_r = RectF::new(x0, y, cw, 842.0);
+    let card_r = RectF::new(x0, y, cw, 868.0);
     gpu.fill_squircle(card_r, 16.0, pal.card_bg);
     gpu.stroke_squircle(card_r, 16.0, pal.border_subtle, 1.0);
     let mut ry = card_r.y + 18.0;
@@ -2678,6 +2679,7 @@ fn render_settings_view(
     ry += 58.0;
 
     let toggles = [
+        ("音量平衡（Sound Check）", "自動偵測並均衡不同曲目的響度落差，學習後下次開播即時生效", state.settings.sound_check, UiAction::ToggleSoundCheck),
         ("依專輯封面動態取色", "自動強化封面主色並柔和平滑過渡", state.settings.dynamic_accent, UiAction::ToggleDynamicAccent),
         ("FP16 旋轉極光背景", "384×384 浮點多層旋轉流光＋TPDF 零斷層抖動", state.settings.ambient_glow, UiAction::ToggleAmbientGlow),
         ("動態極光緩慢漂浮", "播放時 30Hz GPU 極光流動（暫停零耗能）", state.settings.fluid_motion, UiAction::ToggleFluidMotion),
@@ -2745,20 +2747,8 @@ fn render_settings_view(
     );
     frame.push_hit(b_dec, UiAction::AdjustLyricsSize(-2.0), true);
     frame.push_hit(b_inc, UiAction::AdjustLyricsSize(2.0), true);
-    ry += 44.0;
 
-    gpu.draw_text(
-        "100% 原生 Rust + Direct2D / D3D11 HLSL（240Hz 鎖幀、真・液態玻璃折射、FP16 極光、硬體高斯歌詞）",
-        RectF::new(card_r.x + 18.0, ry + 4.0, cw - 36.0, 20.0),
-        11.5,
-        500,
-        color_rgba(GREEN_OK, 0.95),
-        false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
-    );
-
-    y + 862.0
+    y + 888.0
 }
 
 // ---- Immersive Lyrics & Queue Overlay (Mainline Nyx Canonical Two-Column Layout) ----
@@ -5207,6 +5197,7 @@ pub fn handle_action(
             state.save_settings();
         }
         UiAction::SetAudioQuality(q) => state.set_audio_quality(q),
+        UiAction::ToggleSoundCheck => state.toggle_sound_check(),
         UiAction::ToggleCloseToTray => {
             state.settings.close_to_tray = !state.settings.close_to_tray;
             state.save_settings();

@@ -22,6 +22,7 @@ mod gpu;
 mod icons;
 mod lyrics_ext;
 mod physics;
+mod sound_check;
 mod squircle;
 mod state;
 mod ui;
@@ -1213,6 +1214,7 @@ fn main() {
         }
     }
 
+    sound_check::shutdown();
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = timeEndPeriod(1);

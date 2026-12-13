@@ -461,6 +461,7 @@ impl AppState {
         let saved_vol = loaded_settings.volume.clamp(0.0, 1.0);
         am_agent::set_initial_volume(saved_vol);
         am_agent::set_audio_quality(&loaded_settings.audio_quality);
+        crate::sound_check::set_enabled(loaded_settings.sound_check);
         let mut snap = am_agent::get_snapshot();
         snap.volume = saved_vol;
         let init_pos = snap.position_sec;
@@ -988,10 +989,16 @@ impl AppState {
                     })
                     .unwrap_or_default();
                 self.fetch_lyrics(next_id.clone(), cat_id.clone(), title, artist, dur_ms);
-                self.fetch_song_rating(next_id, cat_id);
+                self.fetch_song_rating(next_id.clone(), cat_id);
                 dirty = true;
             }
 
+            crate::sound_check::update_state(
+                &next_id,
+                self.snap.playing,
+                self.snap.volume,
+                self.snap.agent_pid,
+            );
             self.sync_discord_rpc(false);
         }
 
@@ -2252,6 +2259,23 @@ impl AppState {
         let now = Instant::now();
         self.toast = Some((
             format!("音質已設為「{label}」（將於下首或重播生效）"),
+            false,
+            now,
+            now + Duration::from_secs(3),
+        ));
+    }
+
+    pub fn toggle_sound_check(&mut self) {
+        self.settings.sound_check = !self.settings.sound_check;
+        crate::sound_check::set_enabled(self.settings.sound_check);
+        self.save_settings();
+        let now = Instant::now();
+        self.toast = Some((
+            if self.settings.sound_check {
+                "已開啟音量平衡（自動均衡曲目響度）".to_string()
+            } else {
+                "已關閉音量平衡（還原原始輸出電平）".to_string()
+            },
             false,
             now,
             now + Duration::from_secs(3),

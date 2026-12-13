@@ -39,6 +39,8 @@ pub struct GpuiSettings {
     pub volume: f64,
     #[serde(default = "default_audio_quality")]
     pub audio_quality: String,
+    #[serde(default)]
+    pub sound_check: bool,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
 }
@@ -90,6 +92,7 @@ impl Default for GpuiSettings {
             anim_speed: default_anim_speed(),
             volume: default_volume(),
             audio_quality: default_audio_quality(),
+            sound_check: false,
             close_to_tray: true,
         }
     }
