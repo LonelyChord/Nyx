@@ -32,7 +32,7 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          if (-not $tag -or $tag -eq "feat/native-d2d-hlsl") { $tag = "native-v0.4.0" }
+          if (-not $tag -or $tag -eq "feat/native-d2d-hlsl") { $tag = "native-v0.5.0" }
           $stage = "dist-native"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "nyx-native/target/release/nyx-native.exe" "$stage/nyx-native.exe"
@@ -50,12 +50,15 @@ jobs:
           body: |
             ## Nyx Native (${{ github.ref_name }})
 
-            純原生 Rust + Win32 + DirectComposition + Direct2D 1.1 + D3D11 HLSL + DirectWrite 打造的超輕量 Apple Music Windows 客戶端（免安裝可攜版、待機 0% CPU、約 75 MB 記憶體）。
+            純原生 Rust + Win32 + DirectComposition + Direct2D 1.1 + D3D11 HLSL + DirectWrite 打造的超輕量雙平台音樂 Windows 客戶端（免安裝可攜版、待機 0% CPU、0 常駐 WebView2）。
 
-            ### 主要特色
-            - **光學液態玻璃與 240Hz 流暢動畫**：真實即時內容折射液態玻璃膠囊、FP16 旋轉極光背景、C1 連續曲率 Squircle 圓角、封面 FLIP 飛躍轉場與可調動畫速度（`0.6x`–`1.75x`／關閉）。
-            - **多源逐字歌詞與繁體中文翻譯**：Apple Music 官方逐字與 `ttmlLocalizations` 優先，自動補全 AMLL TTML DB、網易雲 YRC／人工翻譯與 LRCLIB，含繁體化與本機快取、字內羽化掃光、演唱行 1.38× 放大、硬體高斯景深與可拖曳捲動條。
-            - **完整曲庫與播放控制**：直連 `AMPLibraryAgent` 支援高解析無損／無損／空間音訊／高品質 AAC、WASAPI 音量平衡（Sound Check）、音量自動記憶、電台播放、藝人詳細頁、液態玻璃右鍵／`•••` 選單、文字拖曳反白複製、中英混排字體切換，以及關閉視窗縮至系統匣背景播放。
+            ### 本版更新重點
+            - **Apple Music ↔ Spotify 雙平台 0ms 瞬切**：側邊欄內建雙平台切換器與獨立曲庫快取，整合純 Rust Spotify OAuth 2.0 PKCE 授權與 **Spotify Connect 跨裝置切換彈窗**（播放任一平台自動暫停另一邊）。
+            - **按需一次性 Apple Music 官方登入視窗**：點擊登入／切換帳號才開啟 WebView2 官方登入頁，自動擷取憑證並立即關閉銷毀（另附手動 Token 備用），平時維持 0 WebView2 常駐。
+            - **內建 GitHub Releases 自動檢查與一鍵自我更新**：啟動靜默檢查新版、頂部提示膠囊與設定頁「版本與軟體更新」卡片，支援一鍵下載進度條、安全替換執行檔並自動重啟。
+            - **真毛玻璃液態玻璃彈窗 ＋ Windows 11 壓克力系統匣選單**：右鍵／`•••` 選單與所有浮動彈窗升級為即時背景模糊折射真毛玻璃；系統匣右鍵全面重製為原生 Win11 Acrylic 壓克力彈窗（含曲目資訊與即時快控按鈕）。
+            - **多源逐字歌詞精準對齊與補譯修復**：改用全域時間偏移校正＋嚴格 1 對 1 單調配對，消除相鄰行重複翻譯並自動補全詞源漏譯行（快取升級為 `v2`）。
+            - **單一實例防重複開啟**：重複點擊執行檔自動喚醒並拉至前景（含從系統匣還原），不再重複開啟多個視窗。
 
             ### 使用方式
-            解壓縮後直接執行 `nyx-native.exe` 即可（請保持 `amp_proxy.dll` 與執行檔在同一資料夾，並需已安裝與登入 Microsoft Store 版 Apple Music）。
+            解壓縮後直接執行 `nyx-native.exe` 即可（請保持 `amp_proxy.dll` 與執行檔在同一資料夾；播放 Apple Music 需安裝並登入 Microsoft Store 版 Apple Music）。
