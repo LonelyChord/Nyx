@@ -68,7 +68,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_CAPTURECHANGED, WM_CHAR,
     WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN,
     WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
     WS_THICKFRAME,
 };
@@ -120,7 +120,7 @@ fn read_clipboard_text(hwnd: HWND) -> Option<String> {
     }
 }
 
-fn write_clipboard_text(hwnd: HWND, text: &str) -> bool {
+pub(crate) fn write_clipboard_text(hwnd: HWND, text: &str) -> bool {
     if text.is_empty() {
         return false;
     }
@@ -180,6 +180,7 @@ impl WindowCtx {
             InputField::Search => Some(&mut self.state.search_query),
             InputField::DisplayName => Some(&mut self.state.display_name_input),
             InputField::AvatarUrl => Some(&mut self.state.avatar_url_input),
+            InputField::NewPlaylistName => Some(&mut self.state.new_playlist_input),
         }
     }
 }
@@ -430,6 +431,21 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
 
+        WM_RBUTTONDOWN => {
+            let _ = SetFocus(Some(hwnd));
+            let x = signed_x(lparam) as f32 / ctx.dpr;
+            let y = signed_y(lparam) as f32 / ctx.dpr;
+            ctx.state.mouse_x = x;
+            ctx.state.mouse_y = y;
+            if let Some(tr) = ctx.last_frame.hit_context_track(x, y) {
+                ctx.state.open_track_menu(tr, x + 210.0, y + 4.0);
+            } else {
+                ctx.state.track_menu = None;
+            }
+            ctx.dirty = true;
+            LRESULT(0)
+        }
+
         WM_LBUTTONDOWN => {
             let _ = SetFocus(Some(hwnd));
             let x = signed_x(lparam) as f32 / ctx.dpr;
@@ -649,7 +665,14 @@ unsafe extern "system" fn wnd_proc(
             if vk == VK_ESCAPE.0 {
                 ctx.state.text_selection = None;
                 ctx.state.input_all_selected = false;
-                if ctx.state.cinema_mode {
+                if ctx.state.create_playlist_modal.is_some() {
+                    ctx.state.create_playlist_modal = None;
+                    if ctx.state.focused_input == InputField::NewPlaylistName {
+                        ctx.state.focused_input = InputField::None;
+                    }
+                } else if ctx.state.track_menu.is_some() {
+                    ctx.state.track_menu = None;
+                } else if ctx.state.cinema_mode {
                     ctx.state.set_cinema(false);
                 } else if ctx.state.immersive_open {
                     ctx.state.set_immersive(false);
@@ -702,6 +725,7 @@ unsafe extern "system" fn wnd_proc(
                         InputField::DisplayName | InputField::AvatarUrl => {
                             ui::handle_action(&mut ctx.state, UiAction::ApplyProfile, 0.0, hwnd);
                         }
+                        InputField::NewPlaylistName => ctx.state.submit_create_playlist(),
                         InputField::None => {}
                     }
                     ctx.dirty = true;

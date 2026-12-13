@@ -1548,32 +1548,48 @@ pub async fn rpc_add_to_library(params: &Value) -> Result<Value, String> {
 }
 
 pub async fn rpc_set_song_rating(params: &Value, loved: bool) -> Result<Value, String> {
-    let target_id = params
+    let primary = params
         .get("catalogId")
         .or_else(|| params.get("id"))
+        .or_else(|| params.get("songId"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    if target_id.is_empty() {
+    let fallback = params
+        .get("id")
+        .or_else(|| params.get("songId"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if primary.is_empty() {
         return Err("缺少歌曲識別碼".to_string());
     }
-    let rtype = if target_id.starts_with("i.") {
-        "library-songs"
-    } else {
-        "songs"
+    let try_rate = |target_id: String| async move {
+        let rtype = if target_id.starts_with("i.") {
+            "library-songs"
+        } else {
+            "songs"
+        };
+        let path = format!("/v1/me/ratings/{rtype}/{target_id}");
+        if loved {
+            api_request(
+                Method::PUT,
+                &path,
+                &[],
+                Some(json!({ "type": "ratings", "attributes": { "value": 1 } })),
+                true,
+            )
+            .await
+        } else {
+            api_request(Method::DELETE, &path, &[], None, true).await
+        }
     };
-    let path = format!("/v1/me/ratings/{rtype}/{target_id}");
-    if loved {
-        api_request(
-            Method::PUT,
-            &path,
-            &[],
-            Some(json!({ "type": "ratings", "attributes": { "value": 1 } })),
-            true,
-        )
-        .await?;
-    } else {
-        api_request(Method::DELETE, &path, &[], None, true).await?;
+    if let Err(e) = try_rate(primary.to_string()).await {
+        if !fallback.is_empty() && fallback != primary {
+            try_rate(fallback.to_string()).await?;
+        } else {
+            return Err(e);
+        }
     }
     Ok(json!({ "ok": true, "loved": loved }))
 }
@@ -1585,6 +1601,7 @@ pub async fn rpc_get_song_rating(params: &Value) -> Result<Value, String> {
     let target_id = params
         .get("catalogId")
         .or_else(|| params.get("id"))
+        .or_else(|| params.get("songId"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();

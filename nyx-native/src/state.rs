@@ -43,6 +43,7 @@ pub enum InputField {
     Search,
     DisplayName,
     AvatarUrl,
+    NewPlaylistName,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +127,21 @@ pub struct TextSelection {
     pub caret: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct TrackMenuState {
+    pub track: AgentTrack,
+    pub x: f32,
+    pub y: f32,
+    pub show_playlists: bool,
+    pub opened_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct CreatePlaylistModal {
+    pub pending_track: Option<AgentTrack>,
+    pub opened_at: Instant,
+}
+
 pub struct DecodedArt {
     pub url: String,
     pub width: u32,
@@ -163,6 +179,12 @@ pub enum UiMsg {
         song_id: String,
         loved: bool,
     },
+    TrackRatingUpdated {
+        song_id: String,
+        catalog_id: String,
+        loved: bool,
+    },
+    PlaylistCreated(CollectionCard),
     ArtDecoded(DecodedArt),
     ProfileSynced,
     FontsReady,
@@ -310,6 +332,7 @@ pub struct AppState {
     pub search_query: String,
     pub display_name_input: String,
     pub avatar_url_input: String,
+    pub new_playlist_input: String,
     pub audio_device: AudioDeviceInfo,
     pub loading_text: Option<String>,
 
@@ -401,12 +424,15 @@ pub struct AppState {
     pub rect_cin_vol: Option<RectF>,
     pub card_rects: HashMap<String, RectF>,
 
-    // Pointer interaction
+    // Pointer interaction & Floating Menus / Modals
     pub mouse_x: f32,
     pub mouse_y: f32,
     pub drag_target: DragTarget,
     pub text_selection: Option<TextSelection>,
     pub input_all_selected: bool,
+    pub loved_ids: HashSet<String>,
+    pub track_menu: Option<TrackMenuState>,
+    pub create_playlist_modal: Option<CreatePlaylistModal>,
 
     // Async Artwork Decode Deduplication
     pub art_decode_requested: HashSet<String>,
@@ -454,6 +480,7 @@ impl AppState {
             search_query: String::new(),
             display_name_input: init_name,
             avatar_url_input: init_avatar,
+            new_playlist_input: String::new(),
             audio_device,
             loading_text: Some("正在從 Apple Music 同步曲庫…".to_string()),
             shelves: Vec::new(),
@@ -535,6 +562,9 @@ impl AppState {
             drag_target: DragTarget::None,
             text_selection: None,
             input_all_selected: false,
+            loved_ids: HashSet::new(),
+            track_menu: None,
+            create_playlist_modal: None,
             art_decode_requested: HashSet::new(),
             pending_gpu_art: Vec::new(),
             clear_blur_lyrics_flag: false,
@@ -776,9 +806,41 @@ impl AppState {
                     }
                 }
                 UiMsg::SongRatingLoaded { song_id, loved } => {
+                    if loved {
+                        self.loved_ids.insert(song_id.clone());
+                    } else {
+                        self.loved_ids.remove(&song_id);
+                    }
                     if song_id == self.loved_song_id {
                         self.is_loved = loved;
                     }
+                }
+                UiMsg::TrackRatingUpdated {
+                    song_id,
+                    catalog_id,
+                    loved,
+                } => {
+                    for k in [&song_id, &catalog_id] {
+                        if !k.is_empty() {
+                            if loved {
+                                self.loved_ids.insert(k.clone());
+                            } else {
+                                self.loved_ids.remove(k);
+                            }
+                        }
+                    }
+                    let is_curr = self.snap.now_playing.as_ref().is_some_and(|np| {
+                        let np_eff = np.effective_id();
+                        (!song_id.is_empty() && (np_eff == song_id || np.id == song_id))
+                            || (!catalog_id.is_empty()
+                                && (np_eff == catalog_id || np.catalog_id == catalog_id))
+                    });
+                    if is_curr {
+                        self.is_loved = loved;
+                    }
+                }
+                UiMsg::PlaylistCreated(card) => {
+                    self.playlists.insert(0, card);
                 }
                 UiMsg::ArtDecoded(d) => {
                     self.pending_gpu_art.push(d);
@@ -1063,6 +1125,16 @@ impl AppState {
                 active = true;
             }
         }
+        if let Some(ref m) = self.track_menu {
+            if now.duration_since(m.opened_at).as_secs_f32() < 0.24 {
+                active = true;
+            }
+        }
+        if let Some(ref m) = self.create_playlist_modal {
+            if now.duration_since(m.opened_at).as_secs_f32() < 0.24 {
+                active = true;
+            }
+        }
 
         active
     }
@@ -1098,6 +1170,7 @@ impl AppState {
                 InputField::Search => self.search_query.as_str(),
                 InputField::DisplayName => self.display_name_input.as_str(),
                 InputField::AvatarUrl => self.avatar_url_input.as_str(),
+                InputField::NewPlaylistName => self.new_playlist_input.as_str(),
                 InputField::None => "",
             };
             if !s.is_empty() {
@@ -1836,35 +1909,260 @@ impl AppState {
 
     pub fn fetch_song_rating(&mut self, song_id: String, catalog_id: String) {
         self.loved_song_id = song_id.clone();
-        self.is_loved = false;
+        self.is_loved = self.loved_ids.contains(&song_id) || self.loved_ids.contains(&catalog_id);
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            if let Ok(v) = am_api::rpc_get_song_rating(&json!({ "songId": catalog_id })).await {
+            let params = if !catalog_id.is_empty() {
+                json!({ "catalogId": catalog_id, "id": song_id })
+            } else {
+                json!({ "id": song_id })
+            };
+            if let Ok(v) = am_api::rpc_get_song_rating(&params).await {
                 let loved = v.get("loved").and_then(Value::as_bool).unwrap_or(false);
                 let _ = tx.send(UiMsg::SongRatingLoaded { song_id, loved });
             }
         });
     }
 
-    pub fn toggle_love_current(&mut self) {
-        let Some(ref tr) = self.snap.now_playing else {
-            return;
-        };
-        let cid = if !tr.catalog_id.is_empty() {
-            tr.catalog_id.clone()
-        } else {
-            tr.id.clone()
-        };
-        let next = !self.is_loved;
-        self.is_loved = next;
+    pub fn is_track_loved(&self, track: &AgentTrack) -> bool {
+        let is_curr = self.snap.now_playing.as_ref().is_some_and(|np| {
+            !track.effective_id().is_empty() && np.effective_id() == track.effective_id()
+        });
+        if is_curr {
+            return self.is_loved;
+        }
+        (!track.id.is_empty() && self.loved_ids.contains(&track.id))
+            || (!track.catalog_id.is_empty() && self.loved_ids.contains(&track.catalog_id))
+    }
+
+    pub fn toggle_love_track(&mut self, track: AgentTrack) {
+        let next = !self.is_track_loved(&track);
+        let song_id = track.id.clone();
+        let catalog_id = track.catalog_id.clone();
+        let title = track.title.clone();
+        for k in [&song_id, &catalog_id] {
+            if !k.is_empty() {
+                if next {
+                    self.loved_ids.insert(k.clone());
+                } else {
+                    self.loved_ids.remove(k);
+                }
+            }
+        }
+        let is_curr = self.snap.now_playing.as_ref().is_some_and(|np| {
+            !track.effective_id().is_empty() && np.effective_id() == track.effective_id()
+        });
+        if is_curr {
+            self.is_loved = next;
+        }
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let res = am_api::rpc_set_song_rating(&json!({ "songId": cid }), next).await;
-            if let Err(e) = res {
-                let _ = tx.send(UiMsg::Toast {
-                    text: format!("更新喜愛狀態失敗：{e}"),
-                    is_error: true,
-                });
+            let params = if !catalog_id.is_empty() {
+                json!({ "catalogId": catalog_id, "id": song_id })
+            } else {
+                json!({ "id": song_id })
+            };
+            match am_api::rpc_set_song_rating(&params, next).await {
+                Ok(_) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: if next {
+                            format!("已喜愛「{title}」")
+                        } else {
+                            format!("已取消喜愛「{title}」")
+                        },
+                        is_error: false,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(UiMsg::TrackRatingUpdated {
+                        song_id,
+                        catalog_id,
+                        loved: !next,
+                    });
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("更新喜愛狀態失敗：{e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn toggle_love_current(&mut self) {
+        if let Some(tr) = self.snap.now_playing.clone() {
+            self.toggle_love_track(tr);
+        }
+    }
+
+    pub fn open_track_menu(&mut self, track: AgentTrack, x: f32, y: f32) {
+        self.create_playlist_modal = None;
+        self.track_menu = Some(TrackMenuState {
+            track,
+            x,
+            y,
+            show_playlists: false,
+            opened_at: Instant::now(),
+        });
+    }
+
+    pub fn open_create_playlist_modal(&mut self, pending_track: Option<AgentTrack>) {
+        self.track_menu = None;
+        self.new_playlist_input.clear();
+        self.focused_input = InputField::NewPlaylistName;
+        self.input_all_selected = false;
+        self.create_playlist_modal = Some(CreatePlaylistModal {
+            pending_track,
+            opened_at: Instant::now(),
+        });
+    }
+
+    pub fn add_track_to_playlist(
+        &mut self,
+        playlist_id: String,
+        playlist_name: String,
+        track: AgentTrack,
+    ) {
+        self.track_menu = None;
+        let tx = self.tx.clone();
+        let title = track.title.clone();
+        let cid = track.catalog_id.clone();
+        let tid = track.id.clone();
+        let kind = track.kind.clone();
+        self.rt.spawn(async move {
+            let params = json!({
+                "playlistId": playlist_id,
+                "catalogId": cid,
+                "id": tid,
+                "type": kind,
+            });
+            match am_api::rpc_add_to_playlist(&params).await {
+                Ok(_) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("已將「{title}」加入「{playlist_name}」"),
+                        is_error: false,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("加入歌單失敗：{e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn submit_create_playlist(&mut self) {
+        let name = self.new_playlist_input.trim().to_string();
+        if name.is_empty() {
+            let now = Instant::now();
+            self.toast = Some((
+                "請輸入播放列表名稱".to_string(),
+                true,
+                now,
+                now + Duration::from_secs(3),
+            ));
+            return;
+        }
+        let pending = self
+            .create_playlist_modal
+            .take()
+            .and_then(|m| m.pending_track);
+        self.new_playlist_input.clear();
+        self.focused_input = InputField::None;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let mut params = json!({ "name": name });
+            if let Some(ref tr) = pending {
+                params["trackId"] = json!(tr.id);
+                params["catalogId"] = json!(tr.catalog_id);
+                params["trackType"] = json!(tr.kind);
+            }
+            match am_api::rpc_create_playlist(&params).await {
+                Ok(v) => {
+                    if let Some(card) = v
+                        .get("playlist")
+                        .and_then(|p| parse_card(p, "library-playlists"))
+                    {
+                        let _ = tx.send(UiMsg::PlaylistCreated(card));
+                    }
+                    let msg = if let Some(ref tr) = pending {
+                        format!("已建立「{name}」並加入「{}」", tr.title)
+                    } else {
+                        format!("已建立播放列表「{name}」")
+                    };
+                    let _ = tx.send(UiMsg::Toast {
+                        text: msg,
+                        is_error: false,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("建立播放列表失敗：{e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn add_to_library(
+        &mut self,
+        col_type: String,
+        id: String,
+        catalog_id: String,
+        label: String,
+    ) {
+        self.track_menu = None;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let params = json!({
+                "type": col_type,
+                "id": id,
+                "catalogId": catalog_id,
+            });
+            match am_api::rpc_add_to_library(&params).await {
+                Ok(_) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("已將「{label}」加入資料庫"),
+                        is_error: false,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("加入資料庫失敗：{e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn queue_track_action(&mut self, track: AgentTrack, play_next: bool) {
+        self.track_menu = None;
+        let tx = self.tx.clone();
+        let title = track.title.clone();
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || am_agent::queue_track(track, play_next))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            match res {
+                Ok(_) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: if play_next {
+                            format!("已將「{title}」排入下一首播放")
+                        } else {
+                            format!("已將「{title}」加入待播清單末尾")
+                        },
+                        is_error: false,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("加入待播清單失敗：{e}"),
+                        is_error: true,
+                    });
+                }
             }
         });
     }

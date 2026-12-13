@@ -15,7 +15,7 @@ use crate::state::{
 };
 use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP, D2D1_ELLIPSE,
     D2D1_ROUNDED_RECT,
@@ -55,6 +55,29 @@ pub enum UiAction {
     ToggleShuffle,
     CycleRepeat,
     ToggleLove,
+    ToggleLoveTrack(AgentTrack),
+    OpenTrackMenu(AgentTrack, f32, f32),
+    CloseTrackMenu,
+    ToggleMenuPlaylists,
+    AddTrackToPlaylist {
+        playlist_id: String,
+        playlist_name: String,
+        track: AgentTrack,
+    },
+    OpenCreatePlaylistModal(Option<AgentTrack>),
+    CloseCreatePlaylistModal,
+    SubmitCreatePlaylist,
+    AddToLibrary {
+        col_type: String,
+        id: String,
+        catalog_id: String,
+        label: String,
+    },
+    QueueTrack {
+        track: AgentTrack,
+        play_next: bool,
+    },
+    CopyText(String),
     ToggleMute,
     ToggleTimeMode,
     ToggleImmersive,
@@ -231,6 +254,7 @@ pub struct SelectableText {
 pub struct UiFrame {
     pub hits: Vec<HitRegion>,
     pub selectables: Vec<SelectableText>,
+    pub context_tracks: Vec<(RectF, AgentTrack)>,
     pub drag_caption_rect: RectF,
     pub main_stage_rect: RectF,
     pub sidebar_scroll_rect: RectF,
@@ -242,6 +266,7 @@ impl Default for UiFrame {
         Self {
             hits: Vec::with_capacity(160),
             selectables: Vec::with_capacity(64),
+            context_tracks: Vec::with_capacity(64),
             drag_caption_rect: RectF::default(),
             main_stage_rect: RectF::default(),
             sidebar_scroll_rect: RectF::default(),
@@ -257,6 +282,19 @@ impl UiFrame {
             action,
             cursor_hand,
         });
+    }
+
+    fn push_context_track(&mut self, rect: RectF, track: AgentTrack) {
+        self.context_tracks.push((rect, track));
+    }
+
+    pub fn hit_context_track(&self, x: f32, y: f32) -> Option<AgentTrack> {
+        for (r, tr) in self.context_tracks.iter().rev() {
+            if r.contains(x, y) {
+                return Some(tr.clone());
+            }
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -297,7 +335,11 @@ impl UiFrame {
 
     pub fn hit_selectable(&self, x: f32, y: f32) -> Option<&SelectableText> {
         for s in self.selectables.iter().rev() {
-            if s.rect.contains(x, y) {
+            if x >= s.rect.x - 5.0
+                && x <= s.rect.right() + 5.0
+                && y >= s.rect.y
+                && y <= s.rect.bottom()
+            {
                 return Some(s);
             }
         }
@@ -567,6 +609,14 @@ pub fn render_frame(
 
     // ---- LAYER 3: 1:1 Shared-Element FLIP Flying Artwork ----
     render_artwork_flight(gpu, state, pal);
+
+    // ---- LAYER 3.5: Floating Liquid Glass Track Context Menu & Create Playlist Modal ----
+    if state.track_menu.is_some() {
+        render_track_context_menu(gpu, state, pal, w, h, &mut frame);
+    }
+    if state.create_playlist_modal.is_some() {
+        render_create_playlist_modal(gpu, state, pal, w, h, &mut frame);
+    }
 
     // ---- LAYER 4: Toast Notification ----
     if let Some((ref msg, is_err, started, until)) = state.toast {
@@ -927,21 +977,40 @@ fn render_sidebar_content(
         }
     }
 
-    // Playlists section
-    if !state.playlists.is_empty() {
-        y += 10.0;
-        gpu.draw_text(
-            "播放列表",
-            RectF::new(22.0, y, sb.w - 36.0, 20.0),
-            11.0,
-            700,
-            pal.text_muted,
-            false,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
+    // Playlists section (always visible with '+' quick create button)
+    y += 10.0;
+    gpu.draw_text(
+        "播放列表",
+        RectF::new(22.0, y, sb.w - 64.0, 20.0),
+        11.0,
+        700,
+        pal.text_muted,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    let add_pl_r = RectF::new(sb.w - 34.0, y - 1.0, 22.0, 22.0);
+    if add_pl_r.bottom() >= list_r.y && add_pl_r.y <= list_r.bottom() {
+        let add_hov = list_r.contains(mx, my) && add_pl_r.contains(mx, my);
+        if add_hov {
+            gpu.fill_squircle(add_pl_r, 6.0, pal.hover_wash);
+        }
+        gpu.set_brush(if add_hov { pal.text_primary } else { pal.text_muted });
+        draw_icon(
+            &gpu.dc,
+            &gpu.d2d_factory,
+            &gpu.round_stroke,
+            Icon::Plus,
+            add_pl_r.x + 11.0,
+            add_pl_r.y + 11.0,
+            13.0,
+            &gpu.brush.clone().into(),
         );
-        y += 22.0;
+        frame.push_hit(add_pl_r, UiAction::OpenCreatePlaylistModal(None), true);
+    }
+    y += 22.0;
 
+    if !state.playlists.is_empty() {
         let pls = state.playlists.clone();
         for pl in pls.iter() {
             let row = RectF::new(12.0, y, sb.w - 24.0, 34.0);
@@ -1407,6 +1476,45 @@ fn render_main_stage(
                     },
                     true,
                 );
+
+                if !detail.col_type.starts_with("library-") && !detail.id.is_empty() {
+                    let btn_lib = RectF::new(btn_shuf.right() + 12.0, y + 154.0, 118.0, 38.0);
+                    let lib_hov = stage.contains(state.mouse_x, state.mouse_y)
+                        && btn_lib.contains(state.mouse_x, state.mouse_y);
+                    gpu.fill_squircle(btn_lib, 19.0, if lib_hov { pal.card_hover } else { pal.card_bg });
+                    gpu.stroke_squircle(btn_lib, 19.0, pal.border_bright, 1.0);
+                    gpu.set_brush(pal.accent_ink);
+                    draw_icon(
+                        &gpu.dc,
+                        &gpu.d2d_factory,
+                        &gpu.round_stroke,
+                        Icon::Plus,
+                        btn_lib.x + 22.0,
+                        btn_lib.y + 19.0,
+                        14.0,
+                        &gpu.brush.clone().into(),
+                    );
+                    gpu.draw_text(
+                        "加入資料庫",
+                        RectF::new(btn_lib.x + 34.0, btn_lib.y, 76.0, btn_lib.h),
+                        13.0,
+                        600,
+                        pal.text_primary,
+                        false,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        false,
+                    );
+                    frame.push_hit(
+                        btn_lib,
+                        UiAction::AddToLibrary {
+                            col_type: detail.col_type.clone(),
+                            id: detail.id.clone(),
+                            catalog_id: detail.id.clone(),
+                            label: detail.name.clone(),
+                        },
+                        true,
+                    );
+                }
 
                 y += 238.0;
                 if detail.tracks.is_empty() {
@@ -1989,9 +2097,10 @@ fn render_track_rows(
         gpu.draw_squircle_artwork(art_r, 7.0, art_url, pal.card_bg, pal.alpha);
 
         let title_x = art_r.right() + 12.0;
-        let album_w = 210.0f32.min((w * 0.26).max(0.0));
-        let dur_w = 52.0f32;
-        let title_w = (w - (title_x - rr.x) - album_w - dur_w - 28.0).max(80.0);
+        let dur_w = 48.0f32;
+        let acts_w = 64.0f32;
+        let album_w = 196.0f32.min((w * 0.24).max(0.0));
+        let title_w = (w - (title_x - rr.x) - album_w - acts_w - dur_w - 30.0).max(80.0);
 
         let title_r = RectF::new(title_x, rr.y + 8.0, title_w, 20.0);
         let artist_w = if !tr.artist.trim().is_empty() {
@@ -2052,7 +2161,7 @@ fn render_track_rows(
         if album_w > 60.0 {
             gpu.draw_text(
                 &tr.album,
-                RectF::new(rr.right() - dur_w - album_w - 20.0, rr.y, album_w, row_h),
+                RectF::new(rr.right() - dur_w - acts_w - album_w - 22.0, rr.y, album_w, row_h),
                 12.0,
                 400,
                 pal.text_muted,
@@ -2081,6 +2190,7 @@ fn render_track_rows(
             },
             true,
         );
+        frame.push_context_track(rr, tr.clone());
         if !tr.artist.trim().is_empty() {
             frame.push_hit(
                 artist_r,
@@ -2088,6 +2198,57 @@ fn render_track_rows(
                     name: tr.artist.clone(),
                     id: None,
                 },
+                true,
+            );
+        }
+
+        // Hover quick actions: Love (heart) & More ('•••' add to playlist / library / queue)
+        let tr_loved = state.is_track_loved(tr);
+        let more_r = RectF::new(rr.right() - dur_w - 42.0, rr.y + 13.0, 28.0, 28.0);
+        let love_r = RectF::new(more_r.x - 32.0, rr.y + 13.0, 28.0, 28.0);
+        if hov || tr_loved {
+            let l_hov = clip_stage.contains(mx, my) && love_r.contains(mx, my);
+            if l_hov {
+                gpu.fill_squircle(love_r, 14.0, pal.hover_wash);
+            }
+            gpu.set_brush(if tr_loved {
+                color_rgba(HEART_PINK, pal.alpha)
+            } else if l_hov {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            });
+            draw_icon(
+                &gpu.dc,
+                &gpu.d2d_factory,
+                &gpu.round_stroke,
+                if tr_loved { Icon::HeartFilled } else { Icon::Heart },
+                love_r.x + 14.0,
+                love_r.y + 14.0,
+                14.5,
+                &gpu.brush.clone().into(),
+            );
+            frame.push_hit(love_r, UiAction::ToggleLoveTrack(tr.clone()), true);
+        }
+        if hov {
+            let m_hov = clip_stage.contains(mx, my) && more_r.contains(mx, my);
+            if m_hov {
+                gpu.fill_squircle(more_r, 14.0, pal.hover_wash);
+            }
+            gpu.set_brush(if m_hov { pal.text_primary } else { pal.text_secondary });
+            draw_icon(
+                &gpu.dc,
+                &gpu.d2d_factory,
+                &gpu.round_stroke,
+                Icon::More,
+                more_r.x + 14.0,
+                more_r.y + 14.0,
+                15.0,
+                &gpu.brush.clone().into(),
+            );
+            frame.push_hit(
+                more_r,
+                UiAction::OpenTrackMenu(tr.clone(), more_r.right(), more_r.bottom() + 4.0),
                 true,
             );
         }
@@ -2579,7 +2740,9 @@ fn render_immersive_overlay(
     let mut ac = pal.accent_ink;
     ac.a *= imm_content_a;
 
-    let title_r = RectF::new(left_x, cover_r.bottom() + 18.0 + slide_y, cover_sz, 30.0);
+    let has_np = np.is_some();
+    let title_w = if has_np { (cover_sz - 64.0).max(120.0) } else { cover_sz };
+    let title_r = RectF::new(left_x, cover_r.bottom() + 18.0 + slide_y, title_w, 30.0);
     draw_selectable_text(
         gpu,
         state,
@@ -2594,6 +2757,49 @@ fn render_immersive_overlay(
         false,
         DWRITE_TEXT_ALIGNMENT_LEADING,
     );
+    if let Some(ref cur_tr) = np {
+        let more_r = RectF::new(left_x + cover_sz - 28.0, cover_r.bottom() + 20.0 + slide_y, 28.0, 28.0);
+        let love_r = RectF::new(more_r.x - 32.0, cover_r.bottom() + 20.0 + slide_y, 28.0, 28.0);
+        if love_r.contains(state.mouse_x, state.mouse_y) {
+            gpu.fill_squircle(love_r, 14.0, pal.hover_wash);
+        }
+        gpu.set_brush(if state.is_loved {
+            color_rgba(HEART_PINK, imm_content_a)
+        } else {
+            ts
+        });
+        draw_icon(
+            &gpu.dc,
+            &gpu.d2d_factory,
+            &gpu.round_stroke,
+            if state.is_loved { Icon::HeartFilled } else { Icon::Heart },
+            love_r.x + 14.0,
+            love_r.y + 14.0,
+            15.5,
+            &gpu.brush.clone().into(),
+        );
+        frame.push_hit(love_r, UiAction::ToggleLove, true);
+
+        if more_r.contains(state.mouse_x, state.mouse_y) {
+            gpu.fill_squircle(more_r, 14.0, pal.hover_wash);
+        }
+        gpu.set_brush(ts);
+        draw_icon(
+            &gpu.dc,
+            &gpu.d2d_factory,
+            &gpu.round_stroke,
+            Icon::More,
+            more_r.x + 14.0,
+            more_r.y + 14.0,
+            15.5,
+            &gpu.brush.clone().into(),
+        );
+        frame.push_hit(
+            more_r,
+            UiAction::OpenTrackMenu(cur_tr.clone(), more_r.right(), more_r.bottom() + 6.0),
+            true,
+        );
+    }
     if !artist.is_empty() {
         let art_txt_r = RectF::new(left_x, cover_r.bottom() + 50.0 + slide_y, cover_sz, 22.0);
         let art_hov = art_txt_r.contains(state.mouse_x, state.mouse_y);
@@ -2826,6 +3032,9 @@ fn render_playbar_capsule(
         false,
     );
     frame.push_hit(left_pill, UiAction::ToggleImmersive, true);
+    if let Some(cur_tr) = np.cloned() {
+        frame.push_context_track(left_pill, cur_tr);
+    }
     if has_artist {
         frame.push_hit(
             artist_r,
@@ -2962,6 +3171,7 @@ fn render_playbar_capsule(
     frame.push_hit(vol_r, UiAction::StartDrag(DragTarget::DockVol), true);
 
     let mut ix = vol_r.x - 10.0;
+    let np_for_menu = state.snap.now_playing.clone();
     let right_btns = [
         (
             if vol_pct <= 0.01 {
@@ -3029,6 +3239,29 @@ fn render_playbar_capsule(
         };
         frame.push_hit(br, final_act, true);
         ix -= 4.0;
+    }
+    if let Some(cur_tr) = np_for_menu {
+        ix -= 28.0;
+        let mr = RectF::new(ix, cap.y + 21.0, 28.0, 28.0);
+        if mr.contains(mx, my) {
+            gpu.fill_squircle(mr, 14.0, pal.hover_wash);
+        }
+        gpu.set_brush(if mr.contains(mx, my) { pal.text_primary } else { pal.text_secondary });
+        draw_icon(
+            &gpu.dc,
+            &gpu.d2d_factory,
+            &gpu.round_stroke,
+            Icon::More,
+            mr.x + 14.0,
+            mr.y + 14.0,
+            15.0,
+            &gpu.brush.clone().into(),
+        );
+        frame.push_hit(
+            mr,
+            UiAction::OpenTrackMenu(cur_tr, mr.x, mr.y - 6.0),
+            true,
+        );
     }
 }
 
@@ -3225,7 +3458,13 @@ fn render_cinema_overlay(
         15.0,
         &gpu.brush.clone().into(),
     );
-    frame.push_hit(more_r, UiAction::SetCinema(false), true);
+    if let Some(cur_tr) = np.cloned() {
+        frame.push_hit(
+            more_r,
+            UiAction::OpenTrackMenu(cur_tr, more_r.right(), more_r.bottom() + 6.0),
+            true,
+        );
+    }
 
     // Cinema Scrubber + Time / Album / Remaining (`tnum`)
     let pos = state.smooth_position_sec();
@@ -3490,9 +3729,11 @@ fn render_lyrics_or_queue(
                     false,
                 );
             } else {
-                let font_px = (state.settings.lyrics_size * if cinema { 1.16 } else { 1.08 })
+                // Active singing line blooms cleanly larger (~1.38x) than inactive lines with zero re-wrap jitter!
+                let font_px = (state.settings.lyrics_size * if cinema { 1.36 } else { 1.28 })
                     .round()
-                    .clamp(24.0, 42.0);
+                    .clamp(28.0, 50.0);
+                let inactive_scale = 0.72f32;
                 let max_w = (area.w - 28.0).max(160.0);
                 let pos_ms = (state.smooth_position_sec() * 1000.0) as i64;
                 let active_idx = state.current_active_lyric_idx();
@@ -3500,19 +3741,37 @@ fn render_lyrics_or_queue(
                 // Measure total & active line target Y for AM-Light Spring1D auto-scroll (42% viewport anchor)
                 let mut line_ys = Vec::with_capacity(state.lyrics_lines.len());
                 let mut line_hs = Vec::with_capacity(state.lyrics_lines.len());
+                let mut line_scales = Vec::with_capacity(state.lyrics_lines.len());
+                let mut line_base_lhs = Vec::with_capacity(state.lyrics_lines.len());
                 let mut cur_y = 64.0f32;
                 let mut active_center_y = None;
 
                 for (i, line) in state.lyrics_lines.iter().enumerate() {
-                    let lh = gpu
+                    let base_lh = gpu
                         .create_lyric_layout(&line.text, max_w, font_px, 700)
                         .map(|(_, _, h)| h)
                         .unwrap_or(font_px * 1.32);
-                    let extra_bg = if line.bg_text.is_empty() { 0.0 } else { font_px * 0.85 };
-                    let row_h = lh + extra_bg + 22.0;
+                    let is_active = active_idx == Some(i);
+                    let is_hov_prev = state.hovered_lyric_idx == Some(i);
+                    let focus = state
+                        .lyric_focus_springs
+                        .get(i)
+                        .map(|s| s.pos.clamp(0.0, 1.0))
+                        .unwrap_or(if is_active { 1.0 } else { 0.0 });
+                    let l_scale = (lerp(inactive_scale, 1.0, focus)
+                        + if is_hov_prev && !is_active { 0.05 } else { 0.0 })
+                    .clamp(inactive_scale, 1.0);
+                    let extra_bg = if line.bg_text.is_empty() {
+                        0.0
+                    } else {
+                        font_px * 0.74 * l_scale
+                    };
+                    let row_h = base_lh * l_scale + extra_bg + lerp(14.0, 26.0, focus);
                     line_ys.push(cur_y);
                     line_hs.push(row_h);
-                    if active_idx == Some(i) {
+                    line_scales.push(l_scale);
+                    line_base_lhs.push(base_lh);
+                    if is_active {
                         active_center_y = Some(cur_y + row_h * 0.5);
                     }
                     cur_y += row_h + 6.0;
@@ -3545,6 +3804,8 @@ fn render_lyrics_or_queue(
                 for i in 0..lines_count {
                     let y = area.y + line_ys[i] - scroll_y;
                     let rh = line_hs[i];
+                    let l_scale = line_scales[i];
+                    let base_lh = line_base_lhs[i];
                     if y + rh < area.y - 30.0 || y > area.bottom() + 30.0 {
                         continue;
                     }
@@ -3588,12 +3849,27 @@ fn render_lyrics_or_queue(
                         let line = &state.lyrics_lines[i];
                         let mut text_col = pal.text_primary;
                         text_col.a = op;
+                        let need_tf = (l_scale - 1.0).abs() > 0.002;
+                        let scale_mat = Matrix3x2 {
+                            M11: l_scale,
+                            M12: 0.0,
+                            M21: 0.0,
+                            M22: l_scale,
+                            M31: area.x * (1.0 - l_scale),
+                            M32: y * (1.0 - l_scale),
+                        };
 
                         if (is_active || focus > 0.25)
                             && state.settings.karaoke_words
                             && line.words.as_ref().is_some_and(|w| !w.is_empty())
                         {
                             let words = line.words.as_deref().unwrap_or(&[]);
+                            gpu.begin_d2d();
+                            if need_tf {
+                                unsafe {
+                                    gpu.dc.SetTransform(&scale_mat);
+                                }
+                            }
                             draw_karaoke_line(
                                 gpu,
                                 pal,
@@ -3605,11 +3881,21 @@ fn render_lyrics_or_queue(
                                 font_px,
                                 op,
                             );
+                            if need_tf {
+                                unsafe {
+                                    gpu.dc.SetTransform(&Matrix3x2::identity());
+                                }
+                            }
                         } else if blur_sigma <= 0.35 || is_active || is_hov {
                             if let Some((layout, _, _)) =
                                 gpu.create_lyric_layout(&line.text, max_w, font_px, 700)
                             {
                                 gpu.begin_d2d();
+                                if need_tf {
+                                    unsafe {
+                                        gpu.dc.SetTransform(&scale_mat);
+                                    }
+                                }
                                 gpu.set_brush(text_col);
                                 unsafe {
                                     gpu.dc.DrawTextLayout(
@@ -3620,9 +3906,14 @@ fn render_lyrics_or_queue(
                                             | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                                     );
                                 }
+                                if need_tf {
+                                    unsafe {
+                                        gpu.dc.SetTransform(&Matrix3x2::identity());
+                                    }
+                                }
                             }
                         } else {
-                            // TRUE Direct2D Hardware Gaussian-Blurred Cached Bitmap!
+                            // TRUE Direct2D Hardware Gaussian-Blurred Cached Bitmap scaled cleanly!
                             let ckey = fnv1a64(
                                 &line.text,
                                 (max_w.round() as u64) << 16 | (font_px as u64),
@@ -3636,6 +3927,7 @@ fn render_lyrics_or_queue(
                                 max_w,
                                 font_px,
                                 blur_sigma,
+                                l_scale,
                                 text_col,
                             );
                         }
@@ -3643,10 +3935,11 @@ fn render_lyrics_or_queue(
                         if !line.bg_text.is_empty() {
                             let mut bg_c = pal.text_secondary;
                             bg_c.a *= op * 0.85;
+                            let bg_px = (font_px * 0.56 * l_scale).max(13.0);
                             gpu.draw_text(
                                 &line.bg_text,
-                                RectF::new(area.x, y + rh - font_px * 0.9, max_w, font_px * 0.85),
-                                (font_px * 0.62).max(14.0),
+                                RectF::new(area.x, y + base_lh * l_scale + 4.0, max_w, bg_px * 1.35),
+                                bg_px,
                                 600,
                                 bg_c,
                                 true,
@@ -3738,6 +4031,7 @@ fn render_lyrics_or_queue(
                     false,
                 );
                 frame.push_hit(rr, UiAction::PlayQueueIdx(q.queue_index), true);
+                frame.push_context_track(rr, q.track.clone());
             }
         }
     }
@@ -3882,6 +4176,504 @@ fn render_artwork_flight(gpu: &mut GpuEngine, state: &AppState, pal: Palette) {
     gpu.draw_squircle_artwork(cur, r, &f.artwork_url, pal.card_hover, 1.0);
 }
 
+fn render_track_context_menu(
+    gpu: &mut GpuEngine,
+    state: &mut AppState,
+    pal: Palette,
+    w: f32,
+    h: f32,
+    frame: &mut UiFrame,
+) {
+    let Some(menu) = state.track_menu.clone() else {
+        return;
+    };
+    let t = crate::physics::nyx_spring(
+        Instant::now().duration_since(menu.opened_at).as_secs_f32() / 0.18,
+    );
+    let mx = state.mouse_x;
+    let my = state.mouse_y;
+
+    // Full-screen invisible scrim: clicking outside closes the menu cleanly
+    frame.push_hit(RectF::new(0.0, 0.0, w, h), UiAction::CloseTrackMenu, false);
+
+    let tr = &menu.track;
+    let is_loved = state.is_track_loved(tr);
+    let has_artist = !tr.artist.trim().is_empty();
+    let playlists = state.playlists.clone();
+    let shown_pls = playlists.len().min(6);
+    let pl_extra_h = if menu.show_playlists {
+        (shown_pls as f32) * 30.0 + 36.0
+    } else {
+        0.0
+    };
+
+    let item_count = if has_artist { 7 } else { 6 };
+    let menu_w = 248.0f32;
+    let header_h = 48.0f32;
+    let row_h = 34.0f32;
+    let menu_h = header_h + (item_count as f32) * row_h + pl_extra_h + 16.0;
+
+    let px = (menu.x - menu_w * 0.85).clamp(14.0, (w - menu_w - 14.0).max(14.0));
+    let mut py = menu.y;
+    if py + menu_h > h - 14.0 {
+        py = (menu.y - menu_h - 8.0).clamp(48.0, (h - menu_h - 14.0).max(48.0));
+    }
+    py = py.clamp(48.0, (h - menu_h - 14.0).max(48.0));
+    let mr = RectF::new(px, py + (1.0 - t) * -6.0, menu_w, menu_h);
+
+    gpu.draw_directional_shadow(mr, 14.0, 0.85, pal.is_light, None, t);
+    gpu.draw_liquid_glass(GlassParams {
+        rect: mr,
+        radius: 14.0,
+        is_light: pal.is_light,
+        tint_rgb: pal.glass_tint_rgb,
+        tint_strength: if pal.is_light { 0.72 } else { 0.78 },
+        refraction_px: 10.0,
+        dispersion_px: 1.2,
+        accent_rgb: pal.accent_solid_rgb,
+        accent_mix: 0.16,
+        extra_glow: 0.10,
+    });
+    gpu.fill_squircle(
+        mr,
+        14.0,
+        color_rgba(
+            if pal.is_light { 0xffffff } else { 0x12131c },
+            if pal.is_light { 0.84 * t } else { 0.76 * t },
+        ),
+    );
+    gpu.stroke_squircle(mr, 14.0, pal.border_bright, 1.0);
+    frame.push_hit(mr, UiAction::Occlude, false);
+
+    // Mini track header
+    let art_u = if !tr.artwork_small.is_empty() {
+        tr.artwork_small.as_str()
+    } else {
+        tr.artwork.as_str()
+    };
+    if !art_u.is_empty() {
+        state.ensure_art_loaded(art_u);
+    }
+    let art_r = RectF::new(mr.x + 12.0, mr.y + 10.0, 28.0, 28.0);
+    gpu.draw_squircle_artwork(art_r, 6.0, art_u, pal.card_bg, t);
+    let mut tp = pal.text_primary;
+    tp.a *= t;
+    let mut ts = pal.text_secondary;
+    ts.a *= t;
+    let mut tm = pal.text_muted;
+    tm.a *= t;
+    gpu.draw_text(
+        &tr.title,
+        RectF::new(art_r.right() + 9.0, mr.y + 8.0, menu_w - 60.0, 17.0),
+        12.0,
+        600,
+        tp,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    gpu.draw_text(
+        &tr.artist,
+        RectF::new(art_r.right() + 9.0, mr.y + 24.0, menu_w - 60.0, 15.0),
+        10.5,
+        400,
+        tm,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+
+    // Divider
+    gpu.fill_squircle(
+        RectF::new(mr.x + 12.0, mr.y + header_h - 1.0, menu_w - 24.0, 1.0),
+        0.5,
+        pal.border_subtle,
+    );
+
+    let mut cy = mr.y + header_h + 6.0;
+    let draw_item = |gpu: &mut GpuEngine,
+                     frame: &mut UiFrame,
+                     cy: &mut f32,
+                     icon: Icon,
+                     icon_col: D2D1_COLOR_F,
+                     label: &str,
+                     trailing: Option<&str>,
+                     action: UiAction| {
+        let ir = RectF::new(mr.x + 7.0, *cy, menu_w - 14.0, row_h);
+        let hov = ir.contains(mx, my);
+        if hov {
+            gpu.fill_squircle(ir, 8.0, pal.hover_wash);
+        }
+        gpu.set_brush(icon_col);
+        draw_icon(
+            &gpu.dc,
+            &gpu.d2d_factory,
+            &gpu.round_stroke,
+            icon,
+            ir.x + 16.0,
+            ir.y + row_h * 0.5,
+            14.0,
+            &gpu.brush.clone().into(),
+        );
+        gpu.draw_text(
+            label,
+            RectF::new(ir.x + 34.0, ir.y, ir.w - 58.0, row_h),
+            12.5,
+            500,
+            tp,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        if let Some(tr_lbl) = trailing {
+            gpu.draw_text(
+                tr_lbl,
+                RectF::new(ir.right() - 24.0, ir.y, 16.0, row_h),
+                11.0,
+                600,
+                tm,
+                false,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                false,
+            );
+        }
+        frame.push_hit(ir, action, true);
+        *cy += row_h;
+    };
+
+    // 1. Love / Unlove
+    draw_item(
+        gpu,
+        frame,
+        &mut cy,
+        if is_loved { Icon::HeartFilled } else { Icon::Heart },
+        if is_loved { color_rgba(HEART_PINK, t) } else { pal.accent_ink },
+        if is_loved { "取消喜愛這首歌" } else { "喜愛這首歌" },
+        None,
+        UiAction::ToggleLoveTrack(tr.clone()),
+    );
+
+    // 2. Add to Playlist (expandable inline list!)
+    draw_item(
+        gpu,
+        frame,
+        &mut cy,
+        Icon::Plus,
+        pal.accent_ink,
+        "加入播放列表",
+        Some(if menu.show_playlists { "▾" } else { "▸" }),
+        UiAction::ToggleMenuPlaylists,
+    );
+
+    if menu.show_playlists {
+        let box_h = (shown_pls as f32) * 30.0 + 30.0;
+        let sub_r = RectF::new(mr.x + 10.0, cy, menu_w - 20.0, box_h);
+        gpu.fill_squircle(sub_r, 9.0, pal.input_bg);
+        gpu.stroke_squircle(sub_r, 9.0, pal.border_subtle, 0.8);
+        let mut sy = cy + 2.0;
+        for pl in playlists.iter().take(6) {
+            let pr = RectF::new(sub_r.x + 4.0, sy, sub_r.w - 8.0, 28.0);
+            if pr.contains(mx, my) {
+                gpu.fill_squircle(pr, 6.0, pal.hover_wash);
+            }
+            gpu.draw_text(
+                &pl.name,
+                RectF::new(pr.x + 10.0, pr.y, pr.w - 16.0, 28.0),
+                12.0,
+                500,
+                tp,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            frame.push_hit(
+                pr,
+                UiAction::AddTrackToPlaylist {
+                    playlist_id: pl.id.clone(),
+                    playlist_name: pl.name.clone(),
+                    track: tr.clone(),
+                },
+                true,
+            );
+            sy += 30.0;
+        }
+        let new_r = RectF::new(sub_r.x + 4.0, sy, sub_r.w - 8.0, 26.0);
+        if new_r.contains(mx, my) {
+            gpu.fill_squircle(new_r, 6.0, pal.accent_soft);
+        }
+        gpu.draw_text(
+            "＋ 建立新播放列表…",
+            RectF::new(new_r.x + 10.0, new_r.y, new_r.w - 16.0, 26.0),
+            12.0,
+            600,
+            pal.accent_ink,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        frame.push_hit(
+            new_r,
+            UiAction::OpenCreatePlaylistModal(Some(tr.clone())),
+            true,
+        );
+        cy += box_h + 6.0;
+    }
+
+    // 3. Add to Library
+    draw_item(
+        gpu,
+        frame,
+        &mut cy,
+        Icon::Songs,
+        ts,
+        "加入資料庫",
+        None,
+        UiAction::AddToLibrary {
+            col_type: "songs".to_string(),
+            id: tr.id.clone(),
+            catalog_id: tr.catalog_id.clone(),
+            label: tr.title.clone(),
+        },
+    );
+
+    // 4. Play Next
+    draw_item(
+        gpu,
+        frame,
+        &mut cy,
+        Icon::Play,
+        ts,
+        "下一首播放",
+        None,
+        UiAction::QueueTrack {
+            track: tr.clone(),
+            play_next: true,
+        },
+    );
+
+    // 5. Play Later
+    draw_item(
+        gpu,
+        frame,
+        &mut cy,
+        Icon::Queue,
+        ts,
+        "稍後播放",
+        None,
+        UiAction::QueueTrack {
+            track: tr.clone(),
+            play_next: false,
+        },
+    );
+
+    // 6. Go to Artist
+    if has_artist {
+        draw_item(
+            gpu,
+            frame,
+            &mut cy,
+            Icon::Radio,
+            ts,
+            "前往藝人頁面",
+            None,
+            UiAction::OpenArtist {
+                name: tr.artist.clone(),
+                id: None,
+            },
+        );
+    }
+
+    // 7. Copy Title & Artist
+    let copy_str = if has_artist {
+        format!("{} - {}", tr.title, tr.artist)
+    } else {
+        tr.title.clone()
+    };
+    draw_item(
+        gpu,
+        frame,
+        &mut cy,
+        Icon::Lyrics,
+        ts,
+        "複製歌名與藝人",
+        None,
+        UiAction::CopyText(copy_str),
+    );
+}
+
+fn render_create_playlist_modal(
+    gpu: &mut GpuEngine,
+    state: &AppState,
+    pal: Palette,
+    w: f32,
+    h: f32,
+    frame: &mut UiFrame,
+) {
+    let Some(ref modal) = state.create_playlist_modal else {
+        return;
+    };
+    let t = crate::physics::nyx_spring(
+        Instant::now().duration_since(modal.opened_at).as_secs_f32() / 0.22,
+    );
+    // Dimmed backdrop
+    let full = RectF::new(0.0, 0.0, w, h);
+    gpu.fill_squircle(full, 0.0, color_rgba(0x05060c, 0.48 * t));
+    frame.push_hit(full, UiAction::CloseCreatePlaylistModal, false);
+
+    let mw = 390.0f32;
+    let mh = if modal.pending_track.is_some() { 196.0 } else { 174.0 };
+    let mr = RectF::new(
+        (w - mw) * 0.5,
+        (h - mh) * 0.5 + (1.0 - t) * 12.0,
+        mw,
+        mh,
+    );
+    gpu.draw_directional_shadow(mr, 18.0, 1.0, pal.is_light, None, t);
+    gpu.draw_liquid_glass(GlassParams {
+        rect: mr,
+        radius: 18.0,
+        is_light: pal.is_light,
+        tint_rgb: pal.glass_tint_rgb,
+        tint_strength: if pal.is_light { 0.78 } else { 0.82 },
+        refraction_px: 12.0,
+        dispersion_px: 1.4,
+        accent_rgb: pal.accent_solid_rgb,
+        accent_mix: 0.20,
+        extra_glow: 0.12,
+    });
+    gpu.fill_squircle(
+        mr,
+        18.0,
+        color_rgba(
+            if pal.is_light { 0xffffff } else { 0x131520 },
+            if pal.is_light { 0.88 * t } else { 0.82 * t },
+        ),
+    );
+    gpu.stroke_squircle(mr, 18.0, pal.border_bright, 1.1);
+    frame.push_hit(mr, UiAction::Occlude, false);
+
+    gpu.draw_text(
+        "建立新播放列表",
+        RectF::new(mr.x + 22.0, mr.y + 18.0, mw - 44.0, 26.0),
+        17.0,
+        700,
+        pal.text_primary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    let mut iy = mr.y + 52.0;
+    if let Some(ref tr) = modal.pending_track {
+        gpu.draw_text(
+            &format!("建立後自動加入「{}」", tr.title),
+            RectF::new(mr.x + 22.0, mr.y + 46.0, mw - 44.0, 20.0),
+            12.0,
+            400,
+            pal.text_secondary,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        iy = mr.y + 74.0;
+    }
+
+    let in_r = RectF::new(mr.x + 22.0, iy, mw - 44.0, 38.0);
+    let foc = state.focused_input == InputField::NewPlaylistName;
+    gpu.fill_squircle(in_r, 10.0, pal.input_bg);
+    gpu.stroke_squircle(
+        in_r,
+        10.0,
+        if foc { pal.accent_ink } else { pal.border_subtle },
+        if foc { 1.4 } else { 1.0 },
+    );
+    let text_r = in_r.inset(12.0, 0.0);
+    let val = &state.new_playlist_input;
+    let sel_id = fnv1a64("input:new_playlist", 1, 0);
+    if foc && state.input_all_selected && !val.is_empty() {
+        let mut hl = pal.accent_solid;
+        hl.a = if pal.is_light { 0.30 } else { 0.44 };
+        gpu.draw_text_selection_highlight(
+            val,
+            text_r,
+            13.0,
+            400,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            0,
+            val.encode_utf16().count(),
+            hl,
+        );
+    }
+    let disp = if val.is_empty() {
+        if foc { "" } else { "輸入播放列表名稱…" }
+    } else {
+        val.as_str()
+    };
+    gpu.draw_text(
+        disp,
+        text_r,
+        13.0,
+        400,
+        if val.is_empty() { pal.text_muted } else { pal.text_primary },
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    if foc && !state.input_all_selected {
+        gpu.draw_text_caret(
+            val,
+            text_r,
+            13.0,
+            400,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            val.encode_utf16().count(),
+            pal.accent_ink,
+        );
+    }
+    frame.push_hit(in_r, UiAction::FocusInput(InputField::NewPlaylistName), true);
+    frame.push_selectable(
+        sel_id,
+        text_r,
+        val,
+        13.0,
+        400,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+
+    let by = mr.bottom() - 52.0;
+    let ok_r = RectF::new(mr.right() - 102.0, by, 80.0, 34.0);
+    let cancel_r = RectF::new(ok_r.x - 86.0, by, 76.0, 34.0);
+    gpu.fill_squircle(cancel_r, 10.0, pal.card_bg);
+    gpu.stroke_squircle(cancel_r, 10.0, pal.border_subtle, 1.0);
+    gpu.draw_text(
+        "取消",
+        cancel_r,
+        13.0,
+        600,
+        pal.text_secondary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        false,
+    );
+    frame.push_hit(cancel_r, UiAction::CloseCreatePlaylistModal, true);
+
+    gpu.fill_squircle(ok_r, 10.0, pal.accent_solid);
+    gpu.draw_text(
+        "建立",
+        ok_r,
+        13.0,
+        600,
+        color_rgba(0xffffff, 1.0),
+        false,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        false,
+    );
+    frame.push_hit(ok_r, UiAction::SubmitCreatePlaylist, true);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_slider(
     gpu: &mut GpuEngine,
@@ -3969,7 +4761,10 @@ pub fn handle_action(
             state.focused_input = f;
         }
         UiAction::OpenCollection(c, key) => state.open_collection(c, key.as_deref()),
-        UiAction::OpenArtist { name, id } => state.open_artist(name, id),
+        UiAction::OpenArtist { name, id } => {
+            state.track_menu = None;
+            state.open_artist(name, id);
+        }
         UiAction::PlayCollection(ct, id) => state.play_collection_now(ct, id),
         UiAction::PlayTrack {
             tracks,
@@ -3995,7 +4790,53 @@ pub fn handle_action(
             let next = ((state.snap.repeat_mode + 1) % 3) as f64;
             state.send_control("repeat", Some(next));
         }
-        UiAction::ToggleLove => state.toggle_love_current(),
+        UiAction::ToggleLove => {
+            state.track_menu = None;
+            state.toggle_love_current();
+        }
+        UiAction::ToggleLoveTrack(track) => {
+            state.track_menu = None;
+            state.toggle_love_track(track);
+        }
+        UiAction::OpenTrackMenu(track, x, y) => state.open_track_menu(track, x, y),
+        UiAction::CloseTrackMenu => state.track_menu = None,
+        UiAction::ToggleMenuPlaylists => {
+            if let Some(ref mut m) = state.track_menu {
+                m.show_playlists = !m.show_playlists;
+            }
+        }
+        UiAction::AddTrackToPlaylist {
+            playlist_id,
+            playlist_name,
+            track,
+        } => state.add_track_to_playlist(playlist_id, playlist_name, track),
+        UiAction::OpenCreatePlaylistModal(pending) => state.open_create_playlist_modal(pending),
+        UiAction::CloseCreatePlaylistModal => {
+            state.create_playlist_modal = None;
+            if state.focused_input == InputField::NewPlaylistName {
+                state.focused_input = InputField::None;
+            }
+        }
+        UiAction::SubmitCreatePlaylist => state.submit_create_playlist(),
+        UiAction::AddToLibrary {
+            col_type,
+            id,
+            catalog_id,
+            label,
+        } => state.add_to_library(col_type, id, catalog_id, label),
+        UiAction::QueueTrack { track, play_next } => state.queue_track_action(track, play_next),
+        UiAction::CopyText(s) => {
+            state.track_menu = None;
+            if crate::write_clipboard_text(hwnd, &s) {
+                let now = Instant::now();
+                state.toast = Some((
+                    "已複製到剪貼簿".to_string(),
+                    false,
+                    now,
+                    now + std::time::Duration::from_secs(2),
+                ));
+            }
+        }
         UiAction::ToggleMute => state.toggle_mute(),
         UiAction::ToggleTimeMode => state.show_remaining_time = !state.show_remaining_time,
         UiAction::ToggleImmersive => {

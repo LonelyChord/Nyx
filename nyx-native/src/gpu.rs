@@ -2019,6 +2019,7 @@ impl GpuEngine {
 
     /// Draws an inactive lyric line with TRUE Direct2D Hardware Gaussian Blur cached as a GPU bitmap!
     /// Zero per-frame blur cost: caches by `(hash(text, max_w, font_px, is_light), quantized_sigma)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_blurred_lyric_line(
         &mut self,
         cache_key: u64,
@@ -2028,6 +2029,7 @@ impl GpuEngine {
         max_w: f32,
         font_px: f32,
         sigma: f32,
+        scale: f32,
         color: D2D1_COLOR_F,
     ) {
         self.begin_d2d();
@@ -2117,11 +2119,12 @@ impl GpuEngine {
         }
 
         if let Some(entry) = self.blurred_lyrics.get(&(cache_key, q_sigma)) {
+            let s = scale.clamp(0.4, 1.5);
             let dst = D2D_RECT_F {
-                left: x - pad,
-                top: y - pad,
-                right: x - pad + entry.width,
-                bottom: y - pad + entry.height,
+                left: x - pad * s,
+                top: y - pad * s,
+                right: x + (entry.width - pad) * s,
+                bottom: y + (entry.height - pad) * s,
             };
             unsafe {
                 self.dc.DrawBitmap(
