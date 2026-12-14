@@ -15,6 +15,7 @@ use crate::state::{
     DragTarget, FlightTarget, ImmersiveTab, InputField, PageTransitionDir, UpdateStatus,
 };
 use crate::spotify_api;
+use crate::spotify_player::EmbeddedPlayerStatus;
 use crate::updater;
 use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
@@ -119,6 +120,8 @@ pub enum UiAction {
     CloseSpotifyDeviceMenu,
     RefreshSpotifyDevices,
     TransferSpotifyDevice(String, String),
+    StartEmbeddedSpotify,
+    StopEmbeddedSpotify,
     StartAppleLogin(bool),
     SubmitAppleManualToken,
     ToggleAppleManualToken,
@@ -779,12 +782,23 @@ fn render_topbar(
     // - Apple Music: live Lossless / Hi-Res / AAC audio quality badge + waveform icon
     if state.active_platform == ActivePlatform::Spotify {
         if spotify_api::is_authorized() {
+            let embedded_ready = matches!(state.sp_engine_status, EmbeddedPlayerStatus::Connected(_));
+            let embedded_busy = matches!(
+                state.sp_engine_status,
+                EmbeddedPlayerStatus::Authorizing | EmbeddedPlayerStatus::Connecting
+            );
             let dev_name = state
                 .spotify_active_device
                 .as_ref()
                 .map(|d| d.name.as_str())
                 .filter(|s| !s.is_empty())
-                .unwrap_or("選擇播放裝置");
+                .unwrap_or(if embedded_ready {
+                    "Nyx (PC) 就緒"
+                } else if embedded_busy {
+                    "連線中…"
+                } else {
+                    "選擇播放裝置"
+                });
             let pill_txt = format!("{dev_name} ▾");
             let pw = (pill_txt.chars().count() as f32 * 7.6 + 34.0).clamp(112.0, 224.0);
             let pr = RectF::new(rx - pw - 6.0, 10.0, pw, 24.0);
@@ -801,8 +815,10 @@ fn render_topbar(
                 color_rgba(SPOTIFY_GREEN, if hov { 0.72 } else { 0.42 } * alpha),
                 1.0,
             );
-            let dot_col = if state.spotify_active_device.is_some() {
+            let dot_col = if state.spotify_active_device.is_some() || embedded_ready {
                 color_rgba(SPOTIFY_GREEN, alpha)
+            } else if embedded_busy {
+                color_rgba(0xf59e0b, alpha)
             } else {
                 pal.text_muted
             };
@@ -3057,7 +3073,7 @@ fn render_spotify_login_stage(
     y += 52.0;
 
     gpu.draw_text(
-        "提示：Spotify 跨裝置播控需 Premium 帳戶，並於任一裝置開啟 Spotify（桌面／手機／網頁皆可）。",
+        "提示：登入後可啟動內建「Nyx (PC)」音訊引擎（librespot），免開官方程式直接播放 320kbps。",
         RectF::new(px, y, pw, 22.0),
         11.0,
         400,
@@ -3429,7 +3445,7 @@ fn render_settings_view(
     // Spotify Dual-Platform Account & Connect card
     let sp_authed = spotify_api::is_authorized();
     let sp_auth = spotify_api::get_auth_snapshot();
-    let sp_card_h = 114.0f32;
+    let sp_card_h = 160.0f32;
     let sp_r = RectF::new(x0, y, cw, sp_card_h);
     gpu.fill_squircle(sp_r, 16.0, pal.card_bg);
     gpu.stroke_squircle(
@@ -3620,6 +3636,85 @@ fn render_settings_view(
             false,
         );
         frame.push_hit(go_r, UiAction::StartSpotifyLogin, true);
+    }
+
+    // Embedded librespot audio receiver status & toggle row (available even before Web API login)
+    gpu.fill_squircle(
+        RectF::new(sp_r.x + 18.0, sp_r.y + 102.0, cw - 36.0, 1.0),
+        0.5,
+        pal.border_subtle,
+    );
+    let (eng_dot, eng_txt, eng_running) = match &state.sp_engine_status {
+        EmbeddedPlayerStatus::Connected(u) => (
+            color_rgba(SPOTIFY_GREEN, pal.alpha),
+            format!("內建音訊引擎：Nyx (PC) 已連線 · 320kbps 直出（{u}）"),
+            true,
+        ),
+        EmbeddedPlayerStatus::Authorizing => (
+            color_rgba(0xf59e0b, pal.alpha),
+            "內建音訊引擎：請在瀏覽器完成一次性 Spotify 串流授權…".to_string(),
+            true,
+        ),
+        EmbeddedPlayerStatus::Connecting => (
+            color_rgba(0xf59e0b, pal.alpha),
+            "內建音訊引擎：正在連線至 Spotify 串流伺服器…".to_string(),
+            true,
+        ),
+        EmbeddedPlayerStatus::Error(e) => (
+            color_rgba(RED_ERR, pal.alpha),
+            format!("內建音訊引擎錯誤：{e}"),
+            false,
+        ),
+        EmbeddedPlayerStatus::Disconnected => (
+            pal.text_muted,
+            "內建音訊引擎（librespot）：未啟動 · 啟動後免開官方 App 直接出聲".to_string(),
+            false,
+        ),
+    };
+    gpu.fill_squircle(
+        RectF::new(sp_r.x + 18.0, sp_r.y + 127.0, 7.0, 7.0),
+        3.5,
+        eng_dot,
+    );
+    gpu.draw_text(
+        &eng_txt,
+        RectF::new(sp_r.x + 32.0, sp_r.y + 118.0, cw - 196.0, 26.0),
+        12.0,
+        500,
+        pal.text_secondary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    let b_eng = RectF::new(sp_r.right() - 144.0, sp_r.y + 114.0, 126.0, 32.0);
+    if eng_running {
+        gpu.fill_squircle(b_eng, 9.0, pal.input_bg);
+        gpu.stroke_squircle(b_eng, 9.0, pal.border_bright, 1.0);
+        gpu.draw_text(
+            "停止內建引擎",
+            b_eng,
+            12.0,
+            600,
+            pal.text_primary,
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(b_eng, UiAction::StopEmbeddedSpotify, true);
+    } else {
+        gpu.fill_squircle(b_eng, 9.0, color_rgba(SPOTIFY_GREEN, 0.22 * pal.alpha));
+        gpu.stroke_squircle(b_eng, 9.0, color_rgba(SPOTIFY_GREEN, 0.65 * pal.alpha), 1.0);
+        gpu.draw_text(
+            "啟動內建播放器",
+            b_eng,
+            12.0,
+            700,
+            color_rgba(if pal.is_light { 0x0d5c2b } else { 0x86efac }, pal.alpha),
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(b_eng, UiAction::StartEmbeddedSpotify, true);
     }
     y += sp_card_h + 18.0;
 
@@ -6460,15 +6555,16 @@ fn render_spotify_device_menu(
     );
 
     let devs = &state.spotify_devices;
-    let menu_w = 292.0f32;
+    let menu_w = 304.0f32;
     let header_h = 44.0f32;
     let row_h = 42.0f32;
     let body_h = if devs.is_empty() {
-        66.0
+        62.0
     } else {
         (devs.len().min(6) as f32) * row_h + 8.0
     };
-    let menu_h = header_h + body_h + 10.0;
+    let footer_h = 54.0f32;
+    let menu_h = header_h + body_h + footer_h + 6.0;
 
     let (px, py) = if state.cinema_mode {
         (56.0f32, (h - menu_h - 86.0).clamp(54.0, (h - menu_h - 16.0).max(54.0)))
@@ -6536,8 +6632,8 @@ fn render_spotify_device_menu(
 
     if devs.is_empty() {
         gpu.draw_text(
-            "找不到作用中的 Spotify 裝置\n請先在電腦、手機或網頁版開啟 Spotify",
-            RectF::new(mr.x + 16.0, mr.y + header_h + 12.0, menu_w - 32.0, 48.0),
+            "找不到作用中的 Spotify 裝置\n點下方即可啟動內建「Nyx (PC)」直接出聲",
+            RectF::new(mr.x + 16.0, mr.y + header_h + 10.0, menu_w - 32.0, 44.0),
             12.0,
             400,
             pal.text_muted,
@@ -6606,6 +6702,119 @@ fn render_spotify_device_menu(
                 true,
             );
             cy += row_h;
+        }
+    }
+
+    // Embedded librespot "Nyx (PC)" receiver footer bar
+    let fy = mr.bottom() - footer_h - 4.0;
+    gpu.fill_squircle(
+        RectF::new(mr.x + 12.0, fy, menu_w - 24.0, 1.0),
+        0.5,
+        pal.border_subtle,
+    );
+    let f_inner = RectF::new(mr.x + 10.0, fy + 9.0, menu_w - 20.0, 38.0);
+    match &state.sp_engine_status {
+        EmbeddedPlayerStatus::Connected(_) => {
+            gpu.fill_squircle(
+                RectF::new(f_inner.x + 8.0, f_inner.y + 15.0, 7.0, 7.0),
+                3.5,
+                color_rgba(SPOTIFY_GREEN, 1.0),
+            );
+            gpu.draw_text(
+                "內建「Nyx (PC)」運行中 · 320k",
+                RectF::new(f_inner.x + 22.0, f_inner.y, f_inner.w - 80.0, f_inner.h),
+                11.5,
+                600,
+                color_rgba(if pal.is_light { 0x0d5c2b } else { 0x86efac }, 1.0),
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            let stop_r = RectF::new(f_inner.right() - 52.0, f_inner.y + 6.0, 48.0, 26.0);
+            let stop_hov = stop_r.contains(mx, my);
+            gpu.fill_squircle(stop_r, 8.0, if stop_hov { pal.hover_wash } else { pal.input_bg });
+            gpu.stroke_squircle(stop_r, 8.0, pal.border_subtle, 0.9);
+            gpu.draw_text(
+                "停止",
+                stop_r,
+                11.0,
+                600,
+                pal.text_secondary,
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            );
+            frame.push_hit(stop_r, UiAction::StopEmbeddedSpotify, true);
+        }
+        EmbeddedPlayerStatus::Authorizing | EmbeddedPlayerStatus::Connecting => {
+            gpu.fill_squircle(
+                RectF::new(f_inner.x + 8.0, f_inner.y + 15.0, 7.0, 7.0),
+                3.5,
+                color_rgba(0xf59e0b, 1.0),
+            );
+            let txt = if matches!(state.sp_engine_status, EmbeddedPlayerStatus::Authorizing) {
+                "等待瀏覽器完成授權…"
+            } else {
+                "正在連線至 Spotify…"
+            };
+            gpu.draw_text(
+                txt,
+                RectF::new(f_inner.x + 22.0, f_inner.y, f_inner.w - 80.0, f_inner.h),
+                11.5,
+                600,
+                pal.text_primary,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            let cancel_r = RectF::new(f_inner.right() - 52.0, f_inner.y + 6.0, 48.0, 26.0);
+            gpu.fill_squircle(cancel_r, 8.0, pal.input_bg);
+            gpu.stroke_squircle(cancel_r, 8.0, pal.border_subtle, 0.9);
+            gpu.draw_text(
+                "取消",
+                cancel_r,
+                11.0,
+                600,
+                pal.text_secondary,
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            );
+            frame.push_hit(cancel_r, UiAction::StopEmbeddedSpotify, true);
+        }
+        EmbeddedPlayerStatus::Disconnected | EmbeddedPlayerStatus::Error(_) => {
+            let hov = f_inner.contains(mx, my);
+            gpu.fill_squircle(
+                f_inner,
+                10.0,
+                color_rgba(
+                    SPOTIFY_GREEN,
+                    if hov {
+                        if pal.is_light { 0.24 } else { 0.30 }
+                    } else if pal.is_light {
+                        0.14
+                    } else {
+                        0.18
+                    },
+                ),
+            );
+            gpu.stroke_squircle(
+                f_inner,
+                10.0,
+                color_rgba(SPOTIFY_GREEN, if hov { 0.72 } else { 0.45 }),
+                1.0,
+            );
+            gpu.draw_text(
+                "＋ 啟動內建「Nyx (PC)」直接出聲",
+                f_inner,
+                12.0,
+                700,
+                color_rgba(if pal.is_light { 0x0d5c2b } else { 0x86efac }, 1.0),
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            );
+            frame.push_hit(f_inner, UiAction::StartEmbeddedSpotify, true);
         }
     }
 }
@@ -7041,6 +7250,8 @@ pub fn handle_action(
         UiAction::CloseSpotifyDeviceMenu => state.spotify_device_menu_open = false,
         UiAction::RefreshSpotifyDevices => state.refresh_spotify_devices(),
         UiAction::TransferSpotifyDevice(id, name) => state.transfer_spotify_device(id, name),
+        UiAction::StartEmbeddedSpotify => state.start_embedded_spotify(),
+        UiAction::StopEmbeddedSpotify => state.stop_embedded_spotify(),
         UiAction::StartAppleLogin(clear_cookies) => state.start_apple_webview_login(clear_cookies),
         UiAction::SubmitAppleManualToken => state.submit_apple_manual_token(),
         UiAction::ToggleAppleManualToken => {

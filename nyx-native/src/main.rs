@@ -25,6 +25,7 @@ mod lyrics_ext;
 mod physics;
 mod sound_check;
 mod spotify_api;
+mod spotify_player;
 mod squircle;
 mod state;
 mod tray_popup;
@@ -1153,6 +1154,7 @@ fn main() {
     let mut app_state = AppState::new(rt.handle().clone(), rpc);
     app_state.load_home();
     app_state.load_library();
+    app_state.auto_start_embedded_spotify();
     if app_state.active_platform == ActivePlatform::Spotify && spotify_api::is_authorized() {
         app_state.poll_spotify_playback_now();
         app_state.refresh_spotify_devices();
@@ -1258,6 +1260,7 @@ fn main() {
         }
     }
 
+    spotify_player::shutdown();
     sound_check::shutdown();
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

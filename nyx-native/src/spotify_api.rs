@@ -999,8 +999,14 @@ async fn resolve_target_device(preferred: Option<&str>) -> Option<String> {
         return Some(p.to_string());
     }
     let devs = get_devices().await.ok()?;
+    let embedded_id = crate::spotify_player::device_id();
     devs.iter()
         .find(|d| d.is_active)
+        .or_else(|| {
+            devs.iter().find(|d| {
+                d.name == crate::spotify_player::EMBEDDED_DEVICE_NAME || d.id == embedded_id
+            })
+        })
         .or_else(|| devs.first())
         .map(|d| d.id.clone())
 }
@@ -1033,20 +1039,27 @@ pub async fn play_tracks(
     )
     .await;
     let pos = start_idx.min(uris.len().saturating_sub(1));
-    api_req(
+    let res = api_req(
         Method::PUT,
         "/v1/me/player/play",
         &q,
-        Some(json!({ "uris": uris, "offset": { "position": pos } })),
+        Some(json!({ "uris": uris.clone(), "offset": { "position": pos } })),
     )
-    .await
-    .map_err(|e| {
-        if e.contains("404") || e.contains("NO_ACTIVE_DEVICE") {
-            "找不到線上 Spotify 裝置，請先在任一裝置（手機／電腦／網頁）開啟 Spotify".to_string()
+    .await;
+    if let Err(e) = res {
+        if (e.contains("404") || e.contains("NO_ACTIVE_DEVICE"))
+            && crate::spotify_player::is_connected()
+            && crate::spotify_player::play_tracks_direct(uris, pos)
+        {
+            return Ok(());
+        }
+        return Err(if e.contains("404") || e.contains("NO_ACTIVE_DEVICE") {
+            "找不到線上 Spotify 裝置，請在右上角裝置選單啟動內建「Nyx (PC)」或開啟其他裝置的 Spotify"
+                .to_string()
         } else {
             e
-        }
-    })?;
+        });
+    }
     Ok(())
 }
 
@@ -1065,13 +1078,22 @@ pub async fn play_collection(
         .as_ref()
         .map(|d| vec![("device_id", d.clone())])
         .unwrap_or_default();
-    api_req(
+    let res = api_req(
         Method::PUT,
         "/v1/me/player/play",
         &q,
-        Some(json!({ "context_uri": uri })),
+        Some(json!({ "context_uri": uri.clone() })),
     )
-    .await?;
+    .await;
+    if let Err(e) = res {
+        if (e.contains("404") || e.contains("NO_ACTIVE_DEVICE"))
+            && crate::spotify_player::is_connected()
+            && crate::spotify_player::play_context_direct(uri, 0)
+        {
+            return Ok(());
+        }
+        return Err(e);
+    }
     Ok(())
 }
 

@@ -20,6 +20,10 @@ percent-encoding = "2.3"
 regex = "1"
 windows-numerics = "0.2"
 webview2-com = "0.38"
+librespot-core = { version = "0.8", default-features = false, features = ["native-tls"] }
+librespot-connect = { version = "0.8", default-features = false }
+librespot-playback = { version = "0.8", default-features = false, features = ["rodio-backend"] }
+librespot-oauth = "0.8"
 
 [dependencies.windows]
 version = "0.61"
