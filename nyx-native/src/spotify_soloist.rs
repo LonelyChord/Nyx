@@ -138,6 +138,93 @@ impl LiveAnchor {
 }
 
 static LIVE_PLAYBACK: Lazy<Mutex<LiveAnchor>> = Lazy::new(|| Mutex::new(LiveAnchor::new()));
+static PREFERRED_QUALITY: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new("lossless".to_string()));
+
+pub fn set_preferred_quality(quality: &str) {
+    let norm = match quality {
+        "very-high" | "high" | "normal" => quality,
+        _ => "lossless",
+    };
+    if let Ok(mut g) = PREFERRED_QUALITY.lock() {
+        *g = norm.to_string();
+    }
+    let _ = write_audio_quality_prefs(norm);
+}
+
+pub fn get_preferred_quality() -> String {
+    PREFERRED_QUALITY
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "lossless".to_string())
+}
+
+pub fn quality_short_label(quality: &str) -> &'static str {
+    match quality {
+        "very-high" => "320k",
+        "high" => "160k",
+        "normal" => "96k",
+        _ => "無損",
+    }
+}
+
+pub fn quality_enum_code(quality: &str) -> u8 {
+    match quality {
+        "very-high" => 4,
+        "high" => 3,
+        "normal" => 2,
+        _ => 5,
+    }
+}
+
+/// Update Spotify Soloist's per-user `prefs` bitrate keys (`5`=Lossless FLAC, `4`=320k, `3`=160k, `2`=96k).
+pub fn write_audio_quality_prefs(quality: &str) -> Result<(), String> {
+    let code = quality_enum_code(quality);
+    let users_dir = data_dir().join("settings").join("Users");
+    let Ok(entries) = fs::read_dir(&users_dir) else {
+        return Ok(());
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let prefs_path = p.join("prefs");
+        let existing = fs::read_to_string(&prefs_path).unwrap_or_default();
+        let mut lines: Vec<String> = Vec::new();
+        let mut saw_non_metered = false;
+        let mut saw_base = false;
+        for line in existing.lines() {
+            if line.starts_with("audio.play_bitrate_non_metered_enumeration=") {
+                lines.push(format!("audio.play_bitrate_non_metered_enumeration={code}"));
+                saw_non_metered = true;
+            } else if line.starts_with("audio.play_bitrate_enumeration=") {
+                lines.push(format!("audio.play_bitrate_enumeration={code}"));
+                saw_base = true;
+            } else {
+                lines.push(line.to_string());
+            }
+        }
+        if !saw_non_metered {
+            lines.push(format!("audio.play_bitrate_non_metered_enumeration={code}"));
+        }
+        if !saw_base {
+            lines.push(format!("audio.play_bitrate_enumeration={code}"));
+        }
+        let mut out = lines.join("\n");
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        fs::write(&prefs_path, out).map_err(|e| format!("寫入 Soloist 音質設定失敗：{e}"))?;
+    }
+    Ok(())
+}
+
+/// Ask Soloist over local loopback WebSocket for a fresh WASAPI playback position snapshot.
+pub fn request_state_sync() {
+    if is_ready() {
+        let _ = send_ws_json(json!({ "type": "get_state" }));
+    }
+}
 
 fn app_data_root() -> PathBuf {
     let base = std::env::var_os("APPDATA")
@@ -232,7 +319,7 @@ pub fn self_device() -> SpotifyDevice {
     SpotifyDevice {
         id: "soloist-local".to_string(),
         name: SOLOIST_DEVICE_NAME.to_string(),
-        device_type: "Soloist · 無損".to_string(),
+        device_type: format!("Soloist · {}", quality_short_label(&get_preferred_quality())),
         is_active: is_ready(),
         volume_percent: vol_pct,
     }
@@ -400,6 +487,7 @@ async fn run_soloist_lifecycle(
 
         let ddir = data_dir();
         let cdir = cache_dir();
+        let _ = write_audio_quality_prefs(&get_preferred_quality());
         let port_file = ddir.join("ws.port");
         let addr_file = ddir.join("ws.addr");
         let _ = fs::remove_file(&port_file);
@@ -565,6 +653,30 @@ async fn run_soloist_lifecycle(
                     }
                 });
 
+                // Lightweight local loopback clock-sync heartbeat while playing so lyrics stay
+                // locked to the WASAPI audio buffer across network buffering or device latency.
+                let hb_tx = tx.clone();
+                let heartbeat = tokio::spawn(async move {
+                    let mut iv = tokio::time::interval(Duration::from_secs(4));
+                    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    iv.tick().await;
+                    loop {
+                        iv.tick().await;
+                        let is_playing = LIVE_PLAYBACK
+                            .lock()
+                            .map(|g| g.snap.playing)
+                            .unwrap_or(false);
+                        if is_playing {
+                            if hb_tx
+                                .send(json!({ "type": "get_state" }).to_string())
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+
                 while let Some(frame) = ws_read.next().await {
                     let Ok(msg) = frame else {
                         break;
@@ -578,6 +690,7 @@ async fn run_soloist_lifecycle(
                     }
                 }
 
+                heartbeat.abort();
                 writer.abort();
                 if let Ok(mut g) = STATE.lock() {
                     if g.gen == gen {
@@ -823,7 +936,7 @@ fn handle_ws_event(
                 st.snap.device = Some(SpotifyDevice {
                     id: "soloist-local".to_string(),
                     name: SOLOIST_DEVICE_NAME.to_string(),
-                    device_type: "Soloist · 無損".to_string(),
+                    device_type: format!("Soloist · {}", quality_short_label(&get_preferred_quality())),
                     is_active: true,
                     volume_percent: (st.snap.volume * 100.0).round() as u32,
                 });
@@ -867,7 +980,7 @@ fn handle_ws_event(
                         st.snap.device = Some(SpotifyDevice {
                             id: "soloist-local".to_string(),
                             name: SOLOIST_DEVICE_NAME.to_string(),
-                            device_type: "Soloist · 無損".to_string(),
+                            device_type: format!("Soloist · {}", quality_short_label(&get_preferred_quality())),
                             is_active: true,
                             volume_percent: (st.snap.volume * 100.0).round() as u32,
                         });
@@ -881,23 +994,43 @@ fn handle_ws_event(
         }
         "playback_changed" => {
             if let Some(status) = v.get("status").and_then(Value::as_str) {
+                let playing = status == "playing";
                 let snap = {
                     let Ok(mut st) = LIVE_PLAYBACK.lock() else {
                         return;
                     };
-                    let cur_sec = st.current_pos_sec();
-                    let playing = status == "playing";
                     st.snap.playing = playing;
                     if status == "playing" || status == "paused" || status == "buffering" {
                         st.snap.active = true;
                     }
-                    st.anchor_pos_sec = cur_sec;
-                    st.anchor_at = Instant::now();
-                    st.anchor_speed = if playing { 1.0 } else { 0.0 };
-                    st.snap.position_sec = cur_sec;
+                    if let Some(pos_ms) = v
+                        .pointer("/position/position_ms")
+                        .or_else(|| v.get("position_ms"))
+                        .and_then(Value::as_f64)
+                    {
+                        let ts = v
+                            .pointer("/position/timestamp_ms")
+                            .or_else(|| v.get("timestamp_ms"))
+                            .and_then(Value::as_f64);
+                        let spd = v
+                            .pointer("/position/speed")
+                            .or_else(|| v.get("speed"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(if playing { 1.0 } else { 0.0 });
+                        st.set_anchor(pos_ms, ts, spd);
+                    } else {
+                        let cur_sec = st.current_pos_sec();
+                        st.anchor_pos_sec = cur_sec;
+                        st.anchor_at = Instant::now();
+                        st.anchor_speed = if playing { 1.0 } else { 0.0 };
+                        st.snap.position_sec = cur_sec;
+                    }
                     st.snapshot()
                 };
                 on_playback(snap);
+                if playing {
+                    let _ = send_ws_json(json!({ "type": "get_state" }));
+                }
             }
         }
         "position_sync" => {

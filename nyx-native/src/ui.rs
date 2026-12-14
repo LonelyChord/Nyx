@@ -110,6 +110,9 @@ pub enum UiAction {
     SetEnglishFont(String),
     SetAnimSpeed(f32),
     SetAudioQuality(String),
+    SetSpotifyAudioQuality(String),
+    ToggleSettingsApple,
+    ToggleSettingsSpotify,
     ToggleSoundCheck,
     ToggleCloseToTray,
     ApplyProfile,
@@ -797,12 +800,14 @@ fn render_topbar(
                 state.sp_engine_status,
                 EmbeddedPlayerStatus::Authorizing | EmbeddedPlayerStatus::Connecting
             );
-            let dev_name = if soloist_ready {
-                "Nyx (PC) · 無損"
+            let sp_q_short =
+                spotify_soloist::quality_short_label(&state.settings.spotify_audio_quality);
+            let dev_name: String = if soloist_ready {
+                format!("Nyx (PC) · {sp_q_short}")
             } else if soloist_pair {
-                "待配對 Nyx (PC)"
+                "待配對 Nyx (PC)".to_string()
             } else if soloist_busy {
-                "啟動 Soloist…"
+                "啟動 Soloist…".to_string()
             } else {
                 state
                     .spotify_active_device
@@ -816,6 +821,7 @@ fn render_topbar(
                     } else {
                         "選擇播放裝置"
                     })
+                    .to_string()
             };
             let pill_txt = format!("{dev_name} ▾");
             let pw = (pill_txt.chars().count() as f32 * 7.6 + 34.0).clamp(112.0, 224.0);
@@ -3090,493 +3096,109 @@ fn render_settings_view(
     frame.push_hit(apply_r, UiAction::ApplyProfile, true);
     y += 126.0;
 
-    // Apple Music Account card (On-demand ephemeral WebView2 login + manual token fallback)
+    // ---- Expandable Card 1: Apple Music Settings (Account + Apple Music Streaming Quality) ----
     let am_authed = am_api::is_authorized();
     let am_auth = am_api::get_auth_snapshot();
-    let am_card_h = if !am_authed && state.apple_manual_token_open {
-        154.0f32
+    let am_q_short = match state.settings.audio_quality.as_str() {
+        "aac" => "AAC 256k",
+        "lossless" => "無損 ALAC",
+        "atmos" => "空間音訊",
+        _ => "高解析無損",
+    };
+    let am_open = state.settings_am_expanded;
+    let am_header_h = 52.0f32;
+    let am_account_h = if !am_authed && state.apple_manual_token_open {
+        118.0f32
     } else {
-        106.0f32
+        66.0f32
+    };
+    let am_quality_h = 68.0f32;
+    let am_card_h = if am_open {
+        am_header_h + am_account_h + am_quality_h
+    } else {
+        am_header_h
     };
     let am_r = RectF::new(x0, y, cw, am_card_h);
     gpu.fill_squircle(am_r, 16.0, pal.card_bg);
     gpu.stroke_squircle(
         am_r,
         16.0,
-        if am_authed {
-            color_rgba(APPLE_RED, 0.34 * pal.alpha)
+        if am_authed || am_open {
+            color_rgba(APPLE_RED, if am_open { 0.42 } else { 0.26 } * pal.alpha)
         } else {
             pal.border_subtle
         },
         1.0,
     );
+    // Clickable Accordion Header
+    let am_hdr = RectF::new(am_r.x, am_r.y, cw, am_header_h);
     gpu.fill_squircle(
-        RectF::new(am_r.x + 18.0, am_r.y + 21.0, 8.0, 8.0),
+        RectF::new(am_hdr.x + 18.0, am_hdr.y + 22.0, 8.0, 8.0),
         4.0,
         color_rgba(APPLE_RED, pal.alpha),
     );
     gpu.draw_text(
-        "Apple Music 帳戶（按需官方登入視窗 · 0 常駐 WebView2）",
-        RectF::new(am_r.x + 32.0, am_r.y + 14.0, cw - 50.0, 22.0),
-        13.5,
-        600,
+        "Apple Music 設定",
+        RectF::new(am_hdr.x + 34.0, am_hdr.y + 14.0, 220.0, 24.0),
+        14.0,
+        700,
         color_rgba(if pal.is_light { 0xbe123c } else { 0xfda4af }, pal.alpha),
         false,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         false,
     );
-    if am_authed {
-        let sf = am_auth.storefront.to_ascii_uppercase();
-        let who = if am_auth.user_name.is_empty() {
-            format!("Apple Music（地區：{sf}）")
+    let am_summary = if am_authed {
+        let who_short = if am_auth.user_name.is_empty() {
+            "已登入".to_string()
         } else {
-            format!("{}（地區：{sf}）", am_auth.user_name)
+            am_auth.user_name.clone()
         };
-        gpu.draw_text(
-            &format!("已登入：{who}"),
-            RectF::new(am_r.x + 18.0, am_r.y + 44.0, cw - 270.0, 22.0),
-            13.5,
-            600,
-            pal.text_primary,
-            false,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
-        );
-        gpu.draw_text(
-            "憑證已驗證；切換帳號將開啟一次性登入視窗並在完成後自動關閉",
-            RectF::new(am_r.x + 18.0, am_r.y + 68.0, cw - 270.0, 18.0),
-            12.0,
-            400,
-            pal.text_muted,
-            false,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
-        );
-        let b_out = RectF::new(am_r.right() - 82.0, am_r.y + 48.0, 64.0, 34.0);
-        let b_sw = RectF::new(b_out.x - 102.0, am_r.y + 48.0, 94.0, 34.0);
-        gpu.fill_squircle(b_sw, 9.0, pal.input_bg);
-        gpu.stroke_squircle(b_sw, 9.0, pal.border_bright, 1.0);
-        gpu.draw_text(
-            if state.apple_auth_in_progress { "登入中…" } else { "切換帳號" },
-            b_sw,
-            12.5,
-            600,
-            pal.text_primary,
-            false,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-        );
-        frame.push_hit(b_sw, UiAction::StartAppleLogin(true), true);
-
-        gpu.fill_squircle(b_out, 9.0, color_rgba(RED_ERR, 0.16 * pal.alpha));
-        gpu.stroke_squircle(b_out, 9.0, color_rgba(RED_ERR, 0.45 * pal.alpha), 1.0);
-        gpu.draw_text(
-            "登出",
-            b_out,
-            12.5,
-            600,
-            color_rgba(RED_ERR, pal.alpha),
-            false,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-        );
-        frame.push_hit(b_out, UiAction::LogoutApple, true);
+        format!("{who_short} · {am_q_short}")
     } else {
-        gpu.draw_text(
-            "尚未登入 Apple Music 帳戶",
-            RectF::new(am_r.x + 18.0, am_r.y + 44.0, cw - 290.0, 22.0),
-            13.5,
-            600,
-            pal.text_primary,
-            false,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
-        );
-        gpu.draw_text(
-            "登入後自動同步個人歌單、喜愛歌曲與高解析無損串流",
-            RectF::new(am_r.x + 18.0, am_r.y + 68.0, cw - 290.0, 18.0),
-            12.0,
-            400,
-            pal.text_muted,
-            false,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
-        );
-        let b_login = RectF::new(am_r.right() - 146.0, am_r.y + 48.0, 128.0, 34.0);
-        let b_man = RectF::new(b_login.x - 94.0, am_r.y + 48.0, 86.0, 34.0);
-        gpu.fill_squircle(b_man, 9.0, pal.input_bg);
-        gpu.stroke_squircle(b_man, 9.0, pal.border_subtle, 1.0);
-        gpu.draw_text(
-            "手動 Token",
-            b_man,
-            12.0,
-            600,
-            pal.text_secondary,
-            false,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-        );
-        frame.push_hit(b_man, UiAction::ToggleAppleManualToken, true);
-
-        gpu.fill_squircle(b_login, 9.0, color_rgba(APPLE_RED, pal.alpha));
-        gpu.draw_text(
-            if state.apple_auth_in_progress { "登入視窗開啟中…" } else { "登入 Apple Music" },
-            b_login,
-            12.5,
-            700,
-            color_rgba(0xffffff, pal.alpha),
-            false,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-        );
-        frame.push_hit(b_login, UiAction::StartAppleLogin(false), true);
-
-        if state.apple_manual_token_open {
-            let in_r = RectF::new(am_r.x + 18.0, am_r.y + 100.0, cw - 126.0, 36.0);
-            let ok_r = RectF::new(in_r.right() + 8.0, am_r.y + 100.0, 82.0, 36.0);
-            let foc = state.focused_input == InputField::AppleToken;
-            gpu.fill_squircle(in_r, 9.0, pal.input_bg);
-            gpu.stroke_squircle(
-                in_r,
-                9.0,
-                if foc { color_rgba(APPLE_RED, pal.alpha) } else { pal.border_subtle },
-                if foc { 1.4 } else { 1.0 },
-            );
-            let text_r = in_r.inset(10.0, 0.0);
-            let val = &state.apple_token_input;
-            let sel_id = fnv1a64("input:settings_apple_tok", 1, 0);
-            if foc && state.input_all_selected && !val.is_empty() {
-                let hl = color_rgba(APPLE_RED, if pal.is_light { 0.25 } else { 0.42 });
-                gpu.draw_text_selection_highlight(
-                    val,
-                    text_r,
-                    12.5,
-                    400,
-                    false,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    0,
-                    val.encode_utf16().count(),
-                    hl,
-                );
-            }
-            let disp = if val.is_empty() {
-                if foc { "" } else { "貼上 media-user-token 或 Cookie…" }
-            } else {
-                val.as_str()
-            };
-            gpu.draw_text(
-                disp,
-                text_r,
-                12.5,
-                400,
-                if val.is_empty() { pal.text_muted } else { pal.text_primary },
-                false,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                false,
-            );
-            if foc && !state.input_all_selected {
-                gpu.draw_text_caret(
-                    val,
-                    text_r,
-                    12.5,
-                    400,
-                    false,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    val.encode_utf16().count(),
-                    color_rgba(APPLE_RED, pal.alpha),
-                );
-            }
-            frame.push_hit(in_r, UiAction::FocusInput(InputField::AppleToken), true);
-            frame.push_selectable(
-                sel_id,
-                text_r,
-                val,
-                12.5,
-                400,
-                false,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                true,
-            );
-
-            gpu.fill_squircle(ok_r, 9.0, color_rgba(APPLE_RED, pal.alpha));
-            gpu.draw_text(
-                "驗證",
-                ok_r,
-                12.5,
-                700,
-                color_rgba(0xffffff, pal.alpha),
-                false,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                false,
-            );
-            frame.push_hit(ok_r, UiAction::SubmitAppleManualToken, true);
-        }
-    }
-    y += am_card_h + 18.0;
-
-    // Spotify Dual-Platform Native Account (librespot SpClient) + Official Soloist Lossless Engine card
-    let sp_authed = spotify_api::is_authorized();
-    let sp_auth = spotify_api::get_auth_snapshot();
-    let soloist_has_key = spotify_soloist::has_api_key();
-    let show_soloist_input = !soloist_has_key || state.soloist_key_edit_open;
-    let sp_card_h = if sp_authed { 172.0f32 } else { 114.0f32 };
-    let sp_r = RectF::new(x0, y, cw, sp_card_h);
-    gpu.fill_squircle(sp_r, 16.0, pal.card_bg);
-    gpu.stroke_squircle(
-        sp_r,
-        16.0,
-        if sp_authed {
-            color_rgba(SPOTIFY_GREEN, 0.36 * pal.alpha)
-        } else {
-            pal.border_subtle
-        },
-        1.0,
-    );
-    gpu.fill_squircle(
-        RectF::new(sp_r.x + 18.0, sp_r.y + 21.0, 8.0, 8.0),
-        4.0,
-        color_rgba(SPOTIFY_GREEN, pal.alpha),
+        format!("未登入 · {am_q_short}")
+    };
+    gpu.draw_text(
+        &am_summary,
+        RectF::new(am_hdr.right() - 280.0, am_hdr.y + 15.0, 236.0, 22.0),
+        12.0,
+        500,
+        pal.text_muted,
+        false,
+        DWRITE_TEXT_ALIGNMENT_TRAILING,
+        false,
     );
     gpu.draw_text(
-        "Spotify 雙平台整合（原生曲庫 · Spotify Soloist 無損音訊引擎）",
-        RectF::new(sp_r.x + 32.0, sp_r.y + 14.0, cw - 50.0, 22.0),
-        13.5,
+        if am_open { "▾" } else { "▸" },
+        RectF::new(am_hdr.right() - 38.0, am_hdr.y + 14.0, 24.0, 24.0),
+        14.0,
         600,
-        color_rgba(if pal.is_light { 0x0d5c2b } else { 0x6ee7b7 }, pal.alpha),
+        pal.text_secondary,
         false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
         false,
     );
-    if sp_authed {
-        let who = if !sp_auth.user_name.is_empty() {
-            format!("{} (Premium)", sp_auth.user_name)
-        } else if let EmbeddedPlayerStatus::Connected(ref u) = state.sp_engine_status {
-            u.clone()
-        } else {
-            "Spotify 使用者".to_string()
-        };
-        let (eng_dot, eng_txt) = match &state.sp_engine_status {
-            EmbeddedPlayerStatus::Connected(_) => (
-                color_rgba(SPOTIFY_GREEN, pal.alpha),
-                "曲庫連線：已就緒（個人化首頁、搜尋、專輯與歌單同步）".to_string(),
-            ),
-            EmbeddedPlayerStatus::Authorizing | EmbeddedPlayerStatus::Connecting => (
-                color_rgba(0xf59e0b, pal.alpha),
-                "曲庫連線：正在連線至 Spotify 伺服器…".to_string(),
-            ),
-            EmbeddedPlayerStatus::Error(e) => (
-                color_rgba(RED_ERR, pal.alpha),
-                format!("曲庫連線錯誤：{e}"),
-            ),
-            EmbeddedPlayerStatus::Disconnected => (
-                pal.text_muted,
-                "曲庫連線：未連線".to_string(),
-            ),
-        };
-        gpu.draw_text(
-            &format!("已登入：{who}"),
-            RectF::new(sp_r.x + 18.0, sp_r.y + 44.0, cw - 120.0, 22.0),
-            13.5,
-            600,
-            pal.text_primary,
-            false,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
-        );
-        gpu.fill_squircle(
-            RectF::new(sp_r.x + 18.0, sp_r.y + 73.0, 7.0, 7.0),
-            3.5,
-            eng_dot,
-        );
-        gpu.draw_text(
-            &eng_txt,
-            RectF::new(sp_r.x + 31.0, sp_r.y + 67.0, cw - 140.0, 20.0),
-            11.8,
-            400,
-            pal.text_muted,
-            false,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
-        );
-        let b_out = RectF::new(sp_r.right() - 82.0, sp_r.y + 48.0, 64.0, 32.0);
-        gpu.fill_squircle(b_out, 9.0, color_rgba(RED_ERR, 0.16 * pal.alpha));
-        gpu.stroke_squircle(b_out, 9.0, color_rgba(RED_ERR, 0.45 * pal.alpha), 1.0);
-        gpu.draw_text(
-            "登出",
-            b_out,
-            12.0,
-            600,
-            color_rgba(RED_ERR, pal.alpha),
-            false,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-        );
-        frame.push_hit(b_out, UiAction::LogoutSpotify, true);
+    frame.push_hit(am_hdr, UiAction::ToggleSettingsApple, true);
 
-        // Divider + Spotify Soloist official lossless engine row
+    if am_open {
+        let mut ay = am_r.y + am_header_h;
         gpu.fill_squircle(
-            RectF::new(sp_r.x + 18.0, sp_r.y + 98.0, cw - 36.0, 1.0),
+            RectF::new(am_r.x + 18.0, ay, cw - 36.0, 1.0),
             0.5,
             pal.border_subtle,
         );
-        if show_soloist_input {
-            gpu.draw_text(
-                "官方無損出聲引擎（Spotify Soloist · 零瀏覽器、支援 24-bit FLAC）：",
-                RectF::new(sp_r.x + 18.0, sp_r.y + 106.0, cw - 36.0, 18.0),
-                11.5,
-                600,
-                pal.text_secondary,
-                false,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                false,
-            );
-            let key_w = (cw - 252.0).max(150.0);
-            let key_r = RectF::new(sp_r.x + 18.0, sp_r.y + 128.0, key_w, 32.0);
-            let get_r = RectF::new(key_r.right() + 8.0, sp_r.y + 128.0, 86.0, 32.0);
-            let go_r = RectF::new(get_r.right() + 8.0, sp_r.y + 128.0, 114.0, 32.0);
+        ay += 12.0;
 
-            let foc = state.focused_input == InputField::SpotifyClientId;
-            gpu.fill_squircle(key_r, 9.0, pal.input_bg);
-            gpu.stroke_squircle(
-                key_r,
-                9.0,
-                if foc { color_rgba(SPOTIFY_GREEN, pal.alpha) } else { pal.border_subtle },
-                if foc { 1.4 } else { 1.0 },
-            );
-            let text_r = key_r.inset(10.0, 0.0);
-            let val = &state.spotify_client_id_input;
-            let sel_id = fnv1a64("input:soloist_api_key", 1, 0);
-            if foc && state.input_all_selected && !val.is_empty() {
-                let hl = color_rgba(SPOTIFY_GREEN, if pal.is_light { 0.28 } else { 0.42 });
-                gpu.draw_text_selection_highlight(
-                    val,
-                    text_r,
-                    12.0,
-                    400,
-                    false,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    0,
-                    val.encode_utf16().count(),
-                    hl,
-                );
-            }
-            let disp = if val.is_empty() {
-                if foc { "" } else { "貼上 Spotify Soloist API Key…" }
+        if am_authed {
+            let sf = am_auth.storefront.to_ascii_uppercase();
+            let who = if am_auth.user_name.is_empty() {
+                format!("Apple Music（地區：{sf}）")
             } else {
-                val.as_str()
+                format!("{}（地區：{sf}）", am_auth.user_name)
             };
             gpu.draw_text(
-                disp,
-                text_r,
-                12.0,
-                400,
-                if val.is_empty() { pal.text_muted } else { pal.text_primary },
-                false,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                false,
-            );
-            if foc && !state.input_all_selected {
-                gpu.draw_text_caret(
-                    val,
-                    text_r,
-                    12.0,
-                    400,
-                    false,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    val.encode_utf16().count(),
-                    color_rgba(SPOTIFY_GREEN, pal.alpha),
-                );
-            }
-            frame.push_hit(key_r, UiAction::FocusInput(InputField::SpotifyClientId), true);
-            frame.push_selectable(
-                sel_id,
-                text_r,
-                val,
-                12.0,
-                400,
-                false,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                true,
-            );
-
-            gpu.fill_squircle(get_r, 9.0, pal.input_bg);
-            gpu.stroke_squircle(get_r, 9.0, pal.border_subtle, 1.0);
-            gpu.draw_text(
-                "取得 Key",
-                get_r,
-                11.8,
-                600,
-                pal.text_secondary,
-                false,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                false,
-            );
-            frame.push_hit(
-                get_r,
-                UiAction::OpenExternalUrl(spotify_soloist::SOLOIST_DASHBOARD_URL.to_string()),
-                true,
-            );
-
-            gpu.fill_squircle(go_r, 9.0, color_rgba(SPOTIFY_GREEN, pal.alpha));
-            gpu.draw_text(
-                "啟用無損引擎",
-                go_r,
-                12.0,
-                700,
-                color_rgba(0x08170d, pal.alpha),
-                false,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                false,
-            );
-            frame.push_hit(go_r, UiAction::StartSoloist, true);
-        } else {
-            let (s_dot, s_title, s_sub, s_running) = match &state.soloist_status {
-                SoloistStatus::Ready => (
-                    color_rgba(SPOTIFY_GREEN, pal.alpha),
-                    "Soloist 無損引擎「Nyx (PC)」已連線".to_string(),
-                    "官方 WASAPI 直出 · 支援 24-bit/44.1kHz 無損音質".to_string(),
-                    true,
-                ),
-                SoloistStatus::WaitingPair => (
-                    color_rgba(0xf59e0b, pal.alpha),
-                    "Soloist 已啟動 · 等待一次性裝置配對".to_string(),
-                    "請打開手機或網頁 Spotify，在裝置列表點選「Nyx (PC)」即可完成配對".to_string(),
-                    true,
-                ),
-                SoloistStatus::Downloading => (
-                    color_rgba(0xf59e0b, pal.alpha),
-                    "正在下載官方 Spotify Soloist 引擎…".to_string(),
-                    "自動從 Spotify CDN 下載並解壓至本機".to_string(),
-                    true,
-                ),
-                SoloistStatus::Starting => (
-                    color_rgba(0xf59e0b, pal.alpha),
-                    "正在啟動 Soloist 音訊引擎…".to_string(),
-                    "建立本地 WebSocket 連線中".to_string(),
-                    true,
-                ),
-                SoloistStatus::Error(e) => (
-                    color_rgba(RED_ERR, pal.alpha),
-                    "Soloist 引擎啟動失敗".to_string(),
-                    e.clone(),
-                    false,
-                ),
-                SoloistStatus::Stopped | SoloistStatus::NotConfigured => (
-                    pal.text_muted,
-                    "Soloist 無損引擎已暫停".to_string(),
-                    "點右側「啟動 Soloist」即可背景直出無損音訊".to_string(),
-                    false,
-                ),
-            };
-            gpu.fill_squircle(
-                RectF::new(sp_r.x + 18.0, sp_r.y + 119.0, 7.0, 7.0),
-                3.5,
-                s_dot,
-            );
-            gpu.draw_text(
-                &s_title,
-                RectF::new(sp_r.x + 31.0, sp_r.y + 111.0, cw - 240.0, 20.0),
-                12.5,
+                &format!("已登入：{who}"),
+                RectF::new(am_r.x + 18.0, ay, cw - 270.0, 22.0),
+                13.5,
                 600,
                 pal.text_primary,
                 false,
@@ -3584,65 +3206,187 @@ fn render_settings_view(
                 false,
             );
             gpu.draw_text(
-                &s_sub,
-                RectF::new(sp_r.x + 31.0, sp_r.y + 135.0, cw - 240.0, 18.0),
-                11.3,
+                "按需官方登入視窗 · 0 常駐 WebView2",
+                RectF::new(am_r.x + 18.0, ay + 22.0, cw - 270.0, 18.0),
+                12.0,
                 400,
                 pal.text_muted,
                 false,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 false,
             );
-            let b_act = RectF::new(sp_r.right() - 116.0, sp_r.y + 118.0, 98.0, 32.0);
-            let b_key = RectF::new(b_act.x - 84.0, sp_r.y + 118.0, 76.0, 32.0);
-            gpu.fill_squircle(b_key, 9.0, pal.input_bg);
-            gpu.stroke_squircle(b_key, 9.0, pal.border_subtle, 1.0);
+            let b_out = RectF::new(am_r.right() - 82.0, ay + 4.0, 64.0, 32.0);
+            let b_sw = RectF::new(b_out.x - 102.0, ay + 4.0, 94.0, 32.0);
+            gpu.fill_squircle(b_sw, 9.0, pal.input_bg);
+            gpu.stroke_squircle(b_sw, 9.0, pal.border_bright, 1.0);
             gpu.draw_text(
-                "更換 Key",
-                b_key,
-                11.5,
+                if state.apple_auth_in_progress { "登入中…" } else { "切換帳號" },
+                b_sw,
+                12.5,
+                600,
+                pal.text_primary,
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            );
+            frame.push_hit(b_sw, UiAction::StartAppleLogin(true), true);
+
+            gpu.fill_squircle(b_out, 9.0, color_rgba(RED_ERR, 0.16 * pal.alpha));
+            gpu.stroke_squircle(b_out, 9.0, color_rgba(RED_ERR, 0.45 * pal.alpha), 1.0);
+            gpu.draw_text(
+                "登出",
+                b_out,
+                12.5,
+                600,
+                color_rgba(RED_ERR, pal.alpha),
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            );
+            frame.push_hit(b_out, UiAction::LogoutApple, true);
+        } else {
+            gpu.draw_text(
+                "尚未登入 Apple Music 帳戶",
+                RectF::new(am_r.x + 18.0, ay, cw - 290.0, 22.0),
+                13.5,
+                600,
+                pal.text_primary,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            gpu.draw_text(
+                "登入後自動同步個人歌單、喜愛歌曲與高解析無損串流",
+                RectF::new(am_r.x + 18.0, ay + 22.0, cw - 290.0, 18.0),
+                12.0,
+                400,
+                pal.text_muted,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            let b_login = RectF::new(am_r.right() - 146.0, ay + 4.0, 128.0, 32.0);
+            let b_man = RectF::new(b_login.x - 94.0, ay + 4.0, 86.0, 32.0);
+            gpu.fill_squircle(b_man, 9.0, pal.input_bg);
+            gpu.stroke_squircle(b_man, 9.0, pal.border_subtle, 1.0);
+            gpu.draw_text(
+                "手動 Token",
+                b_man,
+                12.0,
                 600,
                 pal.text_secondary,
                 false,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 false,
             );
-            frame.push_hit(b_key, UiAction::ToggleSoloistKeyEdit, true);
+            frame.push_hit(b_man, UiAction::ToggleAppleManualToken, true);
 
-            if s_running {
-                gpu.fill_squircle(b_act, 9.0, pal.input_bg);
-                gpu.stroke_squircle(b_act, 9.0, pal.border_bright, 1.0);
+            gpu.fill_squircle(b_login, 9.0, color_rgba(APPLE_RED, pal.alpha));
+            gpu.draw_text(
+                if state.apple_auth_in_progress { "登入視窗開啟中…" } else { "登入 Apple Music" },
+                b_login,
+                12.5,
+                700,
+                color_rgba(0xffffff, pal.alpha),
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            );
+            frame.push_hit(b_login, UiAction::StartAppleLogin(false), true);
+
+            if state.apple_manual_token_open {
+                let in_r = RectF::new(am_r.x + 18.0, ay + 54.0, cw - 126.0, 36.0);
+                let ok_r = RectF::new(in_r.right() + 8.0, ay + 54.0, 82.0, 36.0);
+                let foc = state.focused_input == InputField::AppleToken;
+                gpu.fill_squircle(in_r, 9.0, pal.input_bg);
+                gpu.stroke_squircle(
+                    in_r,
+                    9.0,
+                    if foc { color_rgba(APPLE_RED, pal.alpha) } else { pal.border_subtle },
+                    if foc { 1.4 } else { 1.0 },
+                );
+                let text_r = in_r.inset(10.0, 0.0);
+                let val = &state.apple_token_input;
+                let sel_id = fnv1a64("input:settings_apple_tok", 1, 0);
+                if foc && state.input_all_selected && !val.is_empty() {
+                    let hl = color_rgba(APPLE_RED, if pal.is_light { 0.25 } else { 0.42 });
+                    gpu.draw_text_selection_highlight(
+                        val,
+                        text_r,
+                        12.5,
+                        400,
+                        false,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        0,
+                        val.encode_utf16().count(),
+                        hl,
+                    );
+                }
+                let disp = if val.is_empty() {
+                    if foc { "" } else { "貼上 media-user-token 或 Cookie…" }
+                } else {
+                    val.as_str()
+                };
                 gpu.draw_text(
-                    "停止引擎",
-                    b_act,
-                    12.0,
-                    600,
-                    pal.text_primary,
+                    disp,
+                    text_r,
+                    12.5,
+                    400,
+                    if val.is_empty() { pal.text_muted } else { pal.text_primary },
                     false,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
                     false,
                 );
-                frame.push_hit(b_act, UiAction::StopSoloist, true);
-            } else {
-                gpu.fill_squircle(b_act, 9.0, color_rgba(SPOTIFY_GREEN, 0.22 * pal.alpha));
-                gpu.stroke_squircle(b_act, 9.0, color_rgba(SPOTIFY_GREEN, 0.65 * pal.alpha), 1.0);
+                if foc && !state.input_all_selected {
+                    gpu.draw_text_caret(
+                        val,
+                        text_r,
+                        12.5,
+                        400,
+                        false,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        val.encode_utf16().count(),
+                        color_rgba(APPLE_RED, pal.alpha),
+                    );
+                }
+                frame.push_hit(in_r, UiAction::FocusInput(InputField::AppleToken), true);
+                frame.push_selectable(
+                    sel_id,
+                    text_r,
+                    val,
+                    12.5,
+                    400,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                );
+
+                gpu.fill_squircle(ok_r, 9.0, color_rgba(APPLE_RED, pal.alpha));
                 gpu.draw_text(
-                    "啟動 Soloist",
-                    b_act,
-                    12.0,
+                    "驗證",
+                    ok_r,
+                    12.5,
                     700,
-                    color_rgba(if pal.is_light { 0x0d5c2b } else { 0x86efac }, pal.alpha),
+                    color_rgba(0xffffff, pal.alpha),
                     false,
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     false,
                 );
-                frame.push_hit(b_act, UiAction::StartSoloist, true);
+                frame.push_hit(ok_r, UiAction::SubmitAppleManualToken, true);
             }
         }
-    } else {
+
+        // Apple Music Streaming Quality row
+        let aqy = am_r.y + am_header_h + am_account_h;
+        gpu.fill_squircle(
+            RectF::new(am_r.x + 18.0, aqy, cw - 36.0, 1.0),
+            0.5,
+            pal.border_subtle,
+        );
+        let qrow_y = aqy + 13.0;
         gpu.draw_text(
-            "尚未登入 Spotify 帳戶",
-            RectF::new(sp_r.x + 18.0, sp_r.y + 46.0, cw - 190.0, 22.0),
+            "Apple Music 串流音質",
+            RectF::new(am_r.x + 18.0, qrow_y, 240.0, 20.0),
             13.5,
             600,
             pal.text_primary,
@@ -3651,32 +3395,552 @@ fn render_settings_view(
             false,
         );
         gpu.draw_text(
-            "無需開發者 Dashboard 或 Client ID，一鍵登入即可直接在 Nyx 播放 320kbps 音訊",
-            RectF::new(sp_r.x + 18.0, sp_r.y + 70.0, cw - 190.0, 20.0),
-            12.0,
+            "選擇無損 ALAC、高解析無損、空間音訊或省流量 AAC",
+            RectF::new(am_r.x + 18.0, qrow_y + 21.0, 320.0, 18.0),
+            11.8,
             400,
             pal.text_muted,
             false,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             false,
         );
-        let go_r = RectF::new(sp_r.right() - 146.0, sp_r.y + 50.0, 128.0, 34.0);
-        let busy = matches!(
-            state.sp_engine_status,
-            EmbeddedPlayerStatus::Authorizing | EmbeddedPlayerStatus::Connecting
+        let am_q_opts = [
+            ("hi-res", "高解析無損", 78.0f32),
+            ("lossless", "無損", 52.0f32),
+            ("atmos", "空間音訊", 68.0f32),
+            ("aac", "高品質 AAC", 78.0f32),
+        ];
+        let mut aqx = am_r.right() - 18.0;
+        for &(qid, lbl, bw) in am_q_opts.iter().rev() {
+            aqx -= bw;
+            let r = RectF::new(aqx, qrow_y + 4.0, bw, 32.0);
+            let active = state.settings.audio_quality == qid;
+            gpu.fill_squircle(
+                r,
+                9.0,
+                if active {
+                    color_rgba(APPLE_RED, if pal.is_light { 0.16 } else { 0.24 } * pal.alpha)
+                } else {
+                    pal.input_bg
+                },
+            );
+            gpu.stroke_squircle(
+                r,
+                9.0,
+                if active {
+                    color_rgba(APPLE_RED, 0.85 * pal.alpha)
+                } else {
+                    pal.border_subtle
+                },
+                1.2,
+            );
+            gpu.draw_text(
+                lbl,
+                r,
+                12.0,
+                600,
+                if active { pal.text_primary } else { pal.text_secondary },
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            );
+            frame.push_hit(r, UiAction::SetAudioQuality(qid.to_string()), true);
+            aqx -= 6.0;
+        }
+    }
+    y += am_card_h + 14.0;
+
+    // ---- Expandable Card 2: Spotify Settings (Account + Soloist Engine + Spotify Streaming Quality) ----
+    let sp_authed = spotify_api::is_authorized();
+    let sp_auth = spotify_api::get_auth_snapshot();
+    let soloist_has_key = spotify_soloist::has_api_key();
+    let show_soloist_input = !soloist_has_key || state.soloist_key_edit_open;
+    let sp_q_short = spotify_soloist::quality_short_label(&state.settings.spotify_audio_quality);
+    let sp_open = state.settings_sp_expanded;
+    let sp_header_h = 52.0f32;
+    let sp_body_h = if sp_authed { 132.0f32 } else { 66.0f32 };
+    let sp_quality_h = 68.0f32;
+    let sp_card_h = if sp_open {
+        sp_header_h + sp_body_h + sp_quality_h
+    } else {
+        sp_header_h
+    };
+    let sp_r = RectF::new(x0, y, cw, sp_card_h);
+    gpu.fill_squircle(sp_r, 16.0, pal.card_bg);
+    gpu.stroke_squircle(
+        sp_r,
+        16.0,
+        if sp_authed || sp_open {
+            color_rgba(SPOTIFY_GREEN, if sp_open { 0.44 } else { 0.28 } * pal.alpha)
+        } else {
+            pal.border_subtle
+        },
+        1.0,
+    );
+    // Clickable Accordion Header
+    let sp_hdr = RectF::new(sp_r.x, sp_r.y, cw, sp_header_h);
+    gpu.fill_squircle(
+        RectF::new(sp_hdr.x + 18.0, sp_hdr.y + 22.0, 8.0, 8.0),
+        4.0,
+        color_rgba(SPOTIFY_GREEN, pal.alpha),
+    );
+    gpu.draw_text(
+        "Spotify 設定",
+        RectF::new(sp_hdr.x + 34.0, sp_hdr.y + 14.0, 220.0, 24.0),
+        14.0,
+        700,
+        color_rgba(if pal.is_light { 0x0d5c2b } else { 0x6ee7b7 }, pal.alpha),
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    let sp_summary = if sp_authed {
+        let eng_tag = match &state.soloist_status {
+            SoloistStatus::Ready => format!("Nyx (PC) · {sp_q_short}"),
+            SoloistStatus::WaitingPair => "待配對 Nyx (PC)".to_string(),
+            SoloistStatus::Downloading | SoloistStatus::Starting => "Soloist 啟動中…".to_string(),
+            _ => format!("已登入 · {sp_q_short}"),
+        };
+        if !sp_auth.user_name.is_empty() {
+            format!("{} · {eng_tag}", sp_auth.user_name)
+        } else {
+            eng_tag
+        }
+    } else {
+        format!("未登入 · {sp_q_short}")
+    };
+    gpu.draw_text(
+        &sp_summary,
+        RectF::new(sp_hdr.right() - 320.0, sp_hdr.y + 15.0, 276.0, 22.0),
+        12.0,
+        500,
+        pal.text_muted,
+        false,
+        DWRITE_TEXT_ALIGNMENT_TRAILING,
+        false,
+    );
+    gpu.draw_text(
+        if sp_open { "▾" } else { "▸" },
+        RectF::new(sp_hdr.right() - 38.0, sp_hdr.y + 14.0, 24.0, 24.0),
+        14.0,
+        600,
+        pal.text_secondary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        false,
+    );
+    frame.push_hit(sp_hdr, UiAction::ToggleSettingsSpotify, true);
+
+    if sp_open {
+        let sy = sp_r.y + sp_header_h;
+        gpu.fill_squircle(
+            RectF::new(sp_r.x + 18.0, sy, cw - 36.0, 1.0),
+            0.5,
+            pal.border_subtle,
         );
-        gpu.fill_squircle(go_r, 9.0, color_rgba(SPOTIFY_GREEN, pal.alpha));
+        if sp_authed {
+            let who = if !sp_auth.user_name.is_empty() {
+                format!("{} (Premium)", sp_auth.user_name)
+            } else if let EmbeddedPlayerStatus::Connected(ref u) = state.sp_engine_status {
+                u.clone()
+            } else {
+                "Spotify 使用者".to_string()
+            };
+            let (eng_dot, eng_txt) = match &state.sp_engine_status {
+                EmbeddedPlayerStatus::Connected(_) => (
+                    color_rgba(SPOTIFY_GREEN, pal.alpha),
+                    "曲庫連線：已就緒（個人化首頁、搜尋、專輯與歌單同步）".to_string(),
+                ),
+                EmbeddedPlayerStatus::Authorizing | EmbeddedPlayerStatus::Connecting => (
+                    color_rgba(0xf59e0b, pal.alpha),
+                    "曲庫連線：正在連線至 Spotify 伺服器…".to_string(),
+                ),
+                EmbeddedPlayerStatus::Error(e) => (
+                    color_rgba(RED_ERR, pal.alpha),
+                    format!("曲庫連線錯誤：{e}"),
+                ),
+                EmbeddedPlayerStatus::Disconnected => (
+                    pal.text_muted,
+                    "曲庫連線：未連線".to_string(),
+                ),
+            };
+            gpu.draw_text(
+                &format!("已登入：{who}"),
+                RectF::new(sp_r.x + 18.0, sy + 12.0, cw - 120.0, 22.0),
+                13.5,
+                600,
+                pal.text_primary,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            gpu.fill_squircle(
+                RectF::new(sp_r.x + 18.0, sy + 41.0, 7.0, 7.0),
+                3.5,
+                eng_dot,
+            );
+            gpu.draw_text(
+                &eng_txt,
+                RectF::new(sp_r.x + 31.0, sy + 35.0, cw - 140.0, 20.0),
+                11.8,
+                400,
+                pal.text_muted,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            let b_out = RectF::new(sp_r.right() - 82.0, sy + 16.0, 64.0, 32.0);
+            gpu.fill_squircle(b_out, 9.0, color_rgba(RED_ERR, 0.16 * pal.alpha));
+            gpu.stroke_squircle(b_out, 9.0, color_rgba(RED_ERR, 0.45 * pal.alpha), 1.0);
+            gpu.draw_text(
+                "登出",
+                b_out,
+                12.0,
+                600,
+                color_rgba(RED_ERR, pal.alpha),
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            );
+            frame.push_hit(b_out, UiAction::LogoutSpotify, true);
+
+            // Divider + Spotify Soloist official lossless engine row
+            gpu.fill_squircle(
+                RectF::new(sp_r.x + 18.0, sy + 64.0, cw - 36.0, 1.0),
+                0.5,
+                pal.border_subtle,
+            );
+            if show_soloist_input {
+                gpu.draw_text(
+                    "官方無損出聲引擎（Spotify Soloist · 零瀏覽器、支援 24-bit FLAC）：",
+                    RectF::new(sp_r.x + 18.0, sy + 72.0, cw - 36.0, 18.0),
+                    11.5,
+                    600,
+                    pal.text_secondary,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                );
+                let key_w = (cw - 252.0).max(150.0);
+                let key_r = RectF::new(sp_r.x + 18.0, sy + 94.0, key_w, 32.0);
+                let get_r = RectF::new(key_r.right() + 8.0, sy + 94.0, 86.0, 32.0);
+                let go_r = RectF::new(get_r.right() + 8.0, sy + 94.0, 114.0, 32.0);
+
+                let foc = state.focused_input == InputField::SpotifyClientId;
+                gpu.fill_squircle(key_r, 9.0, pal.input_bg);
+                gpu.stroke_squircle(
+                    key_r,
+                    9.0,
+                    if foc { color_rgba(SPOTIFY_GREEN, pal.alpha) } else { pal.border_subtle },
+                    if foc { 1.4 } else { 1.0 },
+                );
+                let text_r = key_r.inset(10.0, 0.0);
+                let val = &state.spotify_client_id_input;
+                let sel_id = fnv1a64("input:soloist_api_key", 1, 0);
+                if foc && state.input_all_selected && !val.is_empty() {
+                    let hl = color_rgba(SPOTIFY_GREEN, if pal.is_light { 0.28 } else { 0.42 });
+                    gpu.draw_text_selection_highlight(
+                        val,
+                        text_r,
+                        12.0,
+                        400,
+                        false,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        0,
+                        val.encode_utf16().count(),
+                        hl,
+                    );
+                }
+                let disp = if val.is_empty() {
+                    if foc { "" } else { "貼上 Spotify Soloist API Key…" }
+                } else {
+                    val.as_str()
+                };
+                gpu.draw_text(
+                    disp,
+                    text_r,
+                    12.0,
+                    400,
+                    if val.is_empty() { pal.text_muted } else { pal.text_primary },
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                );
+                if foc && !state.input_all_selected {
+                    gpu.draw_text_caret(
+                        val,
+                        text_r,
+                        12.0,
+                        400,
+                        false,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        val.encode_utf16().count(),
+                        color_rgba(SPOTIFY_GREEN, pal.alpha),
+                    );
+                }
+                frame.push_hit(key_r, UiAction::FocusInput(InputField::SpotifyClientId), true);
+                frame.push_selectable(
+                    sel_id,
+                    text_r,
+                    val,
+                    12.0,
+                    400,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                );
+
+                gpu.fill_squircle(get_r, 9.0, pal.input_bg);
+                gpu.stroke_squircle(get_r, 9.0, pal.border_subtle, 1.0);
+                gpu.draw_text(
+                    "取得 Key",
+                    get_r,
+                    11.8,
+                    600,
+                    pal.text_secondary,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                );
+                frame.push_hit(
+                    get_r,
+                    UiAction::OpenExternalUrl(spotify_soloist::SOLOIST_DASHBOARD_URL.to_string()),
+                    true,
+                );
+
+                gpu.fill_squircle(go_r, 9.0, color_rgba(SPOTIFY_GREEN, pal.alpha));
+                gpu.draw_text(
+                    "啟用無損引擎",
+                    go_r,
+                    12.0,
+                    700,
+                    color_rgba(0x08170d, pal.alpha),
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                );
+                frame.push_hit(go_r, UiAction::StartSoloist, true);
+            } else {
+                let (s_dot, s_title, s_sub, s_running) = match &state.soloist_status {
+                    SoloistStatus::Ready => (
+                        color_rgba(SPOTIFY_GREEN, pal.alpha),
+                        format!("Soloist 音訊引擎「Nyx (PC)」已連線（{sp_q_short}）"),
+                        "官方 WASAPI 直出 · 支援最高 24-bit/44.1kHz 無損音質".to_string(),
+                        true,
+                    ),
+                    SoloistStatus::WaitingPair => (
+                        color_rgba(0xf59e0b, pal.alpha),
+                        "Soloist 已啟動 · 等待一次性裝置配對".to_string(),
+                        "請打開手機或網頁 Spotify，在裝置列表點選「Nyx (PC)」即可完成配對".to_string(),
+                        true,
+                    ),
+                    SoloistStatus::Downloading => (
+                        color_rgba(0xf59e0b, pal.alpha),
+                        "正在下載官方 Spotify Soloist 引擎…".to_string(),
+                        "自動從 Spotify CDN 下載並解壓至本機".to_string(),
+                        true,
+                    ),
+                    SoloistStatus::Starting => (
+                        color_rgba(0xf59e0b, pal.alpha),
+                        "正在啟動 Soloist 音訊引擎…".to_string(),
+                        "建立本地 WebSocket 連線中".to_string(),
+                        true,
+                    ),
+                    SoloistStatus::Error(e) => (
+                        color_rgba(RED_ERR, pal.alpha),
+                        "Soloist 引擎啟動失敗".to_string(),
+                        e.clone(),
+                        false,
+                    ),
+                    SoloistStatus::Stopped | SoloistStatus::NotConfigured => (
+                        pal.text_muted,
+                        "Soloist 音訊引擎已暫停".to_string(),
+                        "點右側「啟動 Soloist」即可背景直出音訊".to_string(),
+                        false,
+                    ),
+                };
+                gpu.fill_squircle(
+                    RectF::new(sp_r.x + 18.0, sy + 85.0, 7.0, 7.0),
+                    3.5,
+                    s_dot,
+                );
+                gpu.draw_text(
+                    &s_title,
+                    RectF::new(sp_r.x + 31.0, sy + 77.0, cw - 240.0, 20.0),
+                    12.5,
+                    600,
+                    pal.text_primary,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                );
+                gpu.draw_text(
+                    &s_sub,
+                    RectF::new(sp_r.x + 31.0, sy + 101.0, cw - 240.0, 18.0),
+                    11.3,
+                    400,
+                    pal.text_muted,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                );
+                let b_act = RectF::new(sp_r.right() - 116.0, sy + 84.0, 98.0, 32.0);
+                let b_key = RectF::new(b_act.x - 84.0, sy + 84.0, 76.0, 32.0);
+                gpu.fill_squircle(b_key, 9.0, pal.input_bg);
+                gpu.stroke_squircle(b_key, 9.0, pal.border_subtle, 1.0);
+                gpu.draw_text(
+                    "更換 Key",
+                    b_key,
+                    11.5,
+                    600,
+                    pal.text_secondary,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                );
+                frame.push_hit(b_key, UiAction::ToggleSoloistKeyEdit, true);
+
+                if s_running {
+                    gpu.fill_squircle(b_act, 9.0, pal.input_bg);
+                    gpu.stroke_squircle(b_act, 9.0, pal.border_bright, 1.0);
+                    gpu.draw_text(
+                        "停止引擎",
+                        b_act,
+                        12.0,
+                        600,
+                        pal.text_primary,
+                        false,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        false,
+                    );
+                    frame.push_hit(b_act, UiAction::StopSoloist, true);
+                } else {
+                    gpu.fill_squircle(b_act, 9.0, color_rgba(SPOTIFY_GREEN, 0.22 * pal.alpha));
+                    gpu.stroke_squircle(b_act, 9.0, color_rgba(SPOTIFY_GREEN, 0.65 * pal.alpha), 1.0);
+                    gpu.draw_text(
+                        "啟動 Soloist",
+                        b_act,
+                        12.0,
+                        700,
+                        color_rgba(if pal.is_light { 0x0d5c2b } else { 0x86efac }, pal.alpha),
+                        false,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        false,
+                    );
+                    frame.push_hit(b_act, UiAction::StartSoloist, true);
+                }
+            }
+        } else {
+            gpu.draw_text(
+                "尚未登入 Spotify 帳戶",
+                RectF::new(sp_r.x + 18.0, sy + 12.0, cw - 190.0, 22.0),
+                13.5,
+                600,
+                pal.text_primary,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            gpu.draw_text(
+                "無需建立 Web API App，登入後搭配官方 Soloist 引擎即可無損直出",
+                RectF::new(sp_r.x + 18.0, sy + 36.0, cw - 190.0, 18.0),
+                12.0,
+                400,
+                pal.text_muted,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            let go_r = RectF::new(sp_r.right() - 146.0, sy + 16.0, 128.0, 34.0);
+            let busy = matches!(
+                state.sp_engine_status,
+                EmbeddedPlayerStatus::Authorizing | EmbeddedPlayerStatus::Connecting
+            );
+            gpu.fill_squircle(go_r, 9.0, color_rgba(SPOTIFY_GREEN, pal.alpha));
+            gpu.draw_text(
+                if busy { "授權連線中…" } else { "登入 Spotify" },
+                go_r,
+                12.5,
+                700,
+                color_rgba(0x08170d, pal.alpha),
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            );
+            frame.push_hit(go_r, UiAction::StartSpotifyLogin, true);
+        }
+
+        // Spotify Streaming Quality row
+        let sqy = sp_r.y + sp_header_h + sp_body_h;
+        gpu.fill_squircle(
+            RectF::new(sp_r.x + 18.0, sqy, cw - 36.0, 1.0),
+            0.5,
+            pal.border_subtle,
+        );
+        let qrow_y = sqy + 13.0;
         gpu.draw_text(
-            if busy { "授權連線中…" } else { "登入 Spotify" },
-            go_r,
-            12.5,
-            700,
-            color_rgba(0x08170d, pal.alpha),
+            "Spotify 串流音質",
+            RectF::new(sp_r.x + 18.0, qrow_y, 240.0, 20.0),
+            13.5,
+            600,
+            pal.text_primary,
             false,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
             false,
         );
-        frame.push_hit(go_r, UiAction::StartSpotifyLogin, true);
+        gpu.draw_text(
+            "套用至 Soloist 引擎（切換後自動重啟引擎即時生效）",
+            RectF::new(sp_r.x + 18.0, qrow_y + 21.0, 320.0, 18.0),
+            11.8,
+            400,
+            pal.text_muted,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        let sp_q_opts = [
+            ("lossless", "無損 24-bit", 80.0f32),
+            ("very-high", "極高 320k", 74.0f32),
+            ("high", "高 160k", 64.0f32),
+            ("normal", "標準 96k", 68.0f32),
+        ];
+        let mut sqx = sp_r.right() - 18.0;
+        for &(qid, lbl, bw) in sp_q_opts.iter().rev() {
+            sqx -= bw;
+            let r = RectF::new(sqx, qrow_y + 4.0, bw, 32.0);
+            let active = state.settings.spotify_audio_quality == qid;
+            gpu.fill_squircle(
+                r,
+                9.0,
+                if active {
+                    color_rgba(SPOTIFY_GREEN, if pal.is_light { 0.16 } else { 0.22 } * pal.alpha)
+                } else {
+                    pal.input_bg
+                },
+            );
+            gpu.stroke_squircle(
+                r,
+                9.0,
+                if active {
+                    color_rgba(SPOTIFY_GREEN, 0.85 * pal.alpha)
+                } else {
+                    pal.border_subtle
+                },
+                1.2,
+            );
+            gpu.draw_text(
+                lbl,
+                r,
+                12.0,
+                600,
+                if active { pal.text_primary } else { pal.text_secondary },
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            );
+            frame.push_hit(r, UiAction::SetSpotifyAudioQuality(qid.to_string()), true);
+            sqx -= 6.0;
+        }
     }
     y += sp_card_h + 18.0;
 
@@ -3841,8 +4105,8 @@ fn render_settings_view(
     }
     y += up_card_h + 18.0;
 
-    // Appearance & Motion toggles card
-    let card_r = RectF::new(x0, y, cw, 868.0);
+    // Appearance & Motion toggles card (Nyx App General Settings)
+    let card_r = RectF::new(x0, y, cw, 810.0);
     gpu.fill_squircle(card_r, 16.0, pal.card_bg);
     gpu.stroke_squircle(card_r, 16.0, pal.border_subtle, 1.0);
     let mut ry = card_r.y + 18.0;
@@ -4038,55 +4302,6 @@ fn render_settings_view(
     }
     ry += 58.0;
 
-    // Audio quality selector
-    gpu.draw_text(
-        "串流音質設定",
-        RectF::new(card_r.x + 18.0, ry, 220.0, 22.0),
-        14.0,
-        600,
-        pal.text_primary,
-        false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
-    );
-    gpu.draw_text(
-        "選擇無損 ALAC、高解析無損、空間音訊或省流量 AAC",
-        RectF::new(card_r.x + 18.0, ry + 22.0, 340.0, 18.0),
-        12.0,
-        400,
-        pal.text_muted,
-        false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
-    );
-    let q_opts = [
-        ("hi-res", "高解析無損", 78.0f32),
-        ("lossless", "無損", 52.0f32),
-        ("atmos", "空間音訊", 68.0f32),
-        ("aac", "高品質 AAC", 78.0f32),
-    ];
-    let mut qx = card_r.right() - 18.0;
-    for &(qid, lbl, bw) in q_opts.iter().rev() {
-        qx -= bw;
-        let r = RectF::new(qx, ry + 4.0, bw, 32.0);
-        let active = state.settings.audio_quality == qid;
-        gpu.fill_squircle(r, 9.0, if active { pal.accent_soft } else { pal.input_bg });
-        gpu.stroke_squircle(r, 9.0, if active { pal.accent_ink } else { pal.border_subtle }, 1.2);
-        gpu.draw_text(
-            lbl,
-            r,
-            12.0,
-            600,
-            if active { pal.text_primary } else { pal.text_secondary },
-            false,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-        );
-        frame.push_hit(r, UiAction::SetAudioQuality(qid.to_string()), true);
-        qx -= 6.0;
-    }
-    ry += 58.0;
-
     let toggles = [
         ("音量平衡（Sound Check）", "自動偵測並均衡不同曲目的響度落差，學習後下次開播即時生效", state.settings.sound_check, UiAction::ToggleSoundCheck),
         ("依專輯封面動態取色", "自動強化封面主色並柔和平滑過渡", state.settings.dynamic_accent, UiAction::ToggleDynamicAccent),
@@ -4157,7 +4372,7 @@ fn render_settings_view(
     frame.push_hit(b_dec, UiAction::AdjustLyricsSize(-2.0), true);
     frame.push_hit(b_inc, UiAction::AdjustLyricsSize(2.0), true);
 
-    y + 888.0
+    y + 830.0
 }
 
 // ---- Immersive Lyrics & Queue Overlay (Mainline Nyx Canonical Two-Column Layout) ----
@@ -6682,8 +6897,14 @@ fn render_spotify_device_menu(
                 3.5,
                 color_rgba(SPOTIFY_GREEN, 1.0),
             );
+            let sq = spotify_soloist::quality_short_label(&state.settings.spotify_audio_quality);
+            let sq_detail = if state.settings.spotify_audio_quality == "lossless" {
+                "Soloist 無損運行中 · 24-bit".to_string()
+            } else {
+                format!("Soloist 引擎運行中 · {sq}")
+            };
             gpu.draw_text(
-                "Soloist 無損運行中 · 24-bit",
+                &sq_detail,
                 RectF::new(f_inner.x + 22.0, f_inner.y, f_inner.w - 80.0, f_inner.h),
                 11.5,
                 600,
@@ -7222,6 +7443,13 @@ pub fn handle_action(
             state.save_settings();
         }
         UiAction::SetAudioQuality(q) => state.set_audio_quality(q),
+        UiAction::SetSpotifyAudioQuality(q) => state.set_spotify_audio_quality(q),
+        UiAction::ToggleSettingsApple => {
+            state.settings_am_expanded = !state.settings_am_expanded;
+        }
+        UiAction::ToggleSettingsSpotify => {
+            state.settings_sp_expanded = !state.settings_sp_expanded;
+        }
         UiAction::ToggleSoundCheck => state.toggle_sound_check(),
         UiAction::ToggleCloseToTray => {
             state.settings.close_to_tray = !state.settings.close_to_tray;

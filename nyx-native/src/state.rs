@@ -391,6 +391,8 @@ pub struct AppState {
     pub sp_engine_status: EmbeddedPlayerStatus,
     pub soloist_status: SoloistStatus,
     pub soloist_key_edit_open: bool,
+    pub settings_am_expanded: bool,
+    pub settings_sp_expanded: bool,
     pub last_sp_poll_at: Instant,
     pub apple_token_input: String,
     pub apple_auth_in_progress: bool,
@@ -561,6 +563,7 @@ impl AppState {
         let saved_vol = loaded_settings.volume.clamp(0.0, 1.0);
         am_agent::set_initial_volume(saved_vol);
         am_agent::set_audio_quality(&loaded_settings.audio_quality);
+        spotify_soloist::set_preferred_quality(&loaded_settings.spotify_audio_quality);
         crate::sound_check::set_enabled(loaded_settings.sound_check);
         let mut snap = am_agent::get_snapshot();
         snap.volume = saved_vol;
@@ -598,6 +601,8 @@ impl AppState {
                 SoloistStatus::NotConfigured
             },
             soloist_key_edit_open: false,
+            settings_am_expanded: init_platform == ActivePlatform::AppleMusic,
+            settings_sp_expanded: init_platform == ActivePlatform::Spotify,
             last_sp_poll_at: now - Duration::from_secs(5),
             apple_token_input: String::new(),
             apple_auth_in_progress: false,
@@ -730,7 +735,13 @@ impl AppState {
         }
         let base = self.snap.position_sec;
         let est = if self.snap.playing {
-            base + self.snap_synced_at.elapsed().as_secs_f64().min(1.5)
+            let elapsed = self.snap_synced_at.elapsed().as_secs_f64();
+            if self.active_platform == ActivePlatform::Spotify && spotify_soloist::is_ready() {
+                // Soloist pushes event-driven WS updates + 4s loopback heartbeat; never freeze at 1.5s.
+                base + elapsed
+            } else {
+                base + elapsed.min(1.5)
+            }
         } else {
             base
         };
@@ -1023,21 +1034,28 @@ impl AppState {
                         self.snap.duration_sec = sp.duration_sec;
                         self.snap.shuffle_mode = if sp.shuffle { 1 } else { 0 };
                         self.snap.repeat_mode = sp.repeat_mode;
+                        let sp_q = self.settings.spotify_audio_quality.as_str();
+                        let sp_lossless = spotify_soloist::is_ready() && sp_q == "lossless";
                         self.snap.audio_format = if sp.active {
                             Some(if spotify_soloist::is_ready() {
-                                "Lossless".to_string()
+                                match sp_q {
+                                    "very-high" => "Ogg 320k".to_string(),
+                                    "high" => "Ogg 160k".to_string(),
+                                    "normal" => "Ogg 96k".to_string(),
+                                    _ => "Lossless".to_string(),
+                                }
                             } else {
                                 "Spotify".to_string()
                             })
                         } else {
                             None
                         };
-                        self.snap.bit_depth = if sp.active && spotify_soloist::is_ready() {
+                        self.snap.bit_depth = if sp.active && sp_lossless {
                             Some(24)
                         } else {
                             None
                         };
-                        self.snap.sample_rate = if sp.active && spotify_soloist::is_ready() {
+                        self.snap.sample_rate = if sp.active && sp_lossless {
                             Some(44100)
                         } else {
                             None
@@ -1049,7 +1067,8 @@ impl AppState {
                             let track_changed = prev_id != next_id;
                             let state_changed = prev_playing != sp.playing;
                             let drift = (sp.position_sec - est_pos).abs();
-                            if track_changed || state_changed || !sp.playing || drift > 0.45 {
+                            let drift_thresh = if spotify_soloist::is_ready() { 0.18 } else { 0.45 };
+                            if track_changed || state_changed || !sp.playing || drift > drift_thresh {
                                 self.snap.position_sec = sp.position_sec;
                                 self.snap_synced_at = now;
                                 self.last_agent_pos_sec = sp.position_sec;
@@ -2423,6 +2442,10 @@ impl AppState {
         if !spotify_api::is_authorized() {
             return;
         }
+        if spotify_soloist::is_ready() {
+            spotify_soloist::request_state_sync();
+            return;
+        }
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             if let Ok(pb) = spotify_api::get_playback_state().await {
@@ -3488,10 +3511,41 @@ impl AppState {
         };
         let now = Instant::now();
         self.toast = Some((
-            format!("音質已設為「{label}」（將於下首或重播生效）"),
+            format!("Apple Music 音質已設為「{label}」（將於下首或重播生效）"),
             false,
             now,
             now + Duration::from_secs(3),
+        ));
+    }
+
+    pub fn set_spotify_audio_quality(&mut self, quality: String) {
+        self.settings.spotify_audio_quality = quality.clone();
+        spotify_soloist::set_preferred_quality(&quality);
+        self.save_settings();
+        let label = match quality.as_str() {
+            "very-high" => "極高（Ogg 320 kbps）",
+            "high" => "高（Ogg 160 kbps）",
+            "normal" => "標準（Ogg 96 kbps）",
+            _ => "無損 FLAC（24-bit/44.1kHz）",
+        };
+        let restart = matches!(
+            self.soloist_status,
+            SoloistStatus::Ready | SoloistStatus::Starting | SoloistStatus::WaitingPair
+        );
+        if restart {
+            self.stop_soloist();
+            self.start_soloist();
+        }
+        let now = Instant::now();
+        self.toast = Some((
+            if restart {
+                format!("Spotify 音質已設為「{label}」，正在重啟 Soloist 引擎套用…")
+            } else {
+                format!("Spotify 音質已設為「{label}」")
+            },
+            false,
+            now,
+            now + Duration::from_secs(4),
         ));
     }
 

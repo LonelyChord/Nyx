@@ -39,6 +39,8 @@ pub struct GpuiSettings {
     pub volume: f64,
     #[serde(default = "default_audio_quality")]
     pub audio_quality: String,
+    #[serde(default = "default_spotify_audio_quality")]
+    pub spotify_audio_quality: String,
     #[serde(default)]
     pub sound_check: bool,
     #[serde(default = "default_true")]
@@ -59,6 +61,10 @@ fn default_volume() -> f64 {
 
 fn default_audio_quality() -> String {
     "hi-res".to_string()
+}
+
+fn default_spotify_audio_quality() -> String {
+    "lossless".to_string()
 }
 
 fn default_anim_speed() -> f32 {
@@ -100,6 +106,7 @@ impl Default for GpuiSettings {
             anim_speed: default_anim_speed(),
             volume: default_volume(),
             audio_quality: default_audio_quality(),
+            spotify_audio_quality: default_spotify_audio_quality(),
             sound_check: false,
             close_to_tray: true,
             active_platform: default_platform(),
