@@ -1154,7 +1154,8 @@ pub async fn get_playback_state() -> Result<SpotifyPlaybackState, String> {
 pub async fn get_devices() -> Result<Vec<SpotifyDevice>, String> {
     let mut devs = Vec::new();
     let self_id = spotify_player::device_id();
-    if spotify_soloist::is_running() {
+    let soloist_on = spotify_soloist::is_running();
+    if soloist_on {
         devs.push(spotify_soloist::self_device());
     } else if spotify_player::is_connected() {
         devs.push(spotify_player::self_device());
@@ -1167,17 +1168,20 @@ pub async fn get_devices() -> Result<Vec<SpotifyDevice>, String> {
                 .unwrap_or("");
             if let Some(map) = v.get("devices").and_then(Value::as_object) {
                 for (id, d) in map {
-                    if id == &self_id {
-                        if let Some(first) = devs.first_mut() {
-                            first.is_active = active_id.is_empty() || active_id == id;
-                        }
-                        continue;
-                    }
                     let name = d
                         .get("name")
                         .and_then(Value::as_str)
                         .unwrap_or("Spotify 裝置")
                         .to_string();
+                    if id == &self_id
+                        || (soloist_on && name == spotify_soloist::SOLOIST_DEVICE_NAME)
+                    {
+                        if let Some(first) = devs.first_mut() {
+                            first.id = id.clone();
+                            first.is_active = active_id.is_empty() || active_id == id;
+                        }
+                        continue;
+                    }
                     let dtype = d
                         .get("device_type")
                         .and_then(Value::as_str)

@@ -534,6 +534,41 @@ fn cover_from_visual(vis: Option<&Value>) -> (String, String) {
         return (String::new(), String::new());
     };
     let cov = v.get("cover").unwrap_or(v);
+    if let Some(arr) = cov.as_array() {
+        let find_size = |want: &[&str]| -> String {
+            for sz in want {
+                if let Some(u) = arr.iter().find_map(|entry| {
+                    let s = entry.get("size").and_then(Value::as_str).unwrap_or("");
+                    if s.eq_ignore_ascii_case(sz) {
+                        entry
+                            .get("url")
+                            .or_else(|| entry.get("uri"))
+                            .and_then(Value::as_str)
+                            .map(normalize_img_url)
+                            .filter(|u| !u.is_empty())
+                    } else {
+                        None
+                    }
+                }) {
+                    return u;
+                }
+            }
+            arr.iter()
+                .rev()
+                .find_map(|entry| {
+                    entry
+                        .get("url")
+                        .or_else(|| entry.get("uri"))
+                        .and_then(Value::as_str)
+                        .map(normalize_img_url)
+                        .filter(|u| !u.is_empty())
+                })
+                .unwrap_or_default()
+        };
+        let big = find_size(&["xlarge", "large", "default", "small"]);
+        let sm = find_size(&["small", "default", "large", "xlarge"]);
+        return (big.clone(), if sm.is_empty() { big } else { sm });
+    }
     if let Some(s) = cov.as_str() {
         let u = normalize_img_url(s);
         return (u.clone(), u);
@@ -586,8 +621,10 @@ fn parse_soloist_item(item: &Value) -> Option<AgentTrack> {
         .map(|arr| {
             arr.iter()
                 .filter_map(|c| {
-                    c.pointer("/identity/name")
+                    c.pointer("/entity/decorations/identity/name")
+                        .or_else(|| c.pointer("/entity/identity/name"))
                         .or_else(|| c.pointer("/decorations/identity/name"))
+                        .or_else(|| c.pointer("/identity/name"))
                         .or_else(|| c.get("name"))
                         .and_then(Value::as_str)
                 })
@@ -951,5 +988,24 @@ pub fn shutdown() {
         } else {
             SoloistStatus::NotConfigured
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_soloist_v2_playback_item() {
+        let raw = r#"{"uri":"spotify:track:4U18VEyWj8y6xGcVtgZWT3","entity_type":"track","decorations":{"identity":{"name":"Symbol III : ▽"},"visual_identity":{"cover":[{"url":"https://i.scdn.co/image/small_id","size":"small"},{"url":"https://i.scdn.co/image/large_id","size":"large"},{"url":"https://i.scdn.co/image/xlarge_id","size":"xlarge"}]},"parent":{"entity":{"uri":"spotify:album:2aTNEqQhVHhYVITfUmZ09D","entity_type":"album","decorations":{"identity":{"name":"Symbol III : ▽"}}}},"creators":[{"entity":{"uri":"spotify:artist:5BKIH2Kwc6LbetG04Boai7","entity_type":"artist","decorations":{"identity":{"name":"Ave Mujica"}}}}],"playback":{"duration_ms":256293,"content_ratings":[]}}}"#;
+        let v: Value = serde_json::from_str(raw).unwrap();
+        let tr = parse_soloist_item(&v).expect("should parse track");
+        assert_eq!(tr.id, "4U18VEyWj8y6xGcVtgZWT3");
+        assert_eq!(tr.title, "Symbol III : ▽");
+        assert_eq!(tr.artist, "Ave Mujica");
+        assert_eq!(tr.album, "Symbol III : ▽");
+        assert_eq!(tr.artwork, "https://i.scdn.co/image/xlarge_id");
+        assert_eq!(tr.artwork_small, "https://i.scdn.co/image/small_id");
+        assert_eq!(tr.duration_ms, 256293);
     }
 }
