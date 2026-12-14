@@ -32,7 +32,7 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          if (-not $tag -or $tag -eq "feat/native-d2d-hlsl") { $tag = "native-v0.5.1" }
+          if (-not $tag -or $tag -eq "feat/native-d2d-hlsl") { $tag = "native-v0.6.0" }
           $stage = "dist-native"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "nyx-native/target/release/nyx-native.exe" "$stage/nyx-native.exe"
@@ -53,12 +53,11 @@ jobs:
             純原生 Rust + Win32 + DirectComposition + Direct2D 1.1 + D3D11 HLSL + DirectWrite 打造的超輕量雙平台音樂 Windows 客戶端（免安裝可攜版、待機 0% CPU、0 常駐 WebView2）。
 
             ### 本版更新重點
-            - **Apple Music ↔ Spotify 雙平台 0ms 瞬切**：側邊欄內建雙平台切換器與獨立曲庫快取，整合純 Rust Spotify OAuth 2.0 PKCE 授權與 **Spotify Connect 跨裝置切換彈窗**（播放任一平台自動暫停另一邊）。
-            - **按需一次性 Apple Music 官方登入視窗**：點擊登入／切換帳號才開啟 WebView2 官方登入頁，自動擷取憑證並立即關閉銷毀（另附手動 Token 備用），平時維持 0 WebView2 常駐。
-            - **內建 GitHub Releases 自動檢查與一鍵自我更新**：啟動靜默檢查新版、頂部提示膠囊與設定頁「版本與軟體更新」卡片，支援一鍵下載進度條、安全替換執行檔並自動重啟。
-            - **真毛玻璃液態玻璃彈窗 ＋ Windows 11 壓克力系統匣選單**：右鍵／`•••` 選單與所有浮動彈窗升級為即時背景模糊折射真毛玻璃；系統匣右鍵全面重製為原生 Win11 Acrylic 壓克力彈窗（含曲目資訊與即時快控按鈕）。
-            - **多源逐字歌詞精準對齊與補譯修復**：改用全域時間偏移校正＋嚴格 1 對 1 單調配對，消除相鄰行重複翻譯並自動補全詞源漏譯行（快取升級為 `v2`）。
-            - **單一實例防重複開啟**：重複點擊執行檔自動喚醒並拉至前景（含從系統匣還原），不再重複開啟多個視窗。
+            - **官方 Spotify Soloist v2 無頭無損音訊引擎整合**：免開官方 Spotify 桌面程式、0 常駐 WebView2、極低記憶體占用（約 65 MB），直接以原生 WASAPI 輸出最高 **24-bit/44.1kHz FLAC 無損**（支援 CDN 自動下載與 90 天到期自動續更）。
+            - **完全移除 Spotify Web API / Developer Client ID 設定**：改用純 Rust `librespot SpClient` + Protobuf 原生串接個人化首頁、搜尋、專輯、動態電台／合輯（Daily Mix / Radio）、藝人專頁與個人頭像，登入零門檻。
+            - **設定頁重構為可展開雙平台折疊卡片與獨立串流音質**：將 **Apple Music 設定**（帳戶＋ALAC／高解析無損／空間音訊／AAC）與 **Spotify 設定**（帳戶＋Soloist 引擎＋無損 24-bit／極高 320k／高 160k／標準 96k，真實寫入 Soloist 偏好並自動重啟套用）分區收納，並維持原本的 Nyx 軟體外觀與動效設定。
+            - **Spotify 即時待播清單與 0ms 單調歌詞同步**：全面對齊 Soloist v2 WebSocket 指令集（`skip_next` / `skip_prev` / `get_queue` / `set_repeat_*`），修復播放 1.5 秒後進度與歌詞停滯及待播清單點擊切歌問題，搭配每 4 秒輕量本機校時心跳確保逐字歌詞精準貼合人聲。
+            - **Apple Music ↔ Spotify 雙平台 0ms 瞬切、真毛玻璃彈窗、Win11 壓克力系統匣選單與內建一鍵自動更新**。
 
             ### 使用方式
-            解壓縮後直接執行 `nyx-native.exe` 即可（請保持 `amp_proxy.dll` 與執行檔在同一資料夾；播放 Apple Music 需安裝並登入 Microsoft Store 版 Apple Music）。
+            解壓縮後直接執行 `nyx-native.exe` 即可（請保持 `amp_proxy.dll` 與執行檔在同一資料夾；播放 Apple Music 需安裝並登入 Microsoft Store 版 Apple Music；播放 Spotify 需為 Premium 帳戶並於設定頁貼上 Soloist API Key）。
