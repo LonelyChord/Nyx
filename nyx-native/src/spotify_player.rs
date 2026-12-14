@@ -1,39 +1,42 @@
-// Embedded headless Spotify Connect receiver (librespot 0.8 + Rodio/WASAPI 320kbps Ogg Vorbis).
-// Turns nyx-native.exe itself into a native "Nyx (PC)" Spotify Connect audio output device so
-// Spotify Premium users can stream directly from Nyx without opening the official Spotify client.
+// Embedded native Spotify Connect & Audio Engine (librespot 0.8 + Rodio/WASAPI 320kbps Ogg Vorbis).
+// Single-click OAuth via Spotify's desktop client ID (zero Developer Dashboard, zero Client ID setup),
+// persistent credentials cache, full Spirc playback control, and 0ms real-time PlayerEvent push!
 
 #![allow(dead_code)]
 
+use crate::am_agent::AgentTrack;
+use crate::spotify_api::{SpotifyDevice, SpotifyPlaybackState};
 use librespot_connect::{
-    ConnectConfig, LoadRequest, LoadRequestOptions, PlayingTrack, Spirc,
+    ConnectConfig, LoadContextOptions, LoadRequest, LoadRequestOptions, Options, PlayingTrack,
+    Spirc,
 };
 use librespot_core::authentication::Credentials;
 use librespot_core::cache::Cache;
 use librespot_core::config::{DeviceType, SessionConfig};
 use librespot_core::session::Session;
+use librespot_metadata::audio::{AudioItem, UniqueFields};
 use librespot_oauth::OAuthClientBuilder;
 use librespot_playback::audio_backend;
 use librespot_playback::config::{AudioFormat, Bitrate, PlayerConfig};
 use librespot_playback::mixer::{self, MixerConfig};
-use librespot_playback::player::Player;
+use librespot_playback::player::{Player, PlayerEvent};
 use once_cell::sync::Lazy;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
 pub const EMBEDDED_DEVICE_NAME: &str = "Nyx (PC)";
 
-// Standard librespot desktop OAuth client ID (supports the `streaming` scope without needing
-// a user-registered Developer App for the audio engine itself).
 const LIBRESPOT_CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
 const LIBRESPOT_REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
-const AUDIO_CACHE_LIMIT_BYTES: u64 = 256 * 1024 * 1024; // 256 MB LRU cache
+const AUDIO_CACHE_LIMIT_BYTES: u64 = 256 * 1024 * 1024; // 256 MB LRU audio cache
 
 const OAUTH_SUCCESS_HTML: &str = r#"<!doctype html>
-<html lang="zh-Hant"><head><meta charset="utf-8"><title>Nyx 內建 Spotify 引擎</title>
+<html lang="zh-Hant"><head><meta charset="utf-8"><title>Nyx Spotify 登入成功</title>
 <style>
 body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;
 background:#0b1014;color:#eef2f6;font-family:"Microsoft JhengHei UI","Segoe UI",sans-serif;}
@@ -42,8 +45,8 @@ border-radius:18px;padding:30px 38px;text-align:center;box-shadow:0 20px 60px rg
 h2{margin:0 0 10px;color:#1ed760;font-size:21px;}
 p{margin:0;color:rgba(238,242,246,0.75);font-size:14px;line-height:1.6;}
 </style></head><body><div class="card">
-<h2>Nyx (PC) 內建音訊引擎授權成功</h2>
-<p>已取得 Spotify Premium 串流憑證並儲存於本機。<br>現在可以關閉此分頁並回到 Nyx 直接聆聽。</p>
+<h2>Spotify 登入成功</h2>
+<p>已取得 Spotify Premium 原生串流與曲庫憑證並儲存於本機。<br>現在可以關閉此分頁並回到 Nyx 開始聆聽。</p>
 </div></body></html>"#;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +61,7 @@ pub enum EmbeddedPlayerStatus {
 struct EngineInner {
     gen: u64,
     status: EmbeddedPlayerStatus,
+    session: Option<Session>,
     spirc: Option<Spirc>,
     task: Option<JoinHandle<()>>,
 }
@@ -66,10 +70,14 @@ static ENGINE: Lazy<Mutex<EngineInner>> = Lazy::new(|| {
     Mutex::new(EngineInner {
         gen: 0,
         status: EmbeddedPlayerStatus::Disconnected,
+        session: None,
         spirc: None,
         task: None,
     })
 });
+
+static LIVE_PLAYBACK: Lazy<Mutex<SpotifyPlaybackState>> =
+    Lazy::new(|| Mutex::new(SpotifyPlaybackState::default()));
 
 fn cache_root_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
@@ -86,8 +94,7 @@ fn credentials_file_path() -> PathBuf {
     cache_root_dir().join("credentials.json")
 }
 
-/// Stable 40-char hex device_id so Spotify always recognizes "Nyx (PC)" as the same device
-/// across restarts instead of accumulating ghost devices.
+/// Stable 40-char hex device_id so Spotify always recognizes "Nyx (PC)" as the same device.
 pub fn device_id() -> String {
     let id_path = cache_root_dir().join("device_id");
     if let Ok(existing) = fs::read_to_string(&id_path) {
@@ -124,6 +131,31 @@ pub fn is_connected() -> bool {
     matches!(get_status(), EmbeddedPlayerStatus::Connected(_))
 }
 
+pub fn get_session() -> Option<Session> {
+    ENGINE.lock().ok().and_then(|g| g.session.clone())
+}
+
+pub fn get_live_playback() -> SpotifyPlaybackState {
+    LIVE_PLAYBACK
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+pub fn self_device() -> SpotifyDevice {
+    let vol_pct = LIVE_PLAYBACK
+        .lock()
+        .map(|g| (g.volume.clamp(0.0, 1.0) * 100.0).round() as u32)
+        .unwrap_or(80);
+    SpotifyDevice {
+        id: device_id(),
+        name: EMBEDDED_DEVICE_NAME.to_string(),
+        device_type: "Computer".to_string(),
+        is_active: is_connected(),
+        volume_percent: vol_pct,
+    }
+}
+
 fn update_status(
     gen: u64,
     new_status: EmbeddedPlayerStatus,
@@ -145,15 +177,21 @@ fn update_status(
     applied
 }
 
-/// Start embedded receiver silently if reusable credentials are already cached.
-pub fn start_with_cached_credentials<F>(rt: Handle, normalisation: bool, on_change: F)
-where
+/// Start embedded engine silently if reusable credentials are already cached.
+pub fn start_with_cached_credentials<F, P>(
+    rt: Handle,
+    normalisation: bool,
+    on_change: F,
+    on_playback: P,
+) where
     F: Fn(EmbeddedPlayerStatus) + Send + Sync + 'static,
+    P: Fn(SpotifyPlaybackState) + Send + Sync + 'static,
 {
     if !has_cached_credentials() {
         return;
     }
     let on_change: Arc<dyn Fn(EmbeddedPlayerStatus) + Send + Sync> = Arc::new(on_change);
+    let on_playback: Arc<dyn Fn(SpotifyPlaybackState) + Send + Sync> = Arc::new(on_playback);
     let gen = {
         let Ok(mut g) = ENGINE.lock() else {
             return;
@@ -188,7 +226,7 @@ where
             update_status(gen, EmbeddedPlayerStatus::Disconnected, &on_change);
             return;
         };
-        connect_and_run(gen, creds, cache, normalisation, rt_inner, on_change).await;
+        connect_and_run(gen, creds, cache, normalisation, rt_inner, on_change, on_playback).await;
     });
 
     if let Ok(mut g) = ENGINE.lock() {
@@ -200,18 +238,24 @@ where
     }
 }
 
-/// Launch 1-time browser OAuth (if no cached credentials exist) or reconnect using cache,
-/// then start the headless "Nyx (PC)" Spotify Connect audio engine.
-pub fn authorize_and_start<F>(rt: Handle, normalisation: bool, on_change: F)
-where
+/// One-click Spotify login: opens browser for 1-time OAuth (or reuses cached credentials)
+/// and starts the native "Nyx (PC)" Spotify engine.
+pub fn authorize_and_start<F, P>(
+    rt: Handle,
+    normalisation: bool,
+    on_change: F,
+    on_playback: P,
+) where
     F: Fn(EmbeddedPlayerStatus) + Send + Sync + 'static,
+    P: Fn(SpotifyPlaybackState) + Send + Sync + 'static,
 {
     if has_cached_credentials() {
-        start_with_cached_credentials(rt, normalisation, on_change);
+        start_with_cached_credentials(rt, normalisation, on_change, on_playback);
         return;
     }
 
     let on_change: Arc<dyn Fn(EmbeddedPlayerStatus) + Send + Sync> = Arc::new(on_change);
+    let on_playback: Arc<dyn Fn(SpotifyPlaybackState) + Send + Sync> = Arc::new(on_playback);
     let gen = {
         let Ok(mut g) = ENGINE.lock() else {
             return;
@@ -236,7 +280,6 @@ where
 
     let rt_inner = rt.clone();
     let handle = rt.spawn(async move {
-        // librespot-oauth's callback server uses a blocking TcpListener; run it off Tokio workers.
         let token_res = tokio::task::spawn_blocking(move || {
             let client = OAuthClientBuilder::new(
                 LIBRESPOT_CLIENT_ID,
@@ -250,7 +293,7 @@ where
 
             client
                 .get_access_token()
-                .map_err(|e| format!("Spotify 串流授權失敗或逾時：{}", e))
+                .map_err(|e| format!("Spotify 授權失敗或逾時：{}", e))
         })
         .await;
 
@@ -282,7 +325,7 @@ where
             }
         };
         let creds = Credentials::with_access_token(access_token);
-        connect_and_run(gen, creds, cache, normalisation, rt_inner, on_change).await;
+        connect_and_run(gen, creds, cache, normalisation, rt_inner, on_change, on_playback).await;
     });
 
     if let Ok(mut g) = ENGINE.lock() {
@@ -306,18 +349,69 @@ fn build_cache() -> Result<Cache, String> {
     .map_err(|e| format!("無法初始化 librespot 快取目錄：{}", e))
 }
 
+fn audio_item_to_agent_track(item: &AudioItem) -> AgentTrack {
+    let id = item
+        .track_id
+        .to_id()
+        .unwrap_or_else(|_| item.uri.rsplit(':').next().unwrap_or("").to_string());
+    let (artist, album) = match &item.unique_fields {
+        UniqueFields::Track { artists, album, .. } => {
+            let names = artists
+                .0
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            (names, album.clone())
+        }
+        UniqueFields::Local { artists, album, .. } => (
+            artists.clone().unwrap_or_default(),
+            album.clone().unwrap_or_default(),
+        ),
+        UniqueFields::Episode { show_name, .. } => (show_name.clone(), String::new()),
+    };
+
+    let artwork = item
+        .covers
+        .iter()
+        .max_by_key(|c| c.width)
+        .map(|c| c.url.clone())
+        .unwrap_or_default();
+    let artwork_small = item
+        .covers
+        .iter()
+        .min_by_key(|c| c.width)
+        .map(|c| c.url.clone())
+        .unwrap_or_else(|| artwork.clone());
+
+    AgentTrack {
+        id: id.clone(),
+        catalog_id: id,
+        title: item.name.clone(),
+        artist,
+        album,
+        artwork,
+        artwork_small,
+        bg_color: String::new(),
+        duration_ms: item.duration_ms as u64,
+        kind: "spotify-track".to_string(),
+        audio_traits: vec!["320k".to_string()],
+    }
+}
+
 async fn connect_and_run(
     gen: u64,
     credentials: Credentials,
     cache: Cache,
     normalisation: bool,
-    _rt: Handle,
+    rt: Handle,
     on_change: Arc<dyn Fn(EmbeddedPlayerStatus) + Send + Sync>,
+    on_playback: Arc<dyn Fn(SpotifyPlaybackState) + Send + Sync>,
 ) {
     let mut session_config = SessionConfig::default();
     session_config.device_id = device_id();
 
-    let initial_volume = cache.volume().unwrap_or(52428); // ~80% default volume
+    let initial_volume = cache.volume().unwrap_or(52428); // ~80%
     let session = Session::new(session_config, Some(cache));
 
     let Some(backend) = audio_backend::find(None) else {
@@ -354,8 +448,8 @@ async fn connect_and_run(
     player_config.bitrate = Bitrate::Bitrate320;
     player_config.gapless = true;
     player_config.normalisation = normalisation;
+    player_config.position_update_interval = Some(Duration::from_millis(500));
 
-    // F32 matches Windows WASAPI shared mode natively (and Rodio falls back if needed).
     let audio_format = AudioFormat::F32;
     let player = Player::new(
         player_config,
@@ -363,6 +457,7 @@ async fn connect_and_run(
         mixer.get_soft_volume(),
         move || (backend)(None, audio_format),
     );
+    let mut event_rx = player.get_player_event_channel();
 
     let connect_config = ConnectConfig {
         name: EMBEDDED_DEVICE_NAME.to_string(),
@@ -379,15 +474,14 @@ async fn connect_and_run(
             Err(e) => {
                 let err_str = e.to_string();
                 let friendly = if err_str.to_lowercase().contains("premium") {
-                    "內建 Spotify 串流引擎僅支援 Spotify Premium 會員帳號".to_string()
+                    "Spotify 原生串流引擎僅支援 Spotify Premium 會員帳號".to_string()
                 } else if err_str.to_lowercase().contains("badcredentials")
                     || err_str.to_lowercase().contains("login")
                 {
-                    // Cached credential expired or revoked — remove it so next click re-authorizes cleanly.
                     let _ = fs::remove_file(credentials_file_path());
-                    "Spotify 串流憑證已失效，請再點一次「啟動內建播放器」重新授權".to_string()
+                    "Spotify 憑證已失效，請重新點選「登入 Spotify」".to_string()
                 } else {
-                    format!("內建 Spotify 引擎連線失敗：{}", err_str)
+                    format!("Spotify 連線失敗：{}", err_str)
                 };
                 update_status(gen, EmbeddedPlayerStatus::Error(friendly), &on_change);
                 return;
@@ -397,6 +491,7 @@ async fn connect_and_run(
     let username = session.username();
     let stored = if let Ok(mut g) = ENGINE.lock() {
         if g.gen == gen {
+            g.session = Some(session.clone());
             g.spirc = Some(spirc);
             g.status = EmbeddedPlayerStatus::Connected(username.clone());
             true
@@ -413,13 +508,102 @@ async fn connect_and_run(
         return;
     }
 
+    if let Ok(mut lp) = LIVE_PLAYBACK.lock() {
+        lp.volume = (initial_volume as f64 / 65535.0).clamp(0.0, 1.0);
+        lp.device = Some(SpotifyDevice {
+            id: device_id(),
+            name: EMBEDDED_DEVICE_NAME.to_string(),
+            device_type: "Computer".to_string(),
+            is_active: true,
+            volume_percent: (lp.volume * 100.0).round() as u32,
+        });
+    }
+
+    // Spawn 0ms real-time PlayerEvent listener so Nyx UI updates instantaneously without polling!
+    let ev_task = rt.spawn(async move {
+        while let Some(ev) = event_rx.recv().await {
+            let snap_opt = {
+                let Ok(mut lp) = LIVE_PLAYBACK.lock() else {
+                    continue;
+                };
+                let mut changed = true;
+                match ev {
+                    PlayerEvent::TrackChanged { audio_item } => {
+                        let tr = audio_item_to_agent_track(&audio_item);
+                        lp.duration_sec = tr.duration_ms as f64 / 1000.0;
+                        lp.now_playing = Some(tr);
+                        lp.active = true;
+                        lp.device = Some(SpotifyDevice {
+                            id: device_id(),
+                            name: EMBEDDED_DEVICE_NAME.to_string(),
+                            device_type: "Computer".to_string(),
+                            is_active: true,
+                            volume_percent: (lp.volume * 100.0).round() as u32,
+                        });
+                    }
+                    PlayerEvent::Playing { position_ms, .. } => {
+                        lp.active = true;
+                        lp.playing = true;
+                        lp.position_sec = position_ms as f64 / 1000.0;
+                    }
+                    PlayerEvent::Paused { position_ms, .. } => {
+                        lp.active = true;
+                        lp.playing = false;
+                        lp.position_sec = position_ms as f64 / 1000.0;
+                    }
+                    PlayerEvent::Stopped { .. } => {
+                        lp.playing = false;
+                    }
+                    PlayerEvent::Seeked { position_ms, .. }
+                    | PlayerEvent::PositionCorrection { position_ms, .. }
+                    | PlayerEvent::PositionChanged { position_ms, .. } => {
+                        lp.active = true;
+                        lp.position_sec = position_ms as f64 / 1000.0;
+                    }
+                    PlayerEvent::VolumeChanged { volume } => {
+                        let v = (volume as f64 / 65535.0).clamp(0.0, 1.0);
+                        lp.volume = v;
+                        if let Some(ref mut d) = lp.device {
+                            d.volume_percent = (v * 100.0).round() as u32;
+                        }
+                    }
+                    PlayerEvent::ShuffleChanged { shuffle } => {
+                        lp.shuffle = shuffle;
+                    }
+                    PlayerEvent::RepeatChanged { context, track } => {
+                        lp.repeat_mode = if track {
+                            1
+                        } else if context {
+                            2
+                        } else {
+                            0
+                        };
+                    }
+                    _ => {
+                        changed = false;
+                    }
+                }
+                if changed {
+                    Some(lp.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(snap) = snap_opt {
+                on_playback(snap);
+            }
+        }
+    });
+
     on_change(EmbeddedPlayerStatus::Connected(username));
 
     // Drive Spotify Connect dealer & playback loop until shutdown or remote disconnect.
     spirc_task.await;
+    ev_task.abort();
 
     let should_notify = if let Ok(mut g) = ENGINE.lock() {
         if g.gen == gen {
+            g.session = None;
             g.spirc = None;
             g.task = None;
             g.status = EmbeddedPlayerStatus::Disconnected;
@@ -436,8 +620,7 @@ async fn connect_and_run(
     }
 }
 
-/// Immediately pause the embedded Spotify engine if it is currently active (e.g. when switching
-/// to Apple Music playback).
+/// Immediately pause the embedded Spotify engine if it is currently active.
 pub fn pause_local() {
     if let Ok(g) = ENGINE.lock() {
         if let Some(spirc) = &g.spirc {
@@ -446,58 +629,129 @@ pub fn pause_local() {
     }
 }
 
-/// Immediately activate "Nyx (PC)" and load a list of track URIs directly over Spotify's native
-/// Mercury/Connect protocol (zero delay fallback if Web API hasn't registered the device yet).
-pub fn play_tracks_direct(uris: Vec<String>, offset_idx: usize) -> bool {
+/// Full local Spirc playback control (0ms latency, zero Web API calls).
+pub fn control_local(action: &str, value: Option<f64>) -> Result<(), String> {
+    let g = ENGINE
+        .lock()
+        .map_err(|_| "引擎鎖定失敗".to_string())?;
+    let spirc = g
+        .spirc
+        .as_ref()
+        .ok_or_else(|| "尚未連線至 Spotify，請先登入".to_string())?;
+    let res = match action {
+        "play" => {
+            let _ = spirc.activate();
+            spirc.play()
+        }
+        "pause" => spirc.pause(),
+        "toggle" => spirc.play_pause(),
+        "next" => spirc.next(),
+        "prev" => spirc.prev(),
+        "seek" => {
+            let ms = (value.unwrap_or(0.0).max(0.0) * 1000.0).round() as u32;
+            spirc.set_position_ms(ms)
+        }
+        "volume" => {
+            let v = (value.unwrap_or(0.75).clamp(0.0, 1.0) * 65535.0).round() as u16;
+            spirc.set_volume(v)
+        }
+        "shuffle" => spirc.shuffle(value.unwrap_or(0.0) > 0.5),
+        "repeat" => match value.unwrap_or(0.0).round() as u8 {
+            1 => {
+                let _ = spirc.repeat(false);
+                spirc.repeat_track(true)
+            }
+            2 => {
+                let _ = spirc.repeat_track(false);
+                spirc.repeat(true)
+            }
+            _ => {
+                let _ = spirc.repeat_track(false);
+                spirc.repeat(false)
+            }
+        },
+        _ => Ok(()),
+    };
+    res.map_err(|e| format!("Spotify 播控指令失敗：{e}"))
+}
+
+/// Activate "Nyx (PC)" and load a list of track URIs directly over Spotify's native Spirc protocol.
+pub fn play_tracks_direct(
+    uris: Vec<String>,
+    offset_idx: usize,
+    shuffle: bool,
+) -> Result<(), String> {
     if uris.is_empty() {
-        return false;
+        return Err("沒有可播放的 Spotify 曲目".to_string());
     }
-    if let Ok(g) = ENGINE.lock() {
-        if let Some(spirc) = &g.spirc {
-            let _ = spirc.activate();
-            let req = LoadRequest::from_tracks(
-                uris,
-                LoadRequestOptions {
-                    start_playing: true,
-                    seek_to: 0,
-                    context_options: None,
-                    playing_track: Some(PlayingTrack::Index(offset_idx as u32)),
-                },
-            );
-            return spirc.load(req).is_ok();
-        }
-    }
-    false
+    let g = ENGINE
+        .lock()
+        .map_err(|_| "引擎鎖定失敗".to_string())?;
+    let spirc = g
+        .spirc
+        .as_ref()
+        .ok_or_else(|| "尚未連線至 Spotify，請先登入".to_string())?;
+    let _ = spirc.activate();
+    let idx = offset_idx.min(uris.len().saturating_sub(1)) as u32;
+    let req = LoadRequest::from_tracks(
+        uris,
+        LoadRequestOptions {
+            start_playing: true,
+            seek_to: 0,
+            context_options: Some(LoadContextOptions::Options(Options {
+                shuffle,
+                repeat: false,
+                repeat_track: false,
+            })),
+            playing_track: Some(PlayingTrack::Index(idx)),
+        },
+    );
+    spirc.load(req).map_err(|e| format!("Spotify 載入曲目失敗：{e}"))
 }
 
-/// Directly activate "Nyx (PC)" and load a context URI (album / playlist / artist).
-pub fn play_context_direct(context_uri: String, offset_idx: usize) -> bool {
+/// Activate "Nyx (PC)" and load a context URI (album / playlist / artist) directly via Spirc.
+pub fn play_context_direct(
+    context_uri: String,
+    offset_idx: usize,
+    shuffle: bool,
+) -> Result<(), String> {
     if context_uri.is_empty() {
-        return false;
+        return Err("無效的 Spotify 資源 URI".to_string());
     }
-    if let Ok(g) = ENGINE.lock() {
-        if let Some(spirc) = &g.spirc {
-            let _ = spirc.activate();
-            let req = LoadRequest::from_context_uri(
-                context_uri,
-                LoadRequestOptions {
-                    start_playing: true,
-                    seek_to: 0,
-                    context_options: None,
-                    playing_track: Some(PlayingTrack::Index(offset_idx as u32)),
-                },
-            );
-            return spirc.load(req).is_ok();
-        }
-    }
-    false
+    let g = ENGINE
+        .lock()
+        .map_err(|_| "引擎鎖定失敗".to_string())?;
+    let spirc = g
+        .spirc
+        .as_ref()
+        .ok_or_else(|| "尚未連線至 Spotify，請先登入".to_string())?;
+    let _ = spirc.activate();
+    let req = LoadRequest::from_context_uri(
+        context_uri,
+        LoadRequestOptions {
+            start_playing: true,
+            seek_to: 0,
+            context_options: Some(LoadContextOptions::Options(Options {
+                shuffle,
+                repeat: false,
+                repeat_track: false,
+            })),
+            playing_track: if shuffle {
+                None
+            } else {
+                Some(PlayingTrack::Index(offset_idx as u32))
+            },
+        },
+    );
+    spirc.load(req).map_err(|e| format!("Spotify 載入合輯失敗：{e}"))
 }
 
-/// Gracefully stop the embedded Spotify Connect receiver (keeps cached credentials for next time).
+/// Gracefully stop the embedded Spotify Connect receiver (keeps cached credentials).
 pub fn shutdown() {
     if let Ok(mut g) = ENGINE.lock() {
         g.gen = g.gen.wrapping_add(1);
         g.status = EmbeddedPlayerStatus::Disconnected;
+        g.session = None;
         if let Some(spirc) = g.spirc.take() {
             let _ = spirc.shutdown();
         } else if let Some(task) = g.task.take() {
@@ -506,8 +760,11 @@ pub fn shutdown() {
     }
 }
 
-/// Stop the embedded receiver and clear cached librespot credentials (e.g. on Spotify logout).
+/// Stop the embedded engine and delete cached librespot credentials (full Spotify logout).
 pub fn disconnect_and_clear() {
     shutdown();
+    if let Ok(mut lp) = LIVE_PLAYBACK.lock() {
+        *lp = SpotifyPlaybackState::default();
+    }
     let _ = fs::remove_file(credentials_file_path());
 }

@@ -548,11 +548,7 @@ impl AppState {
         let (tx, rx) = mpsc::channel();
         let loaded_settings = settings::load_settings();
         spotify_api::init_load_auth();
-        let saved_sp_cid = if !loaded_settings.spotify_client_id.trim().is_empty() {
-            loaded_settings.spotify_client_id.clone()
-        } else {
-            spotify_api::get_auth_snapshot().client_id
-        };
+        let saved_sp_cid = String::new();
         let init_platform = if loaded_settings.active_platform == "spotify" {
             ActivePlatform::Spotify
         } else {
@@ -1058,40 +1054,45 @@ impl AppState {
                     let now = Instant::now();
                     match st {
                         EmbeddedPlayerStatus::Authorizing => {
+                            self.spotify_auth_in_progress = true;
                             self.toast = Some((
-                                "已開啟瀏覽器，請完成一次性 Spotify 串流授權…".to_string(),
+                                "已開啟瀏覽器，請完成一次性 Spotify 授權…".to_string(),
                                 false,
                                 now,
                                 now + Duration::from_secs(5),
                             ));
                         }
+                        EmbeddedPlayerStatus::Connecting => {
+                            self.spotify_auth_in_progress = true;
+                        }
                         EmbeddedPlayerStatus::Connected(_) => {
-                            if !matches!(prev, EmbeddedPlayerStatus::Connected(_)) {
-                                self.toast = Some((
-                                    "內建 Spotify 引擎「Nyx (PC)」已連線，可直接出聲播放".to_string(),
-                                    false,
-                                    now,
-                                    now + Duration::from_secs(4),
-                                ));
+                            self.spotify_auth_in_progress = false;
+                            let freshly_connected =
+                                !matches!(prev, EmbeddedPlayerStatus::Connected(_));
+                            if freshly_connected {
+                                self.spotify_cache.loaded = false;
+                                self.spotify_error = None;
+                                let tx = self.tx.clone();
+                                self.rt.spawn(async move {
+                                    let res = spotify_api::refresh_profile_from_session().await;
+                                    let _ = tx.send(UiMsg::SpotifyAuthDone(res));
+                                });
                             }
                             self.refresh_spotify_devices();
-                            let tx = self.tx.clone();
-                            self.rt.spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(1500)).await;
-                                if let Ok(devs) = spotify_api::get_devices().await {
-                                    let _ = tx.send(UiMsg::SpotifyDevicesLoaded(devs));
-                                }
-                            });
+                            if self.active_platform == ActivePlatform::Spotify {
+                                self.poll_spotify_playback_now();
+                            }
                         }
                         EmbeddedPlayerStatus::Error(msg) => {
+                            self.spotify_auth_in_progress = false;
                             self.toast = Some((msg, true, now, now + Duration::from_secs(6)));
                         }
                         EmbeddedPlayerStatus::Disconnected => {
+                            self.spotify_auth_in_progress = false;
                             if matches!(prev, EmbeddedPlayerStatus::Connected(_)) {
                                 self.refresh_spotify_devices();
                             }
                         }
-                        EmbeddedPlayerStatus::Connecting => {}
                     }
                 }
                 UiMsg::DetailLoaded(detail) => {
@@ -2034,35 +2035,7 @@ impl AppState {
     }
 
     pub fn start_spotify_login(&mut self) {
-        if self.spotify_auth_in_progress {
-            return;
-        }
-        let cid = self.spotify_client_id_input.trim().to_string();
-        if cid.len() < 16 {
-            let now = Instant::now();
-            self.toast = Some((
-                "請先輸入有效的 Spotify Client ID".to_string(),
-                true,
-                now,
-                now + Duration::from_secs(4),
-            ));
-            return;
-        }
-        self.settings.spotify_client_id = cid.clone();
-        self.save_settings();
-        self.spotify_auth_in_progress = true;
-        let now = Instant::now();
-        self.toast = Some((
-            "已在瀏覽器開啟 Spotify 登入頁，授權完成後會自動返回 Nyx…".to_string(),
-            false,
-            now,
-            now + Duration::from_secs(5),
-        ));
-        let tx = self.tx.clone();
-        self.rt.spawn(async move {
-            let res = spotify_api::start_oauth_pkce(cid).await;
-            let _ = tx.send(UiMsg::SpotifyAuthDone(res));
-        });
+        self.start_embedded_spotify();
     }
 
     pub fn check_for_updates(&mut self, silent: bool) {
@@ -2210,19 +2183,35 @@ impl AppState {
         if !spotify_player::has_cached_credentials() {
             return;
         }
-        let tx = self.tx.clone();
+        let tx_st = self.tx.clone();
+        let tx_pb = self.tx.clone();
         let norm = self.settings.sound_check;
-        spotify_player::start_with_cached_credentials(self.rt.clone(), norm, move |st| {
-            let _ = tx.send(UiMsg::SpotifyEngineStatus(st));
-        });
+        spotify_player::start_with_cached_credentials(
+            self.rt.clone(),
+            norm,
+            move |st| {
+                let _ = tx_st.send(UiMsg::SpotifyEngineStatus(st));
+            },
+            move |pb| {
+                let _ = tx_pb.send(UiMsg::SpotifyPlaybackLoaded(pb));
+            },
+        );
     }
 
     pub fn start_embedded_spotify(&mut self) {
-        let tx = self.tx.clone();
+        let tx_st = self.tx.clone();
+        let tx_pb = self.tx.clone();
         let norm = self.settings.sound_check;
-        spotify_player::authorize_and_start(self.rt.clone(), norm, move |st| {
-            let _ = tx.send(UiMsg::SpotifyEngineStatus(st));
-        });
+        spotify_player::authorize_and_start(
+            self.rt.clone(),
+            norm,
+            move |st| {
+                let _ = tx_st.send(UiMsg::SpotifyEngineStatus(st));
+            },
+            move |pb| {
+                let _ = tx_pb.send(UiMsg::SpotifyPlaybackLoaded(pb));
+            },
+        );
     }
 
     pub fn stop_embedded_spotify(&mut self) {
@@ -2611,12 +2600,12 @@ impl AppState {
             }
             self.rt.spawn(async move {
                 match spotify_api::fetch_home().await {
-                    Ok((shelves, top_albums, top_songs)) => {
+                    Ok((shelves, top_albums, top_playlists, top_songs)) => {
                         let _ = tx.send(UiMsg::HomeLoaded {
                             platform: ActivePlatform::Spotify,
                             shelves,
                             top_albums,
-                            top_playlists: Vec::new(),
+                            top_playlists,
                             top_songs,
                         });
                     }

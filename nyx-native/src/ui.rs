@@ -1479,7 +1479,7 @@ fn render_main_stage(
                 let detail_msg = state
                     .spotify_error
                     .as_deref()
-                    .unwrap_or("Spotify 未回傳任何歌單或曲目。請確認你的 Spotify Developer App 擁有者為 Premium，且此帳戶已加入 Dashboard 的 User Management 白名單。");
+                    .unwrap_or("Spotify 原生連線尚未就緒或未回傳曲庫。請點選「重新整理」或重新登入 Spotify 帳戶。");
                 gpu.draw_text(
                     detail_msg,
                     RectF::new(cr.x + 24.0, cr.y + 58.0, cr.w - 48.0, 114.0),
@@ -2826,8 +2826,8 @@ fn render_spotify_login_stage(
     stage: RectF,
     frame: &mut UiFrame,
 ) {
-    let cw = (stage.w - 64.0).clamp(360.0, 560.0);
-    let ch = 416.0f32;
+    let cw = (stage.w - 64.0).clamp(360.0, 520.0);
+    let ch = 264.0f32;
     let cx = stage.x + (stage.w - cw) * 0.5;
     let cy = (stage.y + ((stage.h - 110.0 - ch) * 0.45).max(26.0)).max(stage.y + 24.0);
     let card = RectF::new(cx, cy, cw, ch);
@@ -2846,7 +2846,7 @@ fn render_spotify_login_stage(
     let mut y = card.y + 26.0;
 
     // Emerald badge pill
-    let badge = RectF::new(px, y, 212.0, 24.0);
+    let badge = RectF::new(px, y, 224.0, 24.0);
     gpu.fill_squircle(
         badge,
         12.0,
@@ -2858,7 +2858,7 @@ fn render_spotify_login_stage(
         color_rgba(SPOTIFY_GREEN, pal.alpha),
     );
     gpu.draw_text(
-        "Spotify Web API · OAuth PKCE",
+        "Spotify 原生引擎 · librespot 320k",
         RectF::new(badge.x + 22.0, badge.y, badge.w - 28.0, badge.h),
         11.0,
         600,
@@ -2867,11 +2867,11 @@ fn render_spotify_login_stage(
         DWRITE_TEXT_ALIGNMENT_LEADING,
         false,
     );
-    y += 36.0;
+    y += 38.0;
 
     // Title & Subtitle
     gpu.draw_text(
-        "連結你的 Spotify 帳戶",
+        "登入你的 Spotify 帳戶",
         RectF::new(px, y, pw, 30.0),
         22.0,
         700,
@@ -2882,8 +2882,8 @@ fn render_spotify_login_stage(
     );
     y += 34.0;
     gpu.draw_text(
-        "免密碼、免 Client Secret，瀏覽器授權後即可與 Apple Music 0ms 雙平台無縫切換，並透過 Spotify Connect 跨裝置控制播放。",
-        RectF::new(px, y, pw, 40.0),
+        "免開發者設定、免 Client ID，一鍵透過瀏覽器完成一次性授權，即可與 Apple Music 0ms 雙平台切換並直接在 Nyx 內建播放 320kbps 音訊。",
+        RectF::new(px, y, pw, 42.0),
         12.5,
         400,
         pal.text_secondary,
@@ -2891,163 +2891,16 @@ fn render_spotify_login_stage(
         DWRITE_TEXT_ALIGNMENT_LEADING,
         false,
     );
-    y += 50.0;
+    y += 56.0;
 
-    // Step 1 box
-    let s1 = RectF::new(px, y, pw, 94.0);
-    gpu.fill_squircle(s1, 12.0, pal.input_bg);
-    gpu.stroke_squircle(s1, 12.0, pal.border_subtle, 1.0);
-    gpu.draw_text(
-        "1. 前往 Spotify Developer Dashboard 建立 App，於 Redirect URIs 加入：",
-        RectF::new(s1.x + 14.0, s1.y + 12.0, s1.w - 28.0, 20.0),
-        12.0,
-        600,
-        pal.text_primary,
-        false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
+    // Single-click Login CTA Button
+    let busy = matches!(
+        state.sp_engine_status,
+        EmbeddedPlayerStatus::Authorizing | EmbeddedPlayerStatus::Connecting
     );
-    let uri_r = RectF::new(s1.x + 14.0, s1.y + 38.0, (s1.w - 224.0).max(150.0), 34.0);
-    gpu.fill_squircle(
-        uri_r,
-        8.0,
-        color_rgba(if pal.is_light { 0x0f172a } else { 0xffffff }, 0.05 * pal.alpha),
-    );
-    gpu.stroke_squircle(uri_r, 8.0, pal.border_subtle, 0.8);
-    draw_selectable_text(
-        gpu,
-        state,
-        pal,
-        frame,
-        "sp:redirect_uri",
-        spotify_api::REDIRECT_URI,
-        uri_r.inset(10.0, 0.0),
-        11.5,
-        500,
-        pal.text_secondary,
-        false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-    );
-    let copy_r = RectF::new(uri_r.right() + 8.0, s1.y + 38.0, 76.0, 34.0);
-    let dash_r = RectF::new(copy_r.right() + 8.0, s1.y + 38.0, 104.0, 34.0);
-    for (br, lbl, act) in [
-        (copy_r, "複製網址", UiAction::CopyText(spotify_api::REDIRECT_URI.to_string())),
-        (dash_r, "開啟 Dashboard", UiAction::OpenExternalUrl(spotify_api::DASHBOARD_URL.to_string())),
-    ] {
-        let hov = br.contains(state.mouse_x, state.mouse_y);
-        gpu.fill_squircle(br, 8.0, if hov { pal.card_hover } else { pal.card_bg });
-        gpu.stroke_squircle(br, 8.0, pal.border_bright, 1.0);
-        gpu.draw_text(
-            lbl,
-            br,
-            11.5,
-            600,
-            pal.text_primary,
-            false,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-        );
-        frame.push_hit(br, act, true);
-    }
-    y += 108.0;
-
-    // Step 2: Client ID input
-    gpu.draw_text(
-        "2. 貼上你的 App Client ID（32 碼英數字）：",
-        RectF::new(px, y, pw, 20.0),
-        12.5,
-        600,
-        pal.text_primary,
-        false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
-    );
-    y += 26.0;
-    let in_r = RectF::new(px, y, pw, 38.0);
-    let foc = state.focused_input == InputField::SpotifyClientId;
-    gpu.fill_squircle(in_r, 10.0, pal.input_bg);
-    gpu.stroke_squircle(
-        in_r,
-        10.0,
-        if foc { color_rgba(SPOTIFY_GREEN, pal.alpha) } else { pal.border_bright },
-        if foc { 1.5 } else { 1.0 },
-    );
-    let text_r = in_r.inset(12.0, 0.0);
-    let val = &state.spotify_client_id_input;
-    let sel_id = fnv1a64("input:spotify_cid", 1, 0);
-    if foc && state.input_all_selected && !val.is_empty() {
-        let hl = color_rgba(SPOTIFY_GREEN, if pal.is_light { 0.28 } else { 0.42 });
-        gpu.draw_text_selection_highlight(
-            val,
-            text_r,
-            13.0,
-            400,
-            false,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            0,
-            val.encode_utf16().count(),
-            hl,
-        );
-    } else if let Some(ref sel) = state.text_selection {
-        if sel.id == sel_id && sel.anchor != sel.caret && !val.is_empty() {
-            let hl = color_rgba(SPOTIFY_GREEN, if pal.is_light { 0.28 } else { 0.42 });
-            gpu.draw_text_selection_highlight(
-                val,
-                text_r,
-                13.0,
-                400,
-                false,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                sel.anchor,
-                sel.caret,
-                hl,
-            );
-        }
-    }
-    let disp = if val.is_empty() {
-        if foc { "" } else { "例如：a1b2c3d4e5f678901234567890abcdef" }
-    } else {
-        val.as_str()
-    };
-    gpu.draw_text(
-        disp,
-        text_r,
-        13.0,
-        400,
-        if val.is_empty() { pal.text_muted } else { pal.text_primary },
-        false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
-    );
-    if foc && !state.input_all_selected {
-        gpu.draw_text_caret(
-            val,
-            text_r,
-            13.0,
-            400,
-            false,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            val.encode_utf16().count(),
-            color_rgba(SPOTIFY_GREEN, pal.alpha),
-        );
-    }
-    frame.push_hit(in_r, UiAction::FocusInput(InputField::SpotifyClientId), true);
-    frame.push_selectable(
-        sel_id,
-        text_r,
-        val,
-        13.0,
-        400,
-        false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        true,
-    );
-    y += 50.0;
-
-    // Login CTA Button
-    let cta_r = RectF::new(px, y, pw, 42.0);
+    let cta_r = RectF::new(px, y, pw, 44.0);
     let cta_hov = cta_r.contains(state.mouse_x, state.mouse_y);
-    let cta_bg = if state.spotify_auth_in_progress {
+    let cta_bg = if busy {
         color_rgba(SPOTIFY_GREEN, 0.55 * pal.alpha)
     } else if cta_hov {
         color_rgba(0x1ed760, pal.alpha)
@@ -3055,12 +2908,13 @@ fn render_spotify_login_stage(
         color_rgba(SPOTIFY_GREEN, pal.alpha)
     };
     gpu.fill_squircle(cta_r, 12.0, cta_bg);
+    let cta_lbl = match state.sp_engine_status {
+        EmbeddedPlayerStatus::Authorizing => "等待瀏覽器完成 Spotify 授權…",
+        EmbeddedPlayerStatus::Connecting => "正在連線至 Spotify 串流伺服器…",
+        _ => "透過瀏覽器登入 Spotify",
+    };
     gpu.draw_text(
-        if state.spotify_auth_in_progress {
-            "等待瀏覽器完成 Spotify 授權…"
-        } else {
-            "透過瀏覽器登入 Spotify"
-        },
+        cta_lbl,
         cta_r,
         14.0,
         700,
@@ -3070,11 +2924,11 @@ fn render_spotify_login_stage(
         false,
     );
     frame.push_hit(cta_r, UiAction::StartSpotifyLogin, true);
-    y += 52.0;
+    y += 54.0;
 
     gpu.draw_text(
-        "提示：登入後可啟動內建「Nyx (PC)」音訊引擎（librespot），免開官方程式直接播放 320kbps。",
-        RectF::new(px, y, pw, 22.0),
+        "支援 Spotify Premium 會員；憑證安全保存於本機，之後啟動將自動靜默連線。",
+        RectF::new(px, y, pw, 20.0),
         11.0,
         400,
         pal.text_muted,
@@ -3442,10 +3296,10 @@ fn render_settings_view(
     }
     y += am_card_h + 18.0;
 
-    // Spotify Dual-Platform Account & Connect card
+    // Spotify Dual-Platform Native librespot Account & Audio Engine card (Zero Web API / Zero Client ID)
     let sp_authed = spotify_api::is_authorized();
     let sp_auth = spotify_api::get_auth_snapshot();
-    let sp_card_h = 160.0f32;
+    let sp_card_h = 114.0f32;
     let sp_r = RectF::new(x0, y, cw, sp_card_h);
     gpu.fill_squircle(sp_r, 16.0, pal.card_bg);
     gpu.stroke_squircle(
@@ -3464,7 +3318,7 @@ fn render_settings_view(
         color_rgba(SPOTIFY_GREEN, pal.alpha),
     );
     gpu.draw_text(
-        "Spotify 雙平台整合（OAuth PKCE · Spotify Connect）",
+        "Spotify 雙平台整合（librespot 原生直出 · 免開發者設定）",
         RectF::new(sp_r.x + 32.0, sp_r.y + 14.0, cw - 50.0, 22.0),
         13.5,
         600,
@@ -3474,21 +3328,43 @@ fn render_settings_view(
         false,
     );
     if sp_authed {
-        let who = if sp_auth.user_name.is_empty() {
-            "Spotify 使用者".to_string()
-        } else if sp_auth.product.is_empty() {
-            sp_auth.user_name.clone()
+        let who = if !sp_auth.user_name.is_empty() {
+            format!("{} (Premium)", sp_auth.user_name)
+        } else if let EmbeddedPlayerStatus::Connected(ref u) = state.sp_engine_status {
+            u.clone()
         } else {
-            format!("{} ({})", sp_auth.user_name, sp_auth.product)
+            "Spotify 使用者".to_string()
         };
-        let dev_txt = state
-            .spotify_active_device
-            .as_ref()
-            .map(|d| format!("目前裝置：{}", d.name))
-            .unwrap_or_else(|| "尚未偵測到作用中的 Spotify 裝置".to_string());
+        let (eng_dot, eng_txt, eng_running) = match &state.sp_engine_status {
+            EmbeddedPlayerStatus::Connected(_) => (
+                color_rgba(SPOTIFY_GREEN, pal.alpha),
+                "Nyx (PC) 已連線 · 320kbps Ogg Vorbis 直出".to_string(),
+                true,
+            ),
+            EmbeddedPlayerStatus::Authorizing => (
+                color_rgba(0xf59e0b, pal.alpha),
+                "等待瀏覽器完成一次性 Spotify 授權…".to_string(),
+                true,
+            ),
+            EmbeddedPlayerStatus::Connecting => (
+                color_rgba(0xf59e0b, pal.alpha),
+                "正在連線至 Spotify 串流伺服器…".to_string(),
+                true,
+            ),
+            EmbeddedPlayerStatus::Error(e) => (
+                color_rgba(RED_ERR, pal.alpha),
+                format!("連線錯誤：{e}"),
+                false,
+            ),
+            EmbeddedPlayerStatus::Disconnected => (
+                pal.text_muted,
+                "內建音訊引擎已暫停 · 點「重新連線」即可直接出聲".to_string(),
+                false,
+            ),
+        };
         gpu.draw_text(
-            &format!("已連結：{who}"),
-            RectF::new(sp_r.x + 18.0, sp_r.y + 46.0, cw - 290.0, 22.0),
+            &format!("已登入：{who}"),
+            RectF::new(sp_r.x + 18.0, sp_r.y + 46.0, cw - 300.0, 22.0),
             13.5,
             600,
             pal.text_primary,
@@ -3496,9 +3372,14 @@ fn render_settings_view(
             DWRITE_TEXT_ALIGNMENT_LEADING,
             false,
         );
+        gpu.fill_squircle(
+            RectF::new(sp_r.x + 18.0, sp_r.y + 76.0, 7.0, 7.0),
+            3.5,
+            eng_dot,
+        );
         gpu.draw_text(
-            &dev_txt,
-            RectF::new(sp_r.x + 18.0, sp_r.y + 70.0, cw - 290.0, 18.0),
+            &eng_txt,
+            RectF::new(sp_r.x + 31.0, sp_r.y + 70.0, cw - 310.0, 20.0),
             12.0,
             400,
             pal.text_muted,
@@ -3507,21 +3388,36 @@ fn render_settings_view(
             false,
         );
         let b_out = RectF::new(sp_r.right() - 82.0, sp_r.y + 50.0, 64.0, 34.0);
-        let b_dev = RectF::new(b_out.x - 102.0, sp_r.y + 50.0, 94.0, 34.0);
-        gpu.fill_squircle(b_dev, 9.0, pal.input_bg);
-        gpu.stroke_squircle(b_dev, 9.0, pal.border_bright, 1.0);
-        gpu.draw_text(
-            "播放裝置",
-            b_dev,
-            12.5,
-            600,
-            pal.text_primary,
-            false,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-        );
-        frame.push_hit(b_dev, UiAction::ToggleSpotifyDeviceMenu, true);
-
+        let b_eng = RectF::new(b_out.x - 106.0, sp_r.y + 50.0, 98.0, 34.0);
+        if eng_running {
+            gpu.fill_squircle(b_eng, 9.0, pal.input_bg);
+            gpu.stroke_squircle(b_eng, 9.0, pal.border_bright, 1.0);
+            gpu.draw_text(
+                "停止引擎",
+                b_eng,
+                12.0,
+                600,
+                pal.text_primary,
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            );
+            frame.push_hit(b_eng, UiAction::StopEmbeddedSpotify, true);
+        } else {
+            gpu.fill_squircle(b_eng, 9.0, color_rgba(SPOTIFY_GREEN, 0.22 * pal.alpha));
+            gpu.stroke_squircle(b_eng, 9.0, color_rgba(SPOTIFY_GREEN, 0.65 * pal.alpha), 1.0);
+            gpu.draw_text(
+                "重新連線",
+                b_eng,
+                12.0,
+                700,
+                color_rgba(if pal.is_light { 0x0d5c2b } else { 0x86efac }, pal.alpha),
+                false,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            );
+            frame.push_hit(b_eng, UiAction::StartEmbeddedSpotify, true);
+        }
         gpu.fill_squircle(b_out, 9.0, color_rgba(RED_ERR, 0.16 * pal.alpha));
         gpu.stroke_squircle(b_out, 9.0, color_rgba(RED_ERR, 0.45 * pal.alpha), 1.0);
         gpu.draw_text(
@@ -3536,97 +3432,34 @@ fn render_settings_view(
         );
         frame.push_hit(b_out, UiAction::LogoutSpotify, true);
     } else {
-        let cid_w = (cw - 318.0).max(160.0);
-        let cid_r = RectF::new(sp_r.x + 18.0, sp_r.y + 48.0, cid_w, 36.0);
-        let dash_r = RectF::new(cid_r.right() + 8.0, sp_r.y + 48.0, 94.0, 36.0);
-        let copy_r = RectF::new(dash_r.right() + 8.0, sp_r.y + 48.0, 76.0, 36.0);
-        let go_r = RectF::new(copy_r.right() + 8.0, sp_r.y + 48.0, 96.0, 36.0);
-
-        let foc = state.focused_input == InputField::SpotifyClientId;
-        gpu.fill_squircle(cid_r, 9.0, pal.input_bg);
-        gpu.stroke_squircle(
-            cid_r,
-            9.0,
-            if foc { color_rgba(SPOTIFY_GREEN, pal.alpha) } else { pal.border_subtle },
-            if foc { 1.4 } else { 1.0 },
-        );
-        let text_r = cid_r.inset(10.0, 0.0);
-        let val = &state.spotify_client_id_input;
-        let sel_id = fnv1a64("input:settings_spotify_cid", 1, 0);
-        if foc && state.input_all_selected && !val.is_empty() {
-            let hl = color_rgba(SPOTIFY_GREEN, if pal.is_light { 0.28 } else { 0.42 });
-            gpu.draw_text_selection_highlight(
-                val,
-                text_r,
-                12.5,
-                400,
-                false,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                0,
-                val.encode_utf16().count(),
-                hl,
-            );
-        }
-        let disp = if val.is_empty() {
-            if foc { "" } else { "Spotify App Client ID…" }
-        } else {
-            val.as_str()
-        };
         gpu.draw_text(
-            disp,
-            text_r,
-            12.5,
-            400,
-            if val.is_empty() { pal.text_muted } else { pal.text_primary },
+            "尚未登入 Spotify 帳戶",
+            RectF::new(sp_r.x + 18.0, sp_r.y + 46.0, cw - 190.0, 22.0),
+            13.5,
+            600,
+            pal.text_primary,
             false,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             false,
         );
-        if foc && !state.input_all_selected {
-            gpu.draw_text_caret(
-                val,
-                text_r,
-                12.5,
-                400,
-                false,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                val.encode_utf16().count(),
-                color_rgba(SPOTIFY_GREEN, pal.alpha),
-            );
-        }
-        frame.push_hit(cid_r, UiAction::FocusInput(InputField::SpotifyClientId), true);
-        frame.push_selectable(
-            sel_id,
-            text_r,
-            val,
-            12.5,
+        gpu.draw_text(
+            "無需開發者 Dashboard 或 Client ID，一鍵登入即可直接在 Nyx 播放 320kbps 音訊",
+            RectF::new(sp_r.x + 18.0, sp_r.y + 70.0, cw - 190.0, 20.0),
+            12.0,
             400,
+            pal.text_muted,
             false,
             DWRITE_TEXT_ALIGNMENT_LEADING,
-            true,
+            false,
         );
-
-        for (br, lbl, act) in [
-            (dash_r, "Dashboard", UiAction::OpenExternalUrl(spotify_api::DASHBOARD_URL.to_string())),
-            (copy_r, "複製回呼", UiAction::CopyText(spotify_api::REDIRECT_URI.to_string())),
-        ] {
-            gpu.fill_squircle(br, 9.0, pal.input_bg);
-            gpu.stroke_squircle(br, 9.0, pal.border_subtle, 1.0);
-            gpu.draw_text(
-                lbl,
-                br,
-                12.0,
-                600,
-                pal.text_secondary,
-                false,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                false,
-            );
-            frame.push_hit(br, act, true);
-        }
+        let go_r = RectF::new(sp_r.right() - 146.0, sp_r.y + 50.0, 128.0, 34.0);
+        let busy = matches!(
+            state.sp_engine_status,
+            EmbeddedPlayerStatus::Authorizing | EmbeddedPlayerStatus::Connecting
+        );
         gpu.fill_squircle(go_r, 9.0, color_rgba(SPOTIFY_GREEN, pal.alpha));
         gpu.draw_text(
-            if state.spotify_auth_in_progress { "授權中…" } else { "連結 Spotify" },
+            if busy { "授權連線中…" } else { "登入 Spotify" },
             go_r,
             12.5,
             700,
@@ -3636,85 +3469,6 @@ fn render_settings_view(
             false,
         );
         frame.push_hit(go_r, UiAction::StartSpotifyLogin, true);
-    }
-
-    // Embedded librespot audio receiver status & toggle row (available even before Web API login)
-    gpu.fill_squircle(
-        RectF::new(sp_r.x + 18.0, sp_r.y + 102.0, cw - 36.0, 1.0),
-        0.5,
-        pal.border_subtle,
-    );
-    let (eng_dot, eng_txt, eng_running) = match &state.sp_engine_status {
-        EmbeddedPlayerStatus::Connected(u) => (
-            color_rgba(SPOTIFY_GREEN, pal.alpha),
-            format!("內建音訊引擎：Nyx (PC) 已連線 · 320kbps 直出（{u}）"),
-            true,
-        ),
-        EmbeddedPlayerStatus::Authorizing => (
-            color_rgba(0xf59e0b, pal.alpha),
-            "內建音訊引擎：請在瀏覽器完成一次性 Spotify 串流授權…".to_string(),
-            true,
-        ),
-        EmbeddedPlayerStatus::Connecting => (
-            color_rgba(0xf59e0b, pal.alpha),
-            "內建音訊引擎：正在連線至 Spotify 串流伺服器…".to_string(),
-            true,
-        ),
-        EmbeddedPlayerStatus::Error(e) => (
-            color_rgba(RED_ERR, pal.alpha),
-            format!("內建音訊引擎錯誤：{e}"),
-            false,
-        ),
-        EmbeddedPlayerStatus::Disconnected => (
-            pal.text_muted,
-            "內建音訊引擎（librespot）：未啟動 · 啟動後免開官方 App 直接出聲".to_string(),
-            false,
-        ),
-    };
-    gpu.fill_squircle(
-        RectF::new(sp_r.x + 18.0, sp_r.y + 127.0, 7.0, 7.0),
-        3.5,
-        eng_dot,
-    );
-    gpu.draw_text(
-        &eng_txt,
-        RectF::new(sp_r.x + 32.0, sp_r.y + 118.0, cw - 196.0, 26.0),
-        12.0,
-        500,
-        pal.text_secondary,
-        false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
-    );
-    let b_eng = RectF::new(sp_r.right() - 144.0, sp_r.y + 114.0, 126.0, 32.0);
-    if eng_running {
-        gpu.fill_squircle(b_eng, 9.0, pal.input_bg);
-        gpu.stroke_squircle(b_eng, 9.0, pal.border_bright, 1.0);
-        gpu.draw_text(
-            "停止內建引擎",
-            b_eng,
-            12.0,
-            600,
-            pal.text_primary,
-            false,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-        );
-        frame.push_hit(b_eng, UiAction::StopEmbeddedSpotify, true);
-    } else {
-        gpu.fill_squircle(b_eng, 9.0, color_rgba(SPOTIFY_GREEN, 0.22 * pal.alpha));
-        gpu.stroke_squircle(b_eng, 9.0, color_rgba(SPOTIFY_GREEN, 0.65 * pal.alpha), 1.0);
-        gpu.draw_text(
-            "啟動內建播放器",
-            b_eng,
-            12.0,
-            700,
-            color_rgba(if pal.is_light { 0x0d5c2b } else { 0x86efac }, pal.alpha),
-            false,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-        );
-        frame.push_hit(b_eng, UiAction::StartEmbeddedSpotify, true);
     }
     y += sp_card_h + 18.0;
 
