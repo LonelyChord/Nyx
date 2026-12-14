@@ -1,6 +1,6 @@
 [package]
 name = "nyx-native"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "Nyx Native Direct2D/D3D11/HLSL — 240Hz optical Liquid Glass, FP16 Aurora, Squircle & direct AMPLibraryAgent ALAC playback"
 

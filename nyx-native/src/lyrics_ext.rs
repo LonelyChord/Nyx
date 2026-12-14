@@ -96,14 +96,14 @@ fn sanitize_cache_key(
     let tag = pref.cache_tag();
     let cid = catalog_id.trim();
     if !cid.is_empty() && cid.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') {
-        return format!("v3_{tag}_{cid}");
+        return format!("v4_{tag}_{cid}");
     }
     let mut h: u64 = 0xcbf29ce484222325;
     for b in title.as_bytes().iter().chain(b"|").chain(artist.as_bytes()) {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    format!("v3_{tag}_h{h:016x}")
+    format!("v4_{tag}_h{h:016x}")
 }
 
 /// 0.01ms 100% offline Simplified Chinese -> Traditional Chinese conversion via Windows LCMapStringEx.
@@ -254,30 +254,93 @@ fn http_client() -> reqwest::Client {
         .unwrap_or_default()
 }
 
-/// Order-preserving, strict 1-to-1 timestamp alignment with global median offset compensation.
-/// Prevents a single translation line from duplicating onto neighboring lyric lines when one line
-/// is missing in the source or timestamps are slightly shifted across platforms.
-fn merge_translations_by_time(target: &mut [LyricLine], tr_lines: &[(i64, String)]) {
-    if target.is_empty() || tr_lines.is_empty() {
+#[derive(Clone, Debug)]
+struct TransEntry {
+    ms: i64,
+    orig: String,
+    tr: String,
+}
+
+/// Checks whether a third-party source's original lyric line matches the target Apple Music line.
+/// Prevents bogus cross-line translation bindings (e.g. NetEase "What if I" -> Apple "Bury me, bury me").
+fn orig_text_compatible(target_orig: &str, src_orig: &str) -> bool {
+    let sn = norm_match_str(src_orig);
+    if sn.is_empty() {
+        // Source had no original line to compare against -> allow timestamp-only match
+        return true;
+    }
+    let tn = norm_match_str(target_orig);
+    if tn.is_empty() {
+        return false;
+    }
+    if tn == sn || tn.contains(&sn) || sn.contains(&tn) {
+        return true;
+    }
+    // Character bigram Dice similarity (works cleanly across English, Japanese, Korean, Chinese!)
+    let tc: Vec<char> = tn.chars().collect();
+    let sc: Vec<char> = sn.chars().collect();
+    if tc.len() < 2 || sc.len() < 2 {
+        return tc.iter().any(|c| sc.contains(c));
+    }
+    let t_bi: std::collections::HashSet<(char, char)> =
+        tc.windows(2).map(|w| (w[0], w[1])).collect();
+    let s_bi: std::collections::HashSet<(char, char)> =
+        sc.windows(2).map(|w| (w[0], w[1])).collect();
+    let inter = t_bi.intersection(&s_bi).count();
+    let denom = t_bi.len() + s_bi.len();
+    denom > 0 && (inter * 2 * 100) / denom >= 28
+}
+
+/// Pairs timestamped translation lines (`tlyric` / `qq.trans`) with their same-source original lines (`lrc` / `yrc`)
+/// so every translation carries its own original lyric text for cross-source verification.
+fn pair_orig_and_tr(orig_lines: &[LyricLine], tr_pairs: &[(i64, String)]) -> Vec<TransEntry> {
+    let mut out = Vec::with_capacity(tr_pairs.len());
+    for (tr_ms, tr_txt) in tr_pairs {
+        let t = tr_txt.trim();
+        if t.is_empty() || is_credit_line(t) {
+            continue;
+        }
+        let mut best_orig: Option<(i64, &str)> = None;
+        for ol in orig_lines {
+            let Some(oms) = ol.start else { continue };
+            let ot = ol.text.trim();
+            if ot.is_empty() {
+                continue;
+            }
+            let d = (oms - *tr_ms).abs();
+            if d <= 550 && best_orig.is_none_or(|(bd, _)| d < bd) {
+                best_orig = Some((d, ot));
+            }
+        }
+        out.push(TransEntry {
+            ms: *tr_ms,
+            orig: best_orig.map(|(_, s)| s.to_string()).unwrap_or_default(),
+            tr: t.to_string(),
+        });
+    }
+    out
+}
+
+/// Order-preserving, strict 1-to-1, original-text-verified timestamp alignment with global median
+/// offset compensation AND automatic split-line joining (when Apple Music combines lines that a
+/// third-party source split into multiple short lines).
+fn merge_translations_verified(target: &mut [LyricLine], entries: &[TransEntry]) {
+    if target.is_empty() || entries.is_empty() {
         return;
     }
-    let mut clean_tr: Vec<(i64, &str)> = tr_lines
+    let mut clean: Vec<&TransEntry> = entries
         .iter()
-        .filter_map(|(ms, s)| {
-            let t = s.trim();
-            if t.is_empty() || is_credit_line(t) {
-                None
-            } else {
-                Some((*ms, t))
-            }
+        .filter(|e| {
+            let t = e.tr.trim();
+            !t.is_empty() && !is_credit_line(t)
         })
         .collect();
-    if clean_tr.is_empty() {
+    if clean.is_empty() {
         return;
     }
-    clean_tr.sort_by_key(|(ms, _)| *ms);
+    clean.sort_by_key(|e| e.ms);
 
-    // 1. Estimate global median timestamp offset (tr_ms - target_ms) across rough matches <= 2500ms
+    // 1. Estimate global median timestamp offset using ONLY text-compatible candidate pairs <= 2500ms
     let mut deltas: Vec<i64> = Vec::new();
     for line in target.iter() {
         if !line.translation.is_empty() {
@@ -285,8 +348,11 @@ fn merge_translations_by_time(target: &mut [LyricLine], tr_lines: &[(i64, String
         }
         let Some(t_ms) = line.start else { continue };
         let mut best_d: Option<i64> = None;
-        for &(tr_ms, _) in &clean_tr {
-            let d = tr_ms - t_ms;
+        for e in &clean {
+            if !orig_text_compatible(&line.text, &e.orig) {
+                continue;
+            }
+            let d = e.ms - t_ms;
             if d.abs() <= 2500 && best_d.is_none_or(|bd| d.abs() < bd.abs()) {
                 best_d = Some(d);
             }
@@ -302,7 +368,7 @@ fn merge_translations_by_time(target: &mut [LyricLine], tr_lines: &[(i64, String
         0
     };
 
-    // 2. Collect all candidate (diff, line_idx, tr_idx) pairs within 1400ms after offset compensation
+    // 2. Collect text-compatible candidate (diff, line_idx, tr_idx) pairs within 1400ms
     let mut cands: Vec<(i64, usize, usize)> = Vec::new();
     for (li, line) in target.iter().enumerate() {
         if !line.translation.is_empty() {
@@ -310,42 +376,98 @@ fn merge_translations_by_time(target: &mut [LyricLine], tr_lines: &[(i64, String
         }
         let Some(t_ms) = line.start else { continue };
         let orig = line.text.trim();
-        for (ti, &(tr_ms, tr_txt)) in clean_tr.iter().enumerate() {
-            if tr_txt == orig {
+        for (ti, e) in clean.iter().enumerate() {
+            if e.tr.trim() == orig {
                 continue;
             }
-            let diff = ((tr_ms - median_offset) - t_ms).abs();
+            if !orig_text_compatible(orig, &e.orig) {
+                continue;
+            }
+            let diff = ((e.ms - median_offset) - t_ms).abs();
             if diff <= 1400 {
                 cands.push((diff, li, ti));
             }
         }
     }
-    // Closest timestamp pairs claim each other first
     cands.sort_by_key(|&(diff, li, ti)| (diff, li, ti));
 
-    // 3. Strict 1-to-1 + monotonic assignment (no duplication, no cross-over)
+    // 3. Strict 1-to-1 + monotonic primary assignment
     let mut used_line = vec![false; target.len()];
-    let mut used_tr = vec![false; clean_tr.len()];
+    let mut used_tr = vec![false; clean.len()];
     let mut assigned: Vec<(usize, usize)> = Vec::new();
+    let mut line_to_trs: Vec<Vec<usize>> = vec![Vec::new(); target.len()];
 
     for &(_diff, li, ti) in &cands {
         if used_line[li] || used_tr[ti] {
             continue;
         }
-        let monotonic_ok = assigned.iter().all(|&(oli, oti)| {
-            (oli < li && oti < ti) || (oli > li && oti > ti)
-        });
+        let monotonic_ok = assigned
+            .iter()
+            .all(|&(oli, oti)| (oli < li && oti < ti) || (oli > li && oti > ti));
         if !monotonic_ok {
             continue;
         }
         used_line[li] = true;
         used_tr[ti] = true;
         assigned.push((li, ti));
-        target[li].translation = clean_tr[ti].1.to_string();
+        line_to_trs[li].push(ti);
+    }
+
+    // 4. Split-line auto-join: if a matched target line combines multiple short source lines
+    //    (e.g. Apple "What if I, what if I, what if I, what if I" vs 4 NetEase "What if I" lines),
+    //    join the unclaimed matching sub-lines that fall strictly inside this line's time span!
+    for li in 0..target.len() {
+        if line_to_trs[li].is_empty() {
+            continue;
+        }
+        let Some(t_start) = target[li].start else { continue };
+        let next_start = target
+            .get(li + 1)
+            .and_then(|n| n.start)
+            .or(target[li].end)
+            .unwrap_or(t_start + 5000);
+        let t_norm = norm_match_str(&target[li].text);
+        if t_norm.len() < 8 {
+            continue;
+        }
+        let primary_ti = line_to_trs[li][0];
+        let next_claimed_ti = assigned
+            .iter()
+            .filter(|&&(oli, _)| oli > li)
+            .map(|&(_, oti)| oti)
+            .min()
+            .unwrap_or(clean.len());
+
+        for ti in (primary_ti + 1)..next_claimed_ti {
+            if used_tr[ti] {
+                continue;
+            }
+            let e = clean[ti];
+            let adj_ms = e.ms - median_offset;
+            if adj_ms < t_start - 200 || adj_ms >= next_start - 150 {
+                continue;
+            }
+            let s_norm = norm_match_str(&e.orig);
+            if !s_norm.is_empty()
+                && t_norm.len() >= s_norm.len() * 2
+                && t_norm.contains(&s_norm)
+            {
+                used_tr[ti] = true;
+                line_to_trs[li].push(ti);
+            }
+        }
+    }
+
+    for (li, tr_idxs) in line_to_trs.into_iter().enumerate() {
+        if tr_idxs.is_empty() {
+            continue;
+        }
+        let joined: Vec<&str> = tr_idxs.into_iter().map(|ti| clean[ti].tr.trim()).collect();
+        target[li].translation = joined.join("，");
     }
 }
 
-fn extract_translation_pairs(lines: &[LyricLine]) -> Vec<(i64, String)> {
+fn extract_translation_entries(lines: &[LyricLine]) -> Vec<TransEntry> {
     lines
         .iter()
         .filter_map(|l| {
@@ -353,7 +475,11 @@ fn extract_translation_pairs(lines: &[LyricLine]) -> Vec<(i64, String)> {
             if t.is_empty() {
                 None
             } else {
-                Some((l.start?, t.to_string()))
+                Some(TransEntry {
+                    ms: l.start?,
+                    orig: l.text.trim().to_string(),
+                    tr: t.to_string(),
+                })
             }
         })
         .collect()
@@ -1179,8 +1305,8 @@ where
                     tr_source_is_sc = true;
                 }
             } else if need_tr_lang && !has_translations(&lines) && has_translations(&amll) {
-                let pairs = extract_translation_pairs(&amll);
-                merge_translations_by_time(&mut lines, &pairs);
+                let entries = extract_translation_entries(&amll);
+                merge_translations_verified(&mut lines, &entries);
                 if has_translations(&lines) {
                     tr_tag = "AMLL 人工翻譯".to_string();
                     tr_source_is_sc = true;
@@ -1225,8 +1351,8 @@ where
                             }
                         }
                     } else if still_need_tr && has_translations(&amll_ncm) {
-                        let pairs = extract_translation_pairs(&amll_ncm);
-                        merge_translations_by_time(&mut lines, &pairs);
+                        let entries = extract_translation_entries(&amll_ncm);
+                        merge_translations_verified(&mut lines, &entries);
                         if has_translations(&lines) {
                             tr_tag = "AMLL 人工翻譯".to_string();
                             tr_source_is_sc = true;
@@ -1242,14 +1368,19 @@ where
                 && !has_translations(&lines);
             if source_pref == LyricsSourcePref::Netease || need_more_syl || need_more_tr {
                 if let Some(ncm) = fetch_netease_lyrics(&client, ncm_id).await {
+                    let ncm_orig_for_pair: Vec<LyricLine> = if !ncm.lrc.is_empty() {
+                        ncm.lrc.clone()
+                    } else {
+                        ncm.yrc.clone()
+                    };
                     if (source_pref == LyricsSourcePref::Netease || need_more_syl)
                         && has_syllables(&ncm.yrc)
                     {
-                        let existing_tr = extract_translation_pairs(&lines);
+                        let existing_tr = extract_translation_entries(&lines);
                         lines = ncm.yrc;
                         source_tag = "網易雲 逐字".to_string();
                         if effective_want_tr && !existing_tr.is_empty() && source_pref != LyricsSourcePref::Netease {
-                            merge_translations_by_time(&mut lines, &existing_tr);
+                            merge_translations_verified(&mut lines, &existing_tr);
                         }
                     } else if lines.is_empty() && !ncm.lrc.is_empty() {
                         lines = ncm.lrc;
@@ -1261,7 +1392,8 @@ where
                         && !has_translations(&lines)
                         && !ncm.tlyric.is_empty()
                     {
-                        merge_translations_by_time(&mut lines, &ncm.tlyric);
+                        let entries = pair_orig_and_tr(&ncm_orig_for_pair, &ncm.tlyric);
+                        merge_translations_verified(&mut lines, &entries);
                         if has_translations(&lines) {
                             tr_tag = "網易雲人工翻譯".to_string();
                             tr_source_is_sc = true;
@@ -1281,12 +1413,14 @@ where
             search_qq_song_mid(&client, &title, &artist, duration_ms, lyric_hint.as_deref()).await
         {
             if let Some(qq) = fetch_qq_lyrics(&client, &mid).await {
+                let qq_orig_for_pair = qq.lrc.clone();
                 if lines.is_empty() && !qq.lrc.is_empty() {
                     lines = qq.lrc;
                     source_tag = "QQ 音樂 逐行".to_string();
                 }
                 if effective_want_tr && !qq.trans.is_empty() && !has_translations(&lines) {
-                    merge_translations_by_time(&mut lines, &qq.trans);
+                    let entries = pair_orig_and_tr(&qq_orig_for_pair, &qq.trans);
+                    merge_translations_verified(&mut lines, &entries);
                     if has_translations(&lines) {
                         tr_tag = "QQ 音樂翻譯".to_string();
                         tr_source_is_sc = true;
@@ -1416,10 +1550,18 @@ mod tests {
             mk_line(21000, "無残な其の姿は 己が咎"),
         ];
         let tr = vec![
-            (17120, "渴望與宣言沈沒 傷口破裂 終嚥下禁忌之餞宴".to_string()),
-            (21050, "那悽慘的模樣乃自身之罪".to_string()),
+            TransEntry {
+                ms: 17120,
+                orig: String::new(),
+                tr: "渴望與宣言沈沒 傷口破裂 終嚥下禁忌之餞宴".to_string(),
+            },
+            TransEntry {
+                ms: 21050,
+                orig: String::new(),
+                tr: "那悽慘的模樣乃自身之罪".to_string(),
+            },
         ];
-        merge_translations_by_time(&mut lines, &tr);
+        merge_translations_verified(&mut lines, &tr);
         assert_eq!(lines[0].translation, "");
         assert_eq!(lines[1].translation, "渴望與宣言沈沒 傷口破裂 終嚥下禁忌之餞宴");
         assert_eq!(lines[2].translation, "那悽慘的模樣乃自身之罪");
@@ -1435,16 +1577,38 @@ mod tests {
         ];
         // Uniformly shifted +900ms
         let tr = vec![
-            (10900, "甲".to_string()),
-            (14900, "乙".to_string()),
-            (18900, "丙".to_string()),
-            (22900, "丁".to_string()),
+            TransEntry { ms: 10900, orig: "A".into(), tr: "甲".into() },
+            TransEntry { ms: 14900, orig: "B".into(), tr: "乙".into() },
+            TransEntry { ms: 18900, orig: "C".into(), tr: "丙".into() },
+            TransEntry { ms: 22900, orig: "D".into(), tr: "丁".into() },
         ];
-        merge_translations_by_time(&mut lines, &tr);
+        merge_translations_verified(&mut lines, &tr);
         assert_eq!(lines[0].translation, "甲");
         assert_eq!(lines[1].translation, "乙");
         assert_eq!(lines[2].translation, "丙");
         assert_eq!(lines[3].translation, "丁");
+    }
+
+    #[test]
+    fn test_merge_verified_rejects_mismatch_and_joins_split() {
+        // Exact real-world case from "The Kill (Bury Me)"
+        let mut lines = vec![
+            mk_line(216605, "What if I wanted to break?"),
+            mk_line(224487, "What if I, what if I, what if I, what if I"),
+            mk_line(228447, "Bury me, bury me"),
+        ];
+        let entries = vec![
+            TransEntry { ms: 217060, orig: "What if I wanted to break?".into(), tr: "如果我想要解脫".into() },
+            TransEntry { ms: 224310, orig: "What if I".into(), tr: "如果我".into() },
+            TransEntry { ms: 225250, orig: "What if I".into(), tr: "如果我".into() },
+            TransEntry { ms: 226330, orig: "What if I".into(), tr: "如果我".into() },
+            TransEntry { ms: 227220, orig: "What if I".into(), tr: "如果我".into() },
+        ];
+        merge_translations_verified(&mut lines, &entries);
+        assert_eq!(lines[0].translation, "如果我想要解脫");
+        assert_eq!(lines[1].translation, "如果我，如果我，如果我，如果我");
+        // Must NOT attach "What if I" -> "如果我" to "Bury me, bury me" (leaves clean for gap-fill!)
+        assert_eq!(lines[2].translation, "");
     }
 
     #[test]
