@@ -66,6 +66,7 @@ pub struct SpotifyPlaybackState {
     pub repeat_mode: u8, // 0 = off, 1 = track, 2 = context
     pub now_playing: Option<AgentTrack>,
     pub device: Option<SpotifyDevice>,
+    pub queue: Vec<AgentTrack>,
 }
 
 static AUTH_STATE: Lazy<RwLock<SpotifyAuth>> = Lazy::new(|| RwLock::new(SpotifyAuth::default()));
@@ -768,7 +769,7 @@ pub async fn fetch_library() -> Result<
         }
     }
 
-    // 2. Liked songs + saved albums from collection/v2/paging
+    // 2. Liked songs + saved albums from collection/v2/paging (with context-resolve fallback)
     let mut liked_track_uris: Vec<String> = Vec::new();
     let mut saved_album_uris: Vec<String> = Vec::new();
     if let Ok(cv) = col_res {
@@ -780,6 +781,28 @@ pub async fn fetch_library() -> Result<
                     } else if u.starts_with("spotify:album:") {
                         saved_album_uris.push(u.to_string());
                     }
+                }
+            }
+        }
+    }
+    if liked_track_uris.is_empty() {
+        let col_uri = format!("spotify:user:{user}:collection");
+        if let Ok(ctx) = session.spclient().get_context(&col_uri).await {
+            for p in &ctx.pages {
+                for t in &p.tracks {
+                    if let Some(u) = t.uri.as_deref() {
+                        if u.starts_with("spotify:track:")
+                            && !liked_track_uris.iter().any(|x| x == u)
+                        {
+                            liked_track_uris.push(u.to_string());
+                            if liked_track_uris.len() >= 60 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if liked_track_uris.len() >= 60 {
+                    break;
                 }
             }
         }
@@ -920,29 +943,69 @@ pub async fn fetch_collection_detail(
             tracks,
         })
     } else {
-        let uri = SpotifyUri::from_uri(&format!("spotify:playlist:{id}"))
-            .map_err(|e| format!("無效的 Spotify 歌單 ID：{e}"))?;
-        let pl = Playlist::get(&session, &uri)
+        let uri_str = format!("spotify:playlist:{id}");
+        if let Ok(uri) = SpotifyUri::from_uri(&uri_str) {
+            if let Ok(pl) = Playlist::get(&session, &uri).await {
+                let track_uris: Vec<String> = pl
+                    .tracks()
+                    .take(100)
+                    .filter_map(|u| u.to_uri().ok())
+                    .collect();
+                let resolved = batch_fetch_tracks(&session, &track_uris).await;
+                if !resolved.is_empty() {
+                    let tracks: Vec<AgentTrack> = resolved.iter().map(track_to_agent).collect();
+                    let art = image_url_from_playlist(&pl);
+                    let fallback_art = tracks
+                        .first()
+                        .map(|t| t.artwork.clone())
+                        .unwrap_or_default();
+                    return Ok(CollectionDetail {
+                        id: id.to_string(),
+                        col_type: "spotify-playlist".to_string(),
+                        name: pl.name().to_string(),
+                        subtitle: format!("{} 首歌曲", tracks.len()),
+                        artwork: if art.is_empty() { fallback_art } else { art },
+                        tracks,
+                    });
+                }
+            }
+        }
+        // Fallback for algorithmic Radio / Daily Mix / Personalized playlists via SpClient context-resolve
+        let ctx = session
+            .spclient()
+            .get_context(&uri_str)
             .await
             .map_err(|e| format!("讀取 Spotify 歌單失敗：{e}"))?;
-        let track_uris: Vec<String> = pl
-            .tracks()
-            .take(100)
-            .filter_map(|u| u.to_uri().ok())
+        let track_uris: Vec<String> = ctx
+            .pages
+            .iter()
+            .flat_map(|p| p.tracks.iter())
+            .filter_map(|t| t.uri.as_ref())
+            .filter(|u| u.starts_with("spotify:track:"))
+            .take(80)
+            .cloned()
             .collect();
         let resolved = batch_fetch_tracks(&session, &track_uris).await;
         let tracks: Vec<AgentTrack> = resolved.iter().map(track_to_agent).collect();
-        let art = image_url_from_playlist(&pl);
-        let fallback_art = tracks
-            .first()
-            .map(|t| t.artwork.clone())
+        let ctx_name = ctx
+            .metadata
+            .get("context_description")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Spotify 合輯".to_string());
+        let ctx_art = ctx
+            .metadata
+            .get("image_url")
+            .map(|s| spotify_image_uri_to_url(s))
+            .filter(|s| !s.is_empty())
+            .or_else(|| tracks.first().map(|t| t.artwork.clone()))
             .unwrap_or_default();
         Ok(CollectionDetail {
             id: id.to_string(),
             col_type: "spotify-playlist".to_string(),
-            name: pl.name().to_string(),
+            name: ctx_name,
             subtitle: format!("{} 首歌曲", tracks.len()),
-            artwork: if art.is_empty() { fallback_art } else { art },
+            artwork: ctx_art,
             tracks,
         })
     }
@@ -1148,6 +1211,7 @@ pub async fn get_playback_state() -> Result<SpotifyPlaybackState, String> {
         },
         now_playing,
         device: Some(spotify_player::self_device()),
+        queue: Vec::new(),
     })
 }
 

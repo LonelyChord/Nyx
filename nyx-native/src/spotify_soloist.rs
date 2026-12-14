@@ -16,7 +16,7 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -58,8 +58,86 @@ static STATE: Lazy<Mutex<SoloistInner>> = Lazy::new(|| {
     })
 });
 
-static LIVE_PLAYBACK: Lazy<Mutex<SpotifyPlaybackState>> =
-    Lazy::new(|| Mutex::new(SpotifyPlaybackState::default()));
+struct LiveAnchor {
+    snap: SpotifyPlaybackState,
+    upcoming: Vec<AgentTrack>,
+    anchor_pos_sec: f64,
+    anchor_at: Instant,
+    anchor_speed: f64,
+}
+
+impl LiveAnchor {
+    fn new() -> Self {
+        Self {
+            snap: SpotifyPlaybackState::default(),
+            upcoming: Vec::new(),
+            anchor_pos_sec: 0.0,
+            anchor_at: Instant::now(),
+            anchor_speed: 0.0,
+        }
+    }
+
+    fn current_pos_sec(&self) -> f64 {
+        let raw = self.anchor_pos_sec + self.anchor_at.elapsed().as_secs_f64() * self.anchor_speed;
+        if self.snap.duration_sec > 0.0 {
+            raw.clamp(0.0, self.snap.duration_sec)
+        } else {
+            raw.max(0.0)
+        }
+    }
+
+    fn set_anchor(&mut self, pos_ms: f64, timestamp_ms: Option<f64>, speed: f64) {
+        let mut adjusted_ms = pos_ms;
+        if let Some(ts) = timestamp_ms.filter(|t| *t > 1_000_000_000_000.0) {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(ts);
+            let delta = now_ms - ts;
+            // Only apply clock drift compensation when wall clocks agree within ±15s
+            if delta.abs() < 15_000.0 {
+                adjusted_ms += delta * speed;
+            }
+        }
+        let sec = (adjusted_ms / 1000.0).max(0.0);
+        self.anchor_pos_sec = if self.snap.duration_sec > 0.0 {
+            sec.min(self.snap.duration_sec)
+        } else {
+            sec
+        };
+        self.anchor_at = Instant::now();
+        self.anchor_speed = speed;
+        self.snap.position_sec = self.anchor_pos_sec;
+    }
+
+    fn rebuild_queue(&mut self) {
+        let mut q = Vec::with_capacity(self.upcoming.len() + 1);
+        let cur_id = self
+            .snap
+            .now_playing
+            .as_ref()
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
+        if let Some(ref cur) = self.snap.now_playing {
+            q.push(cur.clone());
+        }
+        for (i, u) in self.upcoming.iter().enumerate() {
+            if i == 0 && !cur_id.is_empty() && u.id == cur_id {
+                continue;
+            }
+            q.push(u.clone());
+        }
+        self.snap.queue = q;
+    }
+
+    fn snapshot(&self) -> SpotifyPlaybackState {
+        let mut s = self.snap.clone();
+        s.position_sec = self.current_pos_sec();
+        s
+    }
+}
+
+static LIVE_PLAYBACK: Lazy<Mutex<LiveAnchor>> = Lazy::new(|| Mutex::new(LiveAnchor::new()));
 
 fn app_data_root() -> PathBuf {
     let base = std::env::var_os("APPDATA")
@@ -142,19 +220,19 @@ pub fn is_running() -> bool {
 pub fn get_live_playback() -> SpotifyPlaybackState {
     LIVE_PLAYBACK
         .lock()
-        .map(|g| g.clone())
+        .map(|g| g.snapshot())
         .unwrap_or_default()
 }
 
 pub fn self_device() -> SpotifyDevice {
     let vol_pct = LIVE_PLAYBACK
         .lock()
-        .map(|g| (g.volume.clamp(0.0, 1.0) * 100.0).round() as u32)
+        .map(|g| (g.snap.volume.clamp(0.0, 1.0) * 100.0).round() as u32)
         .unwrap_or(75);
     SpotifyDevice {
         id: "soloist-local".to_string(),
         name: SOLOIST_DEVICE_NAME.to_string(),
-        device_type: "Soloist (Lossless)".to_string(),
+        device_type: "Soloist · 無損".to_string(),
         is_active: is_ready(),
         volume_percent: vol_pct,
     }
@@ -472,11 +550,10 @@ async fn run_soloist_lifecycle(
                 }
 
                 // Request initial snapshots right after connecting
+                let _ = tx.send(json!({ "type": "get_auth_state" }).to_string());
+                let _ = tx.send(json!({ "type": "get_state" }).to_string());
                 let _ = tx.send(
-                    json!({ "type": "command", "command": "get_auth_state" }).to_string(),
-                );
-                let _ = tx.send(
-                    json!({ "type": "command", "command": "get_playback_state" }).to_string(),
+                    json!({ "type": "command", "command": "get_queue", "limit": 25 }).to_string(),
                 );
                 let _ = set_status(gen, SoloistStatus::WaitingPair, &on_change);
 
@@ -689,23 +766,27 @@ fn handle_ws_event(
                 SoloistStatus::WaitingPair
             };
             set_status(gen, next, on_change);
+            if logged_in {
+                let _ = send_ws_json(json!({ "type": "get_state" }));
+                let _ = send_ws_json(json!({ "type": "command", "command": "get_queue", "limit": 25 }));
+            }
         }
         "playback_state" => {
-            // Receiving playback_state also proves the user is logged in
             set_status(gen, SoloistStatus::Ready, on_change);
             let snap_opt = {
-                let Ok(mut lp) = LIVE_PLAYBACK.lock() else {
+                let Ok(mut st) = LIVE_PLAYBACK.lock() else {
                     return;
                 };
-                if let Some(st) = v.get("status").and_then(Value::as_str) {
-                    lp.playing = st == "playing";
-                    lp.active = st != "idle" || v.get("item").is_some_and(|i| !i.is_null());
+                if let Some(status) = v.get("status").and_then(Value::as_str) {
+                    st.snap.playing = status == "playing";
+                    st.snap.active =
+                        status != "idle" || v.get("item").is_some_and(|i| !i.is_null());
                 }
                 if let Some(item) = v.get("item").filter(|i| i.is_object()) {
                     if let Some(tr) = parse_soloist_item(item) {
-                        lp.duration_sec = tr.duration_ms as f64 / 1000.0;
-                        lp.now_playing = Some(tr);
-                        lp.active = true;
+                        st.snap.duration_sec = tr.duration_ms as f64 / 1000.0;
+                        st.snap.now_playing = Some(tr);
+                        st.snap.active = true;
                     }
                 }
                 if let Some(pos_ms) = v
@@ -713,71 +794,108 @@ fn handle_ws_event(
                     .or_else(|| v.get("position_ms"))
                     .and_then(Value::as_f64)
                 {
-                    lp.position_sec = (pos_ms / 1000.0).max(0.0);
+                    let ts = v
+                        .pointer("/position/timestamp_ms")
+                        .or_else(|| v.get("timestamp_ms"))
+                        .and_then(Value::as_f64);
+                    let spd = v
+                        .pointer("/position/speed")
+                        .or_else(|| v.get("speed"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(if st.snap.playing { 1.0 } else { 0.0 });
+                    st.set_anchor(pos_ms, ts, spd);
                 }
                 if let Some(vol) = v.get("volume").and_then(Value::as_f64) {
-                    lp.volume = (vol / 100.0).clamp(0.0, 1.0);
+                    st.snap.volume = (vol / 100.0).clamp(0.0, 1.0);
                 }
                 if let Some(opts) = v.get("options") {
                     if let Some(sh) = opts.get("shuffle").and_then(Value::as_bool) {
-                        lp.shuffle = sh;
+                        st.snap.shuffle = sh;
                     }
                     if let Some(rep) = opts.get("repeat").and_then(Value::as_str) {
-                        lp.repeat_mode = match rep {
+                        st.snap.repeat_mode = match rep {
                             "track" => 1,
                             "context" => 2,
                             _ => 0,
                         };
                     }
                 }
-                lp.device = Some(SpotifyDevice {
+                st.snap.device = Some(SpotifyDevice {
                     id: "soloist-local".to_string(),
                     name: SOLOIST_DEVICE_NAME.to_string(),
-                    device_type: "Soloist (Lossless)".to_string(),
+                    device_type: "Soloist · 無損".to_string(),
                     is_active: true,
-                    volume_percent: (lp.volume * 100.0).round() as u32,
+                    volume_percent: (st.snap.volume * 100.0).round() as u32,
                 });
-                Some(lp.clone())
+                st.rebuild_queue();
+                Some(st.snapshot())
             };
             if let Some(snap) = snap_opt {
                 on_playback(snap);
             }
+            let _ = send_ws_json(json!({ "type": "command", "command": "get_queue", "limit": 25 }));
         }
         "track_changed" => {
             if let Some(item) = v.get("item").filter(|i| i.is_object()) {
                 if let Some(tr) = parse_soloist_item(item) {
                     let snap = {
-                        let Ok(mut lp) = LIVE_PLAYBACK.lock() else {
+                        let Ok(mut st) = LIVE_PLAYBACK.lock() else {
                             return;
                         };
-                        lp.duration_sec = tr.duration_ms as f64 / 1000.0;
-                        lp.now_playing = Some(tr);
-                        lp.position_sec = 0.0;
-                        lp.active = true;
-                        lp.device = Some(SpotifyDevice {
+                        let same_track = st
+                            .snap
+                            .now_playing
+                            .as_ref()
+                            .is_some_and(|p| p.id == tr.id);
+                        st.snap.duration_sec = tr.duration_ms as f64 / 1000.0;
+                        st.snap.now_playing = Some(tr);
+                        st.snap.active = true;
+                        let spd = if st.snap.playing { 1.0 } else { 0.0 };
+                        if let Some(pos_ms) = v
+                            .pointer("/position/position_ms")
+                            .or_else(|| v.get("position_ms"))
+                            .and_then(Value::as_f64)
+                        {
+                            let ts = v
+                                .pointer("/position/timestamp_ms")
+                                .or_else(|| v.get("timestamp_ms"))
+                                .and_then(Value::as_f64);
+                            st.set_anchor(pos_ms, ts, spd);
+                        } else if !same_track {
+                            st.set_anchor(0.0, None, spd);
+                        }
+                        st.snap.device = Some(SpotifyDevice {
                             id: "soloist-local".to_string(),
                             name: SOLOIST_DEVICE_NAME.to_string(),
-                            device_type: "Soloist (Lossless)".to_string(),
+                            device_type: "Soloist · 無損".to_string(),
                             is_active: true,
-                            volume_percent: (lp.volume * 100.0).round() as u32,
+                            volume_percent: (st.snap.volume * 100.0).round() as u32,
                         });
-                        lp.clone()
+                        st.rebuild_queue();
+                        st.snapshot()
                     };
                     on_playback(snap);
+                    let _ = send_ws_json(json!({ "type": "command", "command": "get_queue", "limit": 25 }));
                 }
             }
         }
         "playback_changed" => {
-            if let Some(st) = v.get("status").and_then(Value::as_str) {
+            if let Some(status) = v.get("status").and_then(Value::as_str) {
                 let snap = {
-                    let Ok(mut lp) = LIVE_PLAYBACK.lock() else {
+                    let Ok(mut st) = LIVE_PLAYBACK.lock() else {
                         return;
                     };
-                    lp.playing = st == "playing";
-                    if st == "playing" || st == "paused" || st == "buffering" {
-                        lp.active = true;
+                    let cur_sec = st.current_pos_sec();
+                    let playing = status == "playing";
+                    st.snap.playing = playing;
+                    if status == "playing" || status == "paused" || status == "buffering" {
+                        st.snap.active = true;
                     }
-                    lp.clone()
+                    st.anchor_pos_sec = cur_sec;
+                    st.anchor_at = Instant::now();
+                    st.anchor_speed = if playing { 1.0 } else { 0.0 };
+                    st.snap.position_sec = cur_sec;
+                    st.snapshot()
                 };
                 on_playback(snap);
             }
@@ -789,55 +907,81 @@ fn handle_ws_event(
                 .and_then(Value::as_f64)
             {
                 let snap = {
-                    let Ok(mut lp) = LIVE_PLAYBACK.lock() else {
+                    let Ok(mut st) = LIVE_PLAYBACK.lock() else {
                         return;
                     };
-                    lp.position_sec = (pos_ms / 1000.0).max(0.0);
-                    if let Some(spd) = v
+                    let ts = v
+                        .pointer("/position/timestamp_ms")
+                        .or_else(|| v.get("timestamp_ms"))
+                        .and_then(Value::as_f64);
+                    let spd = v
                         .pointer("/position/speed")
                         .or_else(|| v.get("speed"))
                         .and_then(Value::as_f64)
-                    {
-                        lp.playing = spd > 0.01;
-                    }
-                    lp.clone()
+                        .unwrap_or(if st.snap.playing { 1.0 } else { 0.0 });
+                    st.snap.playing = spd > 0.01;
+                    st.set_anchor(pos_ms, ts, spd);
+                    st.snapshot()
                 };
                 on_playback(snap);
             }
         }
+        "queue_changed" => {
+            let upcoming: Vec<AgentTrack> = v
+                .get("upcoming")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|entry| {
+                            let item = entry.get("item").unwrap_or(entry);
+                            parse_soloist_item(item)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let snap = {
+                let Ok(mut st) = LIVE_PLAYBACK.lock() else {
+                    return;
+                };
+                st.upcoming = upcoming;
+                st.rebuild_queue();
+                st.snapshot()
+            };
+            on_playback(snap);
+        }
         "volume_changed" => {
             if let Some(vol) = v.get("volume").and_then(Value::as_f64) {
                 let snap = {
-                    let Ok(mut lp) = LIVE_PLAYBACK.lock() else {
+                    let Ok(mut st) = LIVE_PLAYBACK.lock() else {
                         return;
                     };
                     let v_norm = (vol / 100.0).clamp(0.0, 1.0);
-                    lp.volume = v_norm;
-                    if let Some(ref mut d) = lp.device {
+                    st.snap.volume = v_norm;
+                    if let Some(ref mut d) = st.snap.device {
                         d.volume_percent = (v_norm * 100.0).round() as u32;
                     }
-                    lp.clone()
+                    st.snapshot()
                 };
                 on_playback(snap);
             }
         }
         "options_changed" => {
             let snap = {
-                let Ok(mut lp) = LIVE_PLAYBACK.lock() else {
+                let Ok(mut st) = LIVE_PLAYBACK.lock() else {
                     return;
                 };
                 let opts = v.get("options").unwrap_or(v);
                 if let Some(sh) = opts.get("shuffle").and_then(Value::as_bool) {
-                    lp.shuffle = sh;
+                    st.snap.shuffle = sh;
                 }
                 if let Some(rep) = opts.get("repeat").and_then(Value::as_str) {
-                    lp.repeat_mode = match rep {
+                    st.snap.repeat_mode = match rep {
                         "track" => 1,
                         "context" => 2,
                         _ => 0,
                     };
                 }
-                lp.clone()
+                st.snapshot()
             };
             on_playback(snap);
         }
@@ -896,6 +1040,7 @@ pub fn play_tracks(uris: &[String], start_idx: usize, shuffle: bool) -> Result<(
             "uri": u
         }));
     }
+    let _ = send_ws_json(json!({ "type": "command", "command": "get_queue", "limit": 25 }));
     Ok(())
 }
 
@@ -920,11 +1065,15 @@ pub fn queue_track(uri: &str) -> Result<(), String> {
     if !is_ready() {
         return Err("Soloist 尚未就緒".to_string());
     }
-    send_ws_json(json!({
+    let res = send_ws_json(json!({
         "type": "command",
         "command": "add_to_queue",
         "uri": uri
-    }))
+    }));
+    if res.is_ok() {
+        let _ = send_ws_json(json!({ "type": "command", "command": "get_queue", "limit": 25 }));
+    }
+    res
 }
 
 pub fn control(action: &str, value: Option<f64>) -> Result<(), String> {
@@ -942,7 +1091,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<(), String> {
         }
         "pause" => send_ws_json(json!({ "type": "command", "command": "pause" })),
         "toggle" => {
-            let playing = LIVE_PLAYBACK.lock().map(|g| g.playing).unwrap_or(false);
+            let playing = LIVE_PLAYBACK.lock().map(|g| g.snap.playing).unwrap_or(false);
             if playing {
                 send_ws_json(json!({ "type": "command", "command": "pause" }))
             } else {
@@ -950,10 +1099,30 @@ pub fn control(action: &str, value: Option<f64>) -> Result<(), String> {
                 send_ws_json(json!({ "type": "command", "command": "play" }))
             }
         }
-        "next" => send_ws_json(json!({ "type": "command", "command": "next" })),
-        "prev" => send_ws_json(json!({ "type": "command", "command": "previous" })),
+        "next" => {
+            let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
+            let res = send_ws_json(json!({ "type": "command", "command": "skip_next" }));
+            if res.is_ok() {
+                let _ = send_ws_json(json!({ "type": "command", "command": "get_queue", "limit": 25 }));
+            }
+            res
+        }
+        "prev" => {
+            let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
+            let res = send_ws_json(json!({ "type": "command", "command": "skip_prev" }));
+            if res.is_ok() {
+                let _ = send_ws_json(json!({ "type": "command", "command": "get_queue", "limit": 25 }));
+            }
+            res
+        }
         "seek" => {
-            let ms = (value.unwrap_or(0.0).max(0.0) * 1000.0).round() as u64;
+            let sec = value.unwrap_or(0.0).max(0.0);
+            let ms = (sec * 1000.0).round() as u64;
+            if let Ok(mut st) = LIVE_PLAYBACK.lock() {
+                st.anchor_pos_sec = sec;
+                st.anchor_at = Instant::now();
+                st.snap.position_sec = sec;
+            }
             send_ws_json(json!({ "type": "command", "command": "seek", "position_ms": ms }))
         }
         "volume" => {
@@ -964,16 +1133,67 @@ pub fn control(action: &str, value: Option<f64>) -> Result<(), String> {
             let en = value.unwrap_or(0.0) > 0.5;
             send_ws_json(json!({ "type": "command", "command": "set_shuffle", "enabled": en }))
         }
-        "repeat" => {
-            let st = match value.unwrap_or(0.0).round() as u8 {
-                1 => "track",
-                2 => "context",
-                _ => "off",
-            };
-            send_ws_json(json!({ "type": "command", "command": "set_repeat", "state": st }))
-        }
+        "repeat" => match value.unwrap_or(0.0).round() as u8 {
+            1 => send_ws_json(json!({
+                "type": "command",
+                "command": "set_repeat_track",
+                "enabled": true
+            })),
+            2 => {
+                let _ = send_ws_json(json!({
+                    "type": "command",
+                    "command": "set_repeat_track",
+                    "enabled": false
+                }));
+                send_ws_json(json!({
+                    "type": "command",
+                    "command": "set_repeat_context",
+                    "enabled": true
+                }))
+            }
+            _ => {
+                let _ = send_ws_json(json!({
+                    "type": "command",
+                    "command": "set_repeat_track",
+                    "enabled": false
+                }));
+                send_ws_json(json!({
+                    "type": "command",
+                    "command": "set_repeat_context",
+                    "enabled": false
+                }))
+            }
+        },
         _ => Ok(()),
     }
+}
+
+pub fn play_queue_index(idx: usize) -> Result<(), String> {
+    if !is_ready() {
+        return Err("Soloist 尚未就緒".to_string());
+    }
+    if idx == 0 {
+        return control("play", None);
+    }
+    if idx == 1 {
+        return control("next", None);
+    }
+    let uris: Vec<String> = LIVE_PLAYBACK
+        .lock()
+        .map(|g| {
+            g.snap
+                .queue
+                .iter()
+                .skip(idx)
+                .filter(|t| !t.id.is_empty())
+                .map(|t| format!("spotify:track:{}", t.id))
+                .collect()
+        })
+        .unwrap_or_default();
+    if uris.is_empty() {
+        return Err("待播清單索引無效".to_string());
+    }
+    play_tracks(&uris, 0, false)
 }
 
 pub fn shutdown() {

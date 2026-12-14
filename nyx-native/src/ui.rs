@@ -7045,9 +7045,15 @@ pub fn handle_action(
             shuffle,
         } => state.play_tracks(tracks, idx, shuffle),
         UiAction::PlayQueueIdx(idx) => {
-            state.rt.spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || crate::am_agent::play_queue_index(idx)).await;
-            });
+            if state.active_platform == ActivePlatform::Spotify {
+                state.play_spotify_queue_index(idx);
+            } else {
+                state.rt.spawn(async move {
+                    let _ =
+                        tokio::task::spawn_blocking(move || crate::am_agent::play_queue_index(idx))
+                            .await;
+                });
+            }
         }
         UiAction::TogglePlay => {
             state.play_pressed = true;

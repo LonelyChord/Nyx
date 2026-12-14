@@ -1016,25 +1016,64 @@ impl AppState {
                             DragTarget::DockVol | DragTarget::CinemaVol
                         );
                         let in_seek_hold = self.seek_hold_until.is_some_and(|u| now < u);
+                        let prev_playing = self.snap.playing;
+                        let est_pos = self.smooth_position_sec();
                         self.snap.connected = sp.active;
                         self.snap.playing = sp.playing;
                         self.snap.duration_sec = sp.duration_sec;
                         self.snap.shuffle_mode = if sp.shuffle { 1 } else { 0 };
                         self.snap.repeat_mode = sp.repeat_mode;
                         self.snap.audio_format = if sp.active {
-                            Some("Spotify".to_string())
+                            Some(if spotify_soloist::is_ready() {
+                                "Lossless".to_string()
+                            } else {
+                                "Spotify".to_string()
+                            })
                         } else {
                             None
                         };
-                        self.snap.bit_depth = None;
-                        self.snap.sample_rate = None;
+                        self.snap.bit_depth = if sp.active && spotify_soloist::is_ready() {
+                            Some(24)
+                        } else {
+                            None
+                        };
+                        self.snap.sample_rate = if sp.active && spotify_soloist::is_ready() {
+                            Some(44100)
+                        } else {
+                            None
+                        };
                         if !dragging_vol && sp.active {
                             self.snap.volume = sp.volume;
                         }
                         if !dragging_seek && (!in_seek_hold || prev_id != next_id) {
-                            self.snap.position_sec = sp.position_sec;
-                            self.snap_synced_at = now;
-                            self.last_agent_pos_sec = sp.position_sec;
+                            let track_changed = prev_id != next_id;
+                            let state_changed = prev_playing != sp.playing;
+                            let drift = (sp.position_sec - est_pos).abs();
+                            if track_changed || state_changed || !sp.playing || drift > 0.45 {
+                                self.snap.position_sec = sp.position_sec;
+                                self.snap_synced_at = now;
+                                self.last_agent_pos_sec = sp.position_sec;
+                            }
+                        }
+                        if !sp.queue.is_empty() {
+                            self.snap.queue = sp
+                                .queue
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, tr)| crate::am_agent::QueueTrackItem {
+                                    track: tr,
+                                    queue_index: i,
+                                    is_current: i == 0,
+                                })
+                                .collect();
+                        } else if let Some(ref np) = sp.now_playing {
+                            if self.snap.queue.is_empty() {
+                                self.snap.queue = vec![crate::am_agent::QueueTrackItem {
+                                    track: np.clone(),
+                                    queue_index: 0,
+                                    is_current: true,
+                                }];
+                            }
                         }
                         self.snap.now_playing = sp.now_playing;
                         self.spotify_active_device = sp.device;
@@ -1461,7 +1500,12 @@ impl AppState {
             self.sync_discord_rpc(false);
         } else if self.active_platform == ActivePlatform::Spotify
             && spotify_api::is_authorized()
-            && now.duration_since(self.last_sp_poll_at) >= Duration::from_millis(1600)
+            && now.duration_since(self.last_sp_poll_at)
+                >= if spotify_soloist::is_ready() {
+                    Duration::from_secs(12)
+                } else {
+                    Duration::from_millis(2000)
+                }
         {
             self.last_sp_poll_at = now;
             self.poll_spotify_playback_now();
@@ -2433,7 +2477,9 @@ impl AppState {
     pub fn send_control(&mut self, action: &str, value: Option<f64>) {
         if self.active_platform == ActivePlatform::Spotify {
             let sp_act = if action == "toggle" {
+                let cur = self.smooth_position_sec();
                 let next_play = !self.snap.playing;
+                self.snap.position_sec = cur;
                 self.snap.playing = next_play;
                 self.snap_synced_at = Instant::now();
                 if next_play { "play" } else { "pause" }
@@ -2448,7 +2494,7 @@ impl AppState {
                         text: format!("Spotify 控制失敗：{e}"),
                         is_error: true,
                     });
-                } else {
+                } else if !spotify_soloist::is_ready() {
                     tokio::time::sleep(Duration::from_millis(320)).await;
                     if let Ok(pb) = spotify_api::get_playback_state().await {
                         let _ = tx.send(UiMsg::SpotifyPlaybackLoaded(pb));
@@ -2601,7 +2647,26 @@ impl AppState {
         });
     }
 
+    pub fn play_spotify_queue_index(&mut self, idx: usize) {
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if let Err(e) = spotify_soloist::play_queue_index(idx) {
+                let _ = tx.send(UiMsg::Toast {
+                    text: format!("切換待播曲目失敗：{e}"),
+                    is_error: true,
+                });
+            }
+        });
+    }
+
     pub fn open_collection(&mut self, card: CollectionCard, card_key: Option<&str>) {
+        if card.col_type == "spotify-artist"
+            || card.col_type == "artists"
+            || card.col_type == "artist"
+        {
+            self.open_artist(card.name, Some(card.id));
+            return;
+        }
         if card.col_type == "stations" || card.col_type == "station" || card.id.starts_with("ra.") {
             self.play_collection_now("stations".to_string(), card.id);
             return;
