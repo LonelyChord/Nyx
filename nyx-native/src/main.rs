@@ -26,6 +26,7 @@ mod physics;
 mod sound_check;
 mod spotify_api;
 mod spotify_player;
+mod spotify_soloist;
 mod squircle;
 mod state;
 mod tray_popup;
@@ -787,7 +788,7 @@ unsafe extern "system" fn wnd_proc(
                             ui::handle_action(&mut ctx.state, UiAction::ApplyProfile, 0.0, 0.0, hwnd);
                         }
                         InputField::NewPlaylistName => ctx.state.submit_create_playlist(),
-                        InputField::SpotifyClientId => ctx.state.start_spotify_login(),
+                        InputField::SpotifyClientId => ctx.state.start_soloist(),
                         InputField::AppleToken => ctx.state.submit_apple_manual_token(),
                         InputField::None => {}
                     }
@@ -1155,6 +1156,7 @@ fn main() {
     app_state.load_home();
     app_state.load_library();
     app_state.auto_start_embedded_spotify();
+    app_state.auto_start_soloist();
     if app_state.active_platform == ActivePlatform::Spotify && spotify_api::is_authorized() {
         app_state.poll_spotify_playback_now();
         app_state.refresh_spotify_devices();
@@ -1260,6 +1262,7 @@ fn main() {
         }
     }
 
+    spotify_soloist::shutdown();
     spotify_player::shutdown();
     sound_check::shutdown();
     unsafe {

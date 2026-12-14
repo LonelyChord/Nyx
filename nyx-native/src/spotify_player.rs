@@ -414,6 +414,67 @@ async fn connect_and_run(
     let initial_volume = cache.volume().unwrap_or(52428); // ~80%
     let session = Session::new(session_config, Some(cache));
 
+    // When official Spotify Soloist is configured, keep librespot in ultra-light SpClient-only
+    // mode (no Rodio sink, no duplicate "Nyx (PC)" Spotify Connect device).
+    if crate::spotify_soloist::has_api_key() {
+        if let Err(e) = session.connect(credentials, true).await {
+            let err_str = e.to_string();
+            let friendly = if err_str.to_lowercase().contains("badcredentials")
+                || err_str.to_lowercase().contains("login")
+            {
+                let _ = fs::remove_file(credentials_file_path());
+                "Spotify 憑證已失效，請重新點選「登入 Spotify」".to_string()
+            } else {
+                format!("Spotify 連線失敗：{err_str}")
+            };
+            update_status(gen, EmbeddedPlayerStatus::Error(friendly), &on_change);
+            return;
+        }
+        let username = session.username();
+        let stored = if let Ok(mut g) = ENGINE.lock() {
+            if g.gen == gen {
+                g.session = Some(session.clone());
+                g.spirc = None;
+                g.status = EmbeddedPlayerStatus::Connected(username.clone());
+                true
+            } else {
+                session.shutdown();
+                false
+            }
+        } else {
+            session.shutdown();
+            false
+        };
+        if !stored {
+            return;
+        }
+        on_change(EmbeddedPlayerStatus::Connected(username));
+        while !session.is_invalid() {
+            let still_mine = ENGINE.lock().map(|g| g.gen == gen).unwrap_or(false);
+            if !still_mine {
+                session.shutdown();
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let should_notify = if let Ok(mut g) = ENGINE.lock() {
+            if g.gen == gen {
+                g.session = None;
+                g.task = None;
+                g.status = EmbeddedPlayerStatus::Disconnected;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_notify {
+            on_change(EmbeddedPlayerStatus::Disconnected);
+        }
+        return;
+    }
+
     let Some(backend) = audio_backend::find(None) else {
         update_status(
             gen,
@@ -625,6 +686,16 @@ pub fn pause_local() {
     if let Ok(g) = ENGINE.lock() {
         if let Some(spirc) = &g.spirc {
             let _ = spirc.pause();
+        }
+    }
+}
+
+/// Disconnect Spirc (when handing audio output over to official Spotify Soloist) while keeping
+/// the librespot Session alive for SpClient Home/Library/Search queries.
+pub fn release_spirc_for_soloist() {
+    if let Ok(g) = ENGINE.lock() {
+        if let Some(spirc) = &g.spirc {
+            let _ = spirc.disconnect(true);
         }
     }
 }

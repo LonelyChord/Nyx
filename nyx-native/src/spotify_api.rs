@@ -7,6 +7,7 @@
 
 use crate::am_agent::AgentTrack;
 use crate::spotify_player;
+use crate::spotify_soloist;
 use crate::state::{ArtistDetail, CollectionCard, CollectionDetail, ShelfData};
 use librespot_core::session::Session;
 use librespot_core::SpotifyUri;
@@ -1030,9 +1031,15 @@ pub async fn fetch_artist_detail(
     })
 }
 
-/// Read live playback state: prefers local 0ms librespot PlayerEvent state, falling back to
-/// SpClient connect-state/v1/cluster if another device was last active.
+/// Read live playback state: prefers official Soloist WS state, then local librespot,
+/// falling back to SpClient connect-state/v1/cluster if another device was last active.
 pub async fn get_playback_state() -> Result<SpotifyPlaybackState, String> {
+    if spotify_soloist::is_ready() {
+        let sol = spotify_soloist::get_live_playback();
+        if sol.active && sol.now_playing.is_some() {
+            return Ok(sol);
+        }
+    }
     let live = spotify_player::get_live_playback();
     if live.active && live.now_playing.is_some() {
         return Ok(live);
@@ -1147,7 +1154,9 @@ pub async fn get_playback_state() -> Result<SpotifyPlaybackState, String> {
 pub async fn get_devices() -> Result<Vec<SpotifyDevice>, String> {
     let mut devs = Vec::new();
     let self_id = spotify_player::device_id();
-    if spotify_player::is_connected() {
+    if spotify_soloist::is_running() {
+        devs.push(spotify_soloist::self_device());
+    } else if spotify_player::is_connected() {
         devs.push(spotify_player::self_device());
     }
     if let Ok(session) = require_session().await {
@@ -1194,6 +1203,9 @@ pub async fn get_devices() -> Result<Vec<SpotifyDevice>, String> {
 }
 
 pub async fn transfer_playback(device_id: &str, _play: bool) -> Result<(), String> {
+    if device_id == "soloist-local" {
+        return spotify_soloist::control("play", None);
+    }
     let self_id = spotify_player::device_id();
     if device_id == self_id {
         return spotify_player::control_local("play", None);
@@ -1219,6 +1231,9 @@ pub async fn play_tracks(
         .take(100)
         .map(|t| format!("spotify:track:{}", t.id))
         .collect();
+    if spotify_soloist::is_running() || spotify_soloist::has_api_key() {
+        return spotify_soloist::play_tracks(&uris, start_idx, shuffle);
+    }
     spotify_player::play_tracks_direct(uris, start_idx, shuffle)
 }
 
@@ -1234,15 +1249,24 @@ pub async fn play_collection(
     } else {
         format!("spotify:playlist:{id}")
     };
+    if spotify_soloist::is_running() || spotify_soloist::has_api_key() {
+        return spotify_soloist::play_context(&uri, false);
+    }
     spotify_player::play_context_direct(uri, 0, false)
 }
 
 pub async fn control(action: &str, value: Option<f64>) -> Result<(), String> {
+    if spotify_soloist::is_running() || spotify_soloist::has_api_key() {
+        return spotify_soloist::control(action, value);
+    }
     spotify_player::control_local(action, value)
 }
 
 pub async fn queue_track(track_id: &str) -> Result<(), String> {
     let uri = format!("spotify:track:{track_id}");
+    if spotify_soloist::is_running() || spotify_soloist::has_api_key() {
+        return spotify_soloist::queue_track(&uri);
+    }
     spotify_player::play_tracks_direct(vec![uri], 0, false)
 }
 

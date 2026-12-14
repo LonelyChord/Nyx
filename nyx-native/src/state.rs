@@ -12,6 +12,7 @@ use crate::physics::{AnimTrack, EaseKind, RectF, Spring1D, SPRING_LYRIC_BLUR, SP
 use crate::settings::{self, GpuiSettings};
 use crate::spotify_api::{self, SpotifyAuth, SpotifyDevice, SpotifyPlaybackState};
 use crate::spotify_player::{self, EmbeddedPlayerStatus};
+use crate::spotify_soloist::{self, SoloistStatus};
 use crate::updater::{self, UpdateCheckResult, UpdateInfo};
 use crate::win_audio::{self, AudioDeviceInfo};
 use serde_json::{json, Value};
@@ -212,6 +213,7 @@ pub enum UiMsg {
     SpotifyPlaybackLoaded(SpotifyPlaybackState),
     SpotifyDevicesLoaded(Vec<SpotifyDevice>),
     SpotifyEngineStatus(EmbeddedPlayerStatus),
+    SoloistStatus(SoloistStatus),
     DetailLoaded(CollectionDetail),
     ArtistLoaded(ArtistDetail),
     LyricsLoaded {
@@ -387,6 +389,8 @@ pub struct AppState {
     pub spotify_device_menu_open: bool,
     pub spotify_error: Option<String>,
     pub sp_engine_status: EmbeddedPlayerStatus,
+    pub soloist_status: SoloistStatus,
+    pub soloist_key_edit_open: bool,
     pub last_sp_poll_at: Instant,
     pub apple_token_input: String,
     pub apple_auth_in_progress: bool,
@@ -548,7 +552,7 @@ impl AppState {
         let (tx, rx) = mpsc::channel();
         let loaded_settings = settings::load_settings();
         spotify_api::init_load_auth();
-        let saved_sp_cid = String::new();
+        let saved_sp_cid = spotify_soloist::load_api_key();
         let init_platform = if loaded_settings.active_platform == "spotify" {
             ActivePlatform::Spotify
         } else {
@@ -588,6 +592,12 @@ impl AppState {
             spotify_device_menu_open: false,
             spotify_error: None,
             sp_engine_status: EmbeddedPlayerStatus::Disconnected,
+            soloist_status: if spotify_soloist::has_api_key() {
+                SoloistStatus::Stopped
+            } else {
+                SoloistStatus::NotConfigured
+            },
+            soloist_key_edit_open: false,
             last_sp_poll_at: now - Duration::from_secs(5),
             apple_token_input: String::new(),
             apple_auth_in_progress: false,
@@ -1093,6 +1103,49 @@ impl AppState {
                                 self.refresh_spotify_devices();
                             }
                         }
+                    }
+                }
+                UiMsg::SoloistStatus(st) => {
+                    let prev = std::mem::replace(&mut self.soloist_status, st.clone());
+                    let now = Instant::now();
+                    match st {
+                        SoloistStatus::Downloading => {
+                            self.toast = Some((
+                                "正在從 Spotify 官方下載 Soloist 無損音訊引擎…".to_string(),
+                                false,
+                                now,
+                                now + Duration::from_secs(6),
+                            ));
+                        }
+                        SoloistStatus::WaitingPair => {
+                            if !matches!(prev, SoloistStatus::WaitingPair | SoloistStatus::Ready) {
+                                self.toast = Some((
+                                    "Soloist 已啟動！請在手機／網頁 Spotify 點選裝置「Nyx (PC)」完成一次性配對"
+                                        .to_string(),
+                                    false,
+                                    now,
+                                    now + Duration::from_secs(8),
+                                ));
+                            }
+                            self.refresh_spotify_devices();
+                        }
+                        SoloistStatus::Ready => {
+                            self.soloist_key_edit_open = false;
+                            if !matches!(prev, SoloistStatus::Ready) {
+                                self.toast = Some((
+                                    "Spotify Soloist 無損引擎「Nyx (PC)」已就緒，可直接出聲播放！"
+                                        .to_string(),
+                                    false,
+                                    now,
+                                    now + Duration::from_secs(4),
+                                ));
+                            }
+                            self.refresh_spotify_devices();
+                        }
+                        SoloistStatus::Error(msg) => {
+                            self.toast = Some((msg, true, now, now + Duration::from_secs(7)));
+                        }
+                        SoloistStatus::Stopped | SoloistStatus::NotConfigured | SoloistStatus::Starting => {}
                     }
                 }
                 UiMsg::DetailLoaded(detail) => {
@@ -2227,7 +2280,74 @@ impl AppState {
         self.refresh_spotify_devices();
     }
 
+    pub fn auto_start_soloist(&mut self) {
+        if !spotify_soloist::has_api_key() {
+            return;
+        }
+        let key = spotify_soloist::load_api_key();
+        self.spotify_client_id_input = key.clone();
+        self.launch_soloist_with_key(key);
+    }
+
+    pub fn start_soloist(&mut self) {
+        let key = self.spotify_client_id_input.trim().to_string();
+        let effective = if key.len() >= 12 {
+            key
+        } else {
+            spotify_soloist::load_api_key()
+        };
+        if effective.len() < 12 {
+            let now = Instant::now();
+            self.toast = Some((
+                "請先貼上有效的 Spotify Soloist API Key".to_string(),
+                true,
+                now,
+                now + Duration::from_secs(4),
+            ));
+            return;
+        }
+        self.soloist_key_edit_open = false;
+        self.focused_input = InputField::None;
+        spotify_player::release_spirc_for_soloist();
+        self.launch_soloist_with_key(effective);
+    }
+
+    fn launch_soloist_with_key(&mut self, key: String) {
+        let tx_st = self.tx.clone();
+        let tx_pb = self.tx.clone();
+        let init_vol = self.settings.volume.clamp(0.0, 1.0);
+        spotify_soloist::start(
+            self.rt.clone(),
+            key,
+            init_vol,
+            move |st| {
+                let _ = tx_st.send(UiMsg::SoloistStatus(st));
+            },
+            move |pb| {
+                let _ = tx_pb.send(UiMsg::SpotifyPlaybackLoaded(pb));
+            },
+        );
+    }
+
+    pub fn stop_soloist(&mut self) {
+        spotify_soloist::shutdown();
+        self.soloist_status = if spotify_soloist::has_api_key() {
+            SoloistStatus::Stopped
+        } else {
+            SoloistStatus::NotConfigured
+        };
+        let now = Instant::now();
+        self.toast = Some((
+            "已停止 Spotify Soloist 音訊引擎".to_string(),
+            false,
+            now,
+            now + Duration::from_secs(3),
+        ));
+        self.refresh_spotify_devices();
+    }
+
     pub fn logout_spotify(&mut self) {
+        spotify_soloist::shutdown();
         spotify_player::disconnect_and_clear();
         self.sp_engine_status = EmbeddedPlayerStatus::Disconnected;
         spotify_api::logout();
@@ -2379,6 +2499,7 @@ impl AppState {
             return;
         }
         // Pause Spotify in background if linked or embedded engine is running
+        spotify_soloist::pause_local();
         spotify_player::pause_local();
         if spotify_api::is_authorized() {
             self.rt.spawn(async {
@@ -2433,6 +2554,7 @@ impl AppState {
             return;
         }
         let is_station = col_type == "stations" || col_type == "station" || id.starts_with("ra.");
+        spotify_soloist::pause_local();
         spotify_player::pause_local();
         if is_station {
             let _ = tx.send(UiMsg::Toast {

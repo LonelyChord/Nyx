@@ -21,12 +21,14 @@ regex = "1"
 windows-numerics = "0.2"
 webview2-com = "0.38"
 librespot-core = { version = "0.8", default-features = false, features = ["native-tls"] }
-librespot-connect = { version = "0.8", default-features = false }
-librespot-metadata = { version = "0.8", default-features = false }
-librespot-playback = { version = "0.8", default-features = false, features = ["rodio-backend"] }
+librespot-connect = { version = "0.8", default-features = false, features = ["native-tls"] }
+librespot-metadata = { version = "0.8", default-features = false, features = ["native-tls"] }
+librespot-playback = { version = "0.8", default-features = false, features = ["rodio-backend", "native-tls"] }
 librespot-protocol = "0.8"
 librespot-oauth = "0.8"
 protobuf = "3"
+tokio-tungstenite = "0.28"
+futures-util = "0.3"
 
 [dependencies.windows]
 version = "0.61"

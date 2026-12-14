@@ -1,0 +1,955 @@
+// Official Spotify Soloist (v2.0+) Headless Native Audio Engine Integration for Nyx Native.
+// Zero Chromium / zero WebView2 — spawns official `soloist.exe` hidden in background with WASAPI
+// 24-bit/44.1kHz Lossless playback, auto-downloads / auto-refreshes expired 90-day builds from
+// Spotify's CDN, and communicates over loopback JSON WebSocket (`--ws 127.0.0.1:0`).
+
+#![allow(dead_code)]
+
+use crate::am_agent::AgentTrack;
+use crate::spotify_api::{SpotifyDevice, SpotifyPlaybackState};
+use futures_util::{SinkExt, StreamExt};
+use once_cell::sync::Lazy;
+use serde_json::{json, Value};
+use std::fs;
+use std::io::Read;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::runtime::Handle;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub const SOLOIST_DOWNLOAD_URL: &str =
+    "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip";
+pub const SOLOIST_DASHBOARD_URL: &str = "https://developer.spotify.com/dashboard";
+pub const SOLOIST_DEVICE_NAME: &str = "Nyx (PC)";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SoloistStatus {
+    NotConfigured,
+    Stopped,
+    Downloading,
+    Starting,
+    WaitingPair,
+    Ready,
+    Error(String),
+}
+
+struct SoloistInner {
+    gen: u64,
+    status: SoloistStatus,
+    child: Option<Child>,
+    ws_tx: Option<mpsc::UnboundedSender<String>>,
+    task: Option<JoinHandle<()>>,
+}
+
+static STATE: Lazy<Mutex<SoloistInner>> = Lazy::new(|| {
+    Mutex::new(SoloistInner {
+        gen: 0,
+        status: SoloistStatus::NotConfigured,
+        child: None,
+        ws_tx: None,
+        task: None,
+    })
+});
+
+static LIVE_PLAYBACK: Lazy<Mutex<SpotifyPlaybackState>> =
+    Lazy::new(|| Mutex::new(SpotifyPlaybackState::default()));
+
+fn app_data_root() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join("com.bocchi.applemusic.custom");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn local_bin_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join("Nyx").join("soloist");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn binary_path() -> PathBuf {
+    local_bin_dir().join("soloist.exe")
+}
+
+fn data_dir() -> PathBuf {
+    let d = app_data_root().join("soloist_data");
+    let _ = fs::create_dir_all(&d);
+    d
+}
+
+fn cache_dir() -> PathBuf {
+    let d = local_bin_dir().join("cache");
+    let _ = fs::create_dir_all(&d);
+    d
+}
+
+fn key_file_path() -> PathBuf {
+    app_data_root().join("soloist_api_key.txt")
+}
+
+pub fn load_api_key() -> String {
+    fs::read_to_string(key_file_path())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+pub fn save_api_key(key: &str) {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        let _ = fs::remove_file(key_file_path());
+    } else {
+        let _ = fs::write(key_file_path(), trimmed);
+    }
+}
+
+pub fn has_api_key() -> bool {
+    load_api_key().len() >= 12
+}
+
+pub fn get_status() -> SoloistStatus {
+    STATE
+        .lock()
+        .map(|g| g.status.clone())
+        .unwrap_or(SoloistStatus::NotConfigured)
+}
+
+pub fn is_ready() -> bool {
+    matches!(get_status(), SoloistStatus::Ready)
+}
+
+pub fn is_running() -> bool {
+    matches!(
+        get_status(),
+        SoloistStatus::Downloading
+            | SoloistStatus::Starting
+            | SoloistStatus::WaitingPair
+            | SoloistStatus::Ready
+    )
+}
+
+pub fn get_live_playback() -> SpotifyPlaybackState {
+    LIVE_PLAYBACK
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+pub fn self_device() -> SpotifyDevice {
+    let vol_pct = LIVE_PLAYBACK
+        .lock()
+        .map(|g| (g.volume.clamp(0.0, 1.0) * 100.0).round() as u32)
+        .unwrap_or(75);
+    SpotifyDevice {
+        id: "soloist-local".to_string(),
+        name: SOLOIST_DEVICE_NAME.to_string(),
+        device_type: "Soloist (Lossless)".to_string(),
+        is_active: is_ready(),
+        volume_percent: vol_pct,
+    }
+}
+
+fn set_status(
+    gen: u64,
+    st: SoloistStatus,
+    on_change: &Arc<dyn Fn(SoloistStatus) + Send + Sync>,
+) -> bool {
+    let ok = if let Ok(mut g) = STATE.lock() {
+        if g.gen == gen {
+            g.status = st.clone();
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if ok {
+        on_change(st);
+    }
+    ok
+}
+
+fn kill_child_locked(g: &mut SoloistInner) {
+    g.ws_tx = None;
+    if let Some(mut ch) = g.child.take() {
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+}
+
+/// Start (or auto-download & start) the headless official Spotify Soloist daemon + WS bridge.
+pub fn start<F, P>(rt: Handle, api_key: String, initial_volume_0_1: f64, on_change: F, on_playback: P)
+where
+    F: Fn(SoloistStatus) + Send + Sync + 'static,
+    P: Fn(SpotifyPlaybackState) + Send + Sync + 'static,
+{
+    let key = api_key.trim().to_string();
+    if key.len() < 12 {
+        on_change(SoloistStatus::Error(
+            "請先貼上有效的 Spotify Soloist API Key".to_string(),
+        ));
+        return;
+    }
+    save_api_key(&key);
+
+    let on_change: Arc<dyn Fn(SoloistStatus) + Send + Sync> = Arc::new(on_change);
+    let on_playback: Arc<dyn Fn(SpotifyPlaybackState) + Send + Sync> = Arc::new(on_playback);
+
+    let gen = {
+        let Ok(mut g) = STATE.lock() else {
+            return;
+        };
+        g.gen = g.gen.wrapping_add(1);
+        kill_child_locked(&mut g);
+        if let Some(old) = g.task.take() {
+            old.abort();
+        }
+        g.status = SoloistStatus::Starting;
+        g.gen
+    };
+
+    let init_vol = (initial_volume_0_1.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let handle = rt.spawn(async move {
+        run_soloist_lifecycle(gen, key, init_vol, on_change, on_playback).await;
+    });
+
+    if let Ok(mut g) = STATE.lock() {
+        if g.gen == gen {
+            g.task = Some(handle);
+        } else {
+            handle.abort();
+        }
+    }
+}
+
+async fn ensure_binary(force_redownload: bool) -> Result<PathBuf, String> {
+    let exe = binary_path();
+    if !force_redownload && exe.is_file() {
+        return Ok(exe);
+    }
+    let dir = local_bin_dir();
+    let zip_path = dir.join("soloist_release_windows_x86_64.zip");
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(90))
+        .user_agent("NyxNative/0.5")
+        .build()
+        .map_err(|e| format!("建立下載連線失敗：{e}"))?;
+
+    let resp = client
+        .get(SOLOIST_DOWNLOAD_URL)
+        .send()
+        .await
+        .map_err(|e| format!("下載 Spotify Soloist 失敗：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Spotify Soloist 官方下載伺服器回應 {}",
+            resp.status().as_u16()
+        ));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("讀取 Soloist 壓縮檔失敗：{e}"))?;
+    fs::write(&zip_path, &bytes).map_err(|e| format!("寫入 Soloist 暫存檔失敗：{e}"))?;
+
+    let zip_clone = zip_path.clone();
+    let dir_clone = dir.clone();
+    let extract_res = tokio::task::spawn_blocking(move || {
+        let script = format!(
+            "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+            zip_clone.to_string_lossy().replace('\'', "''"),
+            dir_clone.to_string_lossy().replace('\'', "''")
+        );
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+    })
+    .await
+    .map_err(|e| format!("解壓執行緒異常：{e}"))?
+    .map_err(|e| format!("無法執行 PowerShell 解壓：{e}"))?;
+
+    let _ = fs::remove_file(&zip_path);
+    if !extract_res.status.success() || !exe.is_file() {
+        let stderr = String::from_utf8_lossy(&extract_res.stderr);
+        return Err(format!("解壓 soloist.exe 失敗：{}", stderr.trim()));
+    }
+    Ok(exe)
+}
+
+async fn run_soloist_lifecycle(
+    gen: u64,
+    api_key: String,
+    init_vol: u32,
+    on_change: Arc<dyn Fn(SoloistStatus) + Send + Sync>,
+    on_playback: Arc<dyn Fn(SpotifyPlaybackState) + Send + Sync>,
+) {
+    let mut force_redownload = !binary_path().is_file();
+
+    for attempt in 0..2 {
+        if force_redownload {
+            if !set_status(gen, SoloistStatus::Downloading, &on_change) {
+                return;
+            }
+        } else if !set_status(gen, SoloistStatus::Starting, &on_change) {
+            return;
+        }
+
+        let exe = match ensure_binary(force_redownload).await {
+            Ok(p) => p,
+            Err(e) => {
+                set_status(gen, SoloistStatus::Error(e), &on_change);
+                return;
+            }
+        };
+
+        if !set_status(gen, SoloistStatus::Starting, &on_change) {
+            return;
+        }
+
+        let ddir = data_dir();
+        let cdir = cache_dir();
+        let port_file = ddir.join("ws.port");
+        let addr_file = ddir.join("ws.addr");
+        let _ = fs::remove_file(&port_file);
+        let _ = fs::remove_file(&addr_file);
+
+        let spawn_res = Command::new(&exe)
+            .args([
+                "--device-name",
+                SOLOIST_DEVICE_NAME,
+                "--api-key",
+                &api_key,
+                "--data-dir",
+                &ddir.to_string_lossy(),
+                "--cache-dir",
+                &cdir.to_string_lossy(),
+                "--cache-size",
+                "256",
+                "--initial-volume",
+                &init_vol.clamp(0, 100).to_string(),
+                "--ws",
+                "127.0.0.1:0",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn();
+
+        let child = match spawn_res {
+            Ok(c) => c,
+            Err(e) => {
+                set_status(
+                    gen,
+                    SoloistStatus::Error(format!("啟動 soloist.exe 失敗：{e}")),
+                    &on_change,
+                );
+                return;
+            }
+        };
+
+        let stored = if let Ok(mut g) = STATE.lock() {
+            if g.gen == gen {
+                g.child = Some(child);
+                true
+            } else {
+                let mut c = child;
+                let _ = c.kill();
+                false
+            }
+        } else {
+            let mut c = child;
+            let _ = c.kill();
+            false
+        };
+        if !stored {
+            return;
+        }
+
+        // Wait up to 8s for soloist.exe to bind loopback WS port & write ws.port
+        let mut ws_port: Option<u16> = None;
+        let mut exited_code: Option<(i32, String)> = None;
+        for _ in 0..55 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if let Ok(raw) = fs::read_to_string(&port_file) {
+                if let Ok(p) = raw.trim().parse::<u16>() {
+                    if p > 0 {
+                        ws_port = Some(p);
+                        break;
+                    }
+                }
+            }
+            if let Ok(mut g) = STATE.lock() {
+                if g.gen != gen {
+                    return;
+                }
+                if let Some(ref mut ch) = g.child {
+                    if let Ok(Some(st)) = ch.try_wait() {
+                        let code = st.code().unwrap_or(-1);
+                        let mut err_txt = String::new();
+                        if let Some(mut se) = ch.stderr.take() {
+                            let _ = se.read_to_string(&mut err_txt);
+                        }
+                        g.child = None;
+                        exited_code = Some((code, err_txt));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some((code, err_txt)) = exited_code {
+            // Exit code 10 = 90-day Soloist binary expired -> auto-redownload once!
+            if code == 10 && attempt == 0 {
+                force_redownload = true;
+                continue;
+            }
+            let detail = err_txt
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("請確認 Soloist API Key 是否有效且為 Spotify Premium 帳戶");
+            set_status(
+                gen,
+                SoloistStatus::Error(format!("Soloist 啟動中止 (code {code})：{detail}")),
+                &on_change,
+            );
+            return;
+        }
+
+        let Some(port) = ws_port else {
+            if let Ok(mut g) = STATE.lock() {
+                if g.gen == gen {
+                    kill_child_locked(&mut g);
+                }
+            }
+            set_status(
+                gen,
+                SoloistStatus::Error("Soloist 本地 WebSocket 啟動逾時".to_string()),
+                &on_change,
+            );
+            return;
+        };
+
+        let addr = fs::read_to_string(&addr_file)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        let ws_url = format!("ws://{addr}:{port}");
+
+        match tokio_tungstenite::connect_async(&ws_url).await {
+            Ok((ws_stream, _)) => {
+                let (mut ws_write, mut ws_read) = ws_stream.split();
+                let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+
+                let stored_tx = if let Ok(mut g) = STATE.lock() {
+                    if g.gen == gen {
+                        g.ws_tx = Some(tx.clone());
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !stored_tx {
+                    return;
+                }
+
+                // Request initial snapshots right after connecting
+                let _ = tx.send(
+                    json!({ "type": "command", "command": "get_auth_state" }).to_string(),
+                );
+                let _ = tx.send(
+                    json!({ "type": "command", "command": "get_playback_state" }).to_string(),
+                );
+                let _ = set_status(gen, SoloistStatus::WaitingPair, &on_change);
+
+                let writer = tokio::spawn(async move {
+                    while let Some(msg) = rx.recv().await {
+                        if ws_write.send(WsMessage::Text(msg.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                while let Some(frame) = ws_read.next().await {
+                    let Ok(msg) = frame else {
+                        break;
+                    };
+                    if let WsMessage::Text(txt) = msg {
+                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                            handle_ws_event(gen, &v, &on_change, &on_playback);
+                        }
+                    } else if matches!(msg, WsMessage::Close(_)) {
+                        break;
+                    }
+                }
+
+                writer.abort();
+                if let Ok(mut g) = STATE.lock() {
+                    if g.gen == gen {
+                        kill_child_locked(&mut g);
+                        g.status = SoloistStatus::Stopped;
+                        drop(g);
+                        on_change(SoloistStatus::Stopped);
+                    }
+                }
+                return;
+            }
+            Err(e) => {
+                if let Ok(mut g) = STATE.lock() {
+                    if g.gen == gen {
+                        kill_child_locked(&mut g);
+                    }
+                }
+                set_status(
+                    gen,
+                    SoloistStatus::Error(format!("連線至 Soloist WebSocket 失敗：{e}")),
+                    &on_change,
+                );
+                return;
+            }
+        }
+    }
+}
+
+fn cover_from_visual(vis: Option<&Value>) -> (String, String) {
+    let Some(v) = vis else {
+        return (String::new(), String::new());
+    };
+    let cov = v.get("cover").unwrap_or(v);
+    if let Some(s) = cov.as_str() {
+        let u = normalize_img_url(s);
+        return (u.clone(), u);
+    }
+    let pick = |keys: &[&str]| -> String {
+        for k in keys {
+            if let Some(s) = cov.get(*k).and_then(Value::as_str) {
+                let u = normalize_img_url(s);
+                if !u.is_empty() {
+                    return u;
+                }
+            }
+        }
+        String::new()
+    };
+    let big = pick(&["xlarge", "large", "default", "small", "url", "uri"]);
+    let sm = pick(&["small", "default", "large", "xlarge", "url", "uri"]);
+    (big.clone(), if sm.is_empty() { big } else { sm })
+}
+
+fn normalize_img_url(raw: &str) -> String {
+    let t = raw.trim();
+    if t.starts_with("http://") || t.starts_with("https://") {
+        t.to_string()
+    } else if let Some(rest) = t.strip_prefix("spotify:image:") {
+        format!("https://i.scdn.co/image/{rest}")
+    } else {
+        String::new()
+    }
+}
+
+fn parse_soloist_item(item: &Value) -> Option<AgentTrack> {
+    let uri = item.get("uri").and_then(Value::as_str).unwrap_or("");
+    let id = uri.rsplit(':').next().unwrap_or("").to_string();
+    let dec = item.get("decorations").unwrap_or(item);
+    let title = dec
+        .pointer("/identity/name")
+        .or_else(|| item.pointer("/identity/name"))
+        .or_else(|| item.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if id.is_empty() || title.is_empty() {
+        return None;
+    }
+    let artist = dec
+        .get("creators")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| {
+                    c.pointer("/identity/name")
+                        .or_else(|| c.pointer("/decorations/identity/name"))
+                        .or_else(|| c.get("name"))
+                        .and_then(Value::as_str)
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let album = dec
+        .pointer("/parent/entity/identity/name")
+        .or_else(|| dec.pointer("/parent/entity/decorations/identity/name"))
+        .or_else(|| dec.pointer("/parent/identity/name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let (mut art, mut art_sm) = cover_from_visual(
+        dec.get("visual_identity")
+            .or_else(|| dec.pointer("/parent/entity/visual_identity"))
+            .or_else(|| dec.pointer("/parent/entity/decorations/visual_identity")),
+    );
+    if art.is_empty() {
+        let (p_art, p_sm) = cover_from_visual(
+            dec.pointer("/parent/entity/visual_identity")
+                .or_else(|| dec.pointer("/parent/entity/decorations/visual_identity")),
+        );
+        art = p_art;
+        art_sm = p_sm;
+    }
+    let dur_ms = dec
+        .pointer("/playback/duration_ms")
+        .or_else(|| item.get("duration_ms"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    Some(AgentTrack {
+        id: id.clone(),
+        catalog_id: id,
+        title,
+        artist,
+        album,
+        artwork: art.clone(),
+        artwork_small: if art_sm.is_empty() { art } else { art_sm },
+        bg_color: String::new(),
+        duration_ms: dur_ms,
+        kind: "spotify-track".to_string(),
+        audio_traits: vec!["lossless".to_string()],
+    })
+}
+
+fn handle_ws_event(
+    gen: u64,
+    v: &Value,
+    on_change: &Arc<dyn Fn(SoloistStatus) + Send + Sync>,
+    on_playback: &Arc<dyn Fn(SpotifyPlaybackState) + Send + Sync>,
+) {
+    let ev_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+    match ev_type {
+        "auth_state" => {
+            let logged_in = v.get("logged_in").and_then(Value::as_bool).unwrap_or(false);
+            let next = if logged_in {
+                SoloistStatus::Ready
+            } else {
+                SoloistStatus::WaitingPair
+            };
+            set_status(gen, next, on_change);
+        }
+        "playback_state" => {
+            // Receiving playback_state also proves the user is logged in
+            set_status(gen, SoloistStatus::Ready, on_change);
+            let snap_opt = {
+                let Ok(mut lp) = LIVE_PLAYBACK.lock() else {
+                    return;
+                };
+                if let Some(st) = v.get("status").and_then(Value::as_str) {
+                    lp.playing = st == "playing";
+                    lp.active = st != "idle" || v.get("item").is_some_and(|i| !i.is_null());
+                }
+                if let Some(item) = v.get("item").filter(|i| i.is_object()) {
+                    if let Some(tr) = parse_soloist_item(item) {
+                        lp.duration_sec = tr.duration_ms as f64 / 1000.0;
+                        lp.now_playing = Some(tr);
+                        lp.active = true;
+                    }
+                }
+                if let Some(pos_ms) = v
+                    .pointer("/position/position_ms")
+                    .or_else(|| v.get("position_ms"))
+                    .and_then(Value::as_f64)
+                {
+                    lp.position_sec = (pos_ms / 1000.0).max(0.0);
+                }
+                if let Some(vol) = v.get("volume").and_then(Value::as_f64) {
+                    lp.volume = (vol / 100.0).clamp(0.0, 1.0);
+                }
+                if let Some(opts) = v.get("options") {
+                    if let Some(sh) = opts.get("shuffle").and_then(Value::as_bool) {
+                        lp.shuffle = sh;
+                    }
+                    if let Some(rep) = opts.get("repeat").and_then(Value::as_str) {
+                        lp.repeat_mode = match rep {
+                            "track" => 1,
+                            "context" => 2,
+                            _ => 0,
+                        };
+                    }
+                }
+                lp.device = Some(SpotifyDevice {
+                    id: "soloist-local".to_string(),
+                    name: SOLOIST_DEVICE_NAME.to_string(),
+                    device_type: "Soloist (Lossless)".to_string(),
+                    is_active: true,
+                    volume_percent: (lp.volume * 100.0).round() as u32,
+                });
+                Some(lp.clone())
+            };
+            if let Some(snap) = snap_opt {
+                on_playback(snap);
+            }
+        }
+        "track_changed" => {
+            if let Some(item) = v.get("item").filter(|i| i.is_object()) {
+                if let Some(tr) = parse_soloist_item(item) {
+                    let snap = {
+                        let Ok(mut lp) = LIVE_PLAYBACK.lock() else {
+                            return;
+                        };
+                        lp.duration_sec = tr.duration_ms as f64 / 1000.0;
+                        lp.now_playing = Some(tr);
+                        lp.position_sec = 0.0;
+                        lp.active = true;
+                        lp.device = Some(SpotifyDevice {
+                            id: "soloist-local".to_string(),
+                            name: SOLOIST_DEVICE_NAME.to_string(),
+                            device_type: "Soloist (Lossless)".to_string(),
+                            is_active: true,
+                            volume_percent: (lp.volume * 100.0).round() as u32,
+                        });
+                        lp.clone()
+                    };
+                    on_playback(snap);
+                }
+            }
+        }
+        "playback_changed" => {
+            if let Some(st) = v.get("status").and_then(Value::as_str) {
+                let snap = {
+                    let Ok(mut lp) = LIVE_PLAYBACK.lock() else {
+                        return;
+                    };
+                    lp.playing = st == "playing";
+                    if st == "playing" || st == "paused" || st == "buffering" {
+                        lp.active = true;
+                    }
+                    lp.clone()
+                };
+                on_playback(snap);
+            }
+        }
+        "position_sync" => {
+            if let Some(pos_ms) = v
+                .pointer("/position/position_ms")
+                .or_else(|| v.get("position_ms"))
+                .and_then(Value::as_f64)
+            {
+                let snap = {
+                    let Ok(mut lp) = LIVE_PLAYBACK.lock() else {
+                        return;
+                    };
+                    lp.position_sec = (pos_ms / 1000.0).max(0.0);
+                    if let Some(spd) = v
+                        .pointer("/position/speed")
+                        .or_else(|| v.get("speed"))
+                        .and_then(Value::as_f64)
+                    {
+                        lp.playing = spd > 0.01;
+                    }
+                    lp.clone()
+                };
+                on_playback(snap);
+            }
+        }
+        "volume_changed" => {
+            if let Some(vol) = v.get("volume").and_then(Value::as_f64) {
+                let snap = {
+                    let Ok(mut lp) = LIVE_PLAYBACK.lock() else {
+                        return;
+                    };
+                    let v_norm = (vol / 100.0).clamp(0.0, 1.0);
+                    lp.volume = v_norm;
+                    if let Some(ref mut d) = lp.device {
+                        d.volume_percent = (v_norm * 100.0).round() as u32;
+                    }
+                    lp.clone()
+                };
+                on_playback(snap);
+            }
+        }
+        "options_changed" => {
+            let snap = {
+                let Ok(mut lp) = LIVE_PLAYBACK.lock() else {
+                    return;
+                };
+                let opts = v.get("options").unwrap_or(v);
+                if let Some(sh) = opts.get("shuffle").and_then(Value::as_bool) {
+                    lp.shuffle = sh;
+                }
+                if let Some(rep) = opts.get("repeat").and_then(Value::as_str) {
+                    lp.repeat_mode = match rep {
+                        "track" => 1,
+                        "context" => 2,
+                        _ => 0,
+                    };
+                }
+                lp.clone()
+            };
+            on_playback(snap);
+        }
+        _ => {}
+    }
+}
+
+fn send_ws_json(payload: Value) -> Result<(), String> {
+    let tx = STATE
+        .lock()
+        .ok()
+        .and_then(|g| g.ws_tx.clone())
+        .ok_or_else(|| {
+            if has_api_key() {
+                "Soloist 音訊引擎尚未就緒，請確認已完成手機／網頁版 Spotify 選取「Nyx (PC)」配對"
+                    .to_string()
+            } else {
+                "請先到「外觀與設定」貼上 Spotify Soloist API Key 以啟用官方無損出聲引擎"
+                    .to_string()
+            }
+        })?;
+    tx.send(payload.to_string())
+        .map_err(|_| "Soloist 本地 WebSocket 連線已中斷".to_string())
+}
+
+pub fn pause_local() {
+    if is_ready() {
+        let _ = send_ws_json(json!({ "type": "command", "command": "pause" }));
+    }
+}
+
+pub fn play_tracks(uris: &[String], start_idx: usize, shuffle: bool) -> Result<(), String> {
+    if !is_ready() {
+        return Err(if matches!(get_status(), SoloistStatus::WaitingPair) {
+            "請先在手機或網頁 Spotify 的裝置列表點選「Nyx (PC)」完成一次性配對！".to_string()
+        } else {
+            "請先於「外觀與設定」貼上 Spotify Soloist API Key 啟動官方無損音訊引擎".to_string()
+        });
+    }
+    if uris.is_empty() {
+        return Err("沒有可播放的 Spotify 曲目".to_string());
+    }
+    let idx = start_idx.min(uris.len().saturating_sub(1));
+    let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
+    let _ = send_ws_json(json!({ "type": "command", "command": "set_shuffle", "enabled": shuffle }));
+    send_ws_json(json!({
+        "type": "command",
+        "command": "play",
+        "uri": uris[idx]
+    }))?;
+    // Queue upcoming tracks so playback flows naturally through the album/playlist
+    for u in uris.iter().skip(idx + 1).take(12) {
+        let _ = send_ws_json(json!({
+            "type": "command",
+            "command": "add_to_queue",
+            "uri": u
+        }));
+    }
+    Ok(())
+}
+
+pub fn play_context(uri: &str, shuffle: bool) -> Result<(), String> {
+    if !is_ready() {
+        return Err(if matches!(get_status(), SoloistStatus::WaitingPair) {
+            "請先在手機或網頁 Spotify 的裝置列表點選「Nyx (PC)」完成一次性配對！".to_string()
+        } else {
+            "請先於「外觀與設定」貼上 Spotify Soloist API Key 啟動官方無損音訊引擎".to_string()
+        });
+    }
+    let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
+    let _ = send_ws_json(json!({ "type": "command", "command": "set_shuffle", "enabled": shuffle }));
+    send_ws_json(json!({
+        "type": "command",
+        "command": "play",
+        "uri": uri
+    }))
+}
+
+pub fn queue_track(uri: &str) -> Result<(), String> {
+    if !is_ready() {
+        return Err("Soloist 尚未就緒".to_string());
+    }
+    send_ws_json(json!({
+        "type": "command",
+        "command": "add_to_queue",
+        "uri": uri
+    }))
+}
+
+pub fn control(action: &str, value: Option<f64>) -> Result<(), String> {
+    if !is_ready() {
+        return Err(if matches!(get_status(), SoloistStatus::WaitingPair) {
+            "請先在手機或網頁 Spotify 的裝置列表點選「Nyx (PC)」完成一次性配對！".to_string()
+        } else {
+            "Soloist 音訊引擎尚未就緒".to_string()
+        });
+    }
+    match action {
+        "play" => {
+            let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
+            send_ws_json(json!({ "type": "command", "command": "play" }))
+        }
+        "pause" => send_ws_json(json!({ "type": "command", "command": "pause" })),
+        "toggle" => {
+            let playing = LIVE_PLAYBACK.lock().map(|g| g.playing).unwrap_or(false);
+            if playing {
+                send_ws_json(json!({ "type": "command", "command": "pause" }))
+            } else {
+                let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
+                send_ws_json(json!({ "type": "command", "command": "play" }))
+            }
+        }
+        "next" => send_ws_json(json!({ "type": "command", "command": "next" })),
+        "prev" => send_ws_json(json!({ "type": "command", "command": "previous" })),
+        "seek" => {
+            let ms = (value.unwrap_or(0.0).max(0.0) * 1000.0).round() as u64;
+            send_ws_json(json!({ "type": "command", "command": "seek", "position_ms": ms }))
+        }
+        "volume" => {
+            let pct = (value.unwrap_or(0.75).clamp(0.0, 1.0) * 100.0).round() as u32;
+            send_ws_json(json!({ "type": "command", "command": "set_volume", "volume": pct }))
+        }
+        "shuffle" => {
+            let en = value.unwrap_or(0.0) > 0.5;
+            send_ws_json(json!({ "type": "command", "command": "set_shuffle", "enabled": en }))
+        }
+        "repeat" => {
+            let st = match value.unwrap_or(0.0).round() as u8 {
+                1 => "track",
+                2 => "context",
+                _ => "off",
+            };
+            send_ws_json(json!({ "type": "command", "command": "set_repeat", "state": st }))
+        }
+        _ => Ok(()),
+    }
+}
+
+pub fn shutdown() {
+    if let Ok(mut g) = STATE.lock() {
+        g.gen = g.gen.wrapping_add(1);
+        kill_child_locked(&mut g);
+        if let Some(t) = g.task.take() {
+            t.abort();
+        }
+        g.status = if has_api_key() {
+            SoloistStatus::Stopped
+        } else {
+            SoloistStatus::NotConfigured
+        };
+    }
+}
