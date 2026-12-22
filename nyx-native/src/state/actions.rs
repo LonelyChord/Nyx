@@ -1231,6 +1231,168 @@ impl AppState {
         });
     }
 
+    pub fn init_smtc(&mut self, hwnd: windows::Win32::Foundation::HWND, wake_msg: u32) {
+        self.smtc = crate::smtc::SmtcBridge::new(hwnd, wake_msg, self.tx.clone());
+        self.sync_smtc(true);
+    }
+
+    pub fn shutdown_smtc(&mut self) {
+        if let Some(mut bridge) = self.smtc.take() {
+            bridge.clear();
+        }
+    }
+
+    pub fn sync_smtc(&mut self, force: bool) {
+        let Some(mut smtc) = self.smtc.take() else {
+            return;
+        };
+        let mut chosen = self.active_platform;
+        let (meta, playing, pos_sec, dur_sec, shuffle, repeat_mode) = if self.snap.playing {
+            let m = self.snap.now_playing.as_ref().map(|tr| crate::smtc::SmtcMetadata {
+                track_id: tr.effective_id().to_string(),
+                title: tr.title.clone(),
+                artist: tr.artist.clone(),
+                album: tr.album.clone(),
+                artwork_url: tr.artwork.clone(),
+            });
+            (
+                m,
+                true,
+                self.smooth_position_sec(),
+                self.snap.duration_sec,
+                self.snap.shuffle_mode > 0,
+                self.snap.repeat_mode,
+            )
+        } else if self.active_platform == ActivePlatform::AppleMusic
+            && spotify_soloist::is_ready()
+        {
+            let sp = spotify_soloist::get_live_playback();
+            if sp.playing {
+                chosen = ActivePlatform::Spotify;
+                let m = sp.now_playing.as_ref().map(|tr| crate::smtc::SmtcMetadata {
+                    track_id: format!("sp:{}", tr.effective_id()),
+                    title: tr.title.clone(),
+                    artist: tr.artist.clone(),
+                    album: tr.album.clone(),
+                    artwork_url: tr.artwork.clone(),
+                });
+                (m, true, sp.position_sec, sp.duration_sec, sp.shuffle, sp.repeat_mode)
+            } else {
+                let m = self.snap.now_playing.as_ref().map(|tr| crate::smtc::SmtcMetadata {
+                    track_id: tr.effective_id().to_string(),
+                    title: tr.title.clone(),
+                    artist: tr.artist.clone(),
+                    album: tr.album.clone(),
+                    artwork_url: tr.artwork.clone(),
+                });
+                (
+                    m,
+                    false,
+                    self.smooth_position_sec(),
+                    self.snap.duration_sec,
+                    self.snap.shuffle_mode > 0,
+                    self.snap.repeat_mode,
+                )
+            }
+        } else if self.active_platform == ActivePlatform::Spotify {
+            let am = am_agent::get_snapshot();
+            if am.playing {
+                chosen = ActivePlatform::AppleMusic;
+                let m = am.now_playing.as_ref().map(|tr| crate::smtc::SmtcMetadata {
+                    track_id: tr.effective_id().to_string(),
+                    title: tr.title.clone(),
+                    artist: tr.artist.clone(),
+                    album: tr.album.clone(),
+                    artwork_url: tr.artwork.clone(),
+                });
+                (
+                    m,
+                    true,
+                    am.position_sec,
+                    am.duration_sec,
+                    am.shuffle_mode > 0,
+                    am.repeat_mode,
+                )
+            } else {
+                let m = self.snap.now_playing.as_ref().map(|tr| crate::smtc::SmtcMetadata {
+                    track_id: format!("sp:{}", tr.effective_id()),
+                    title: tr.title.clone(),
+                    artist: tr.artist.clone(),
+                    album: tr.album.clone(),
+                    artwork_url: tr.artwork.clone(),
+                });
+                (
+                    m,
+                    false,
+                    self.smooth_position_sec(),
+                    self.snap.duration_sec,
+                    self.snap.shuffle_mode > 0,
+                    self.snap.repeat_mode,
+                )
+            }
+        } else {
+            let m = self.snap.now_playing.as_ref().map(|tr| crate::smtc::SmtcMetadata {
+                track_id: tr.effective_id().to_string(),
+                title: tr.title.clone(),
+                artist: tr.artist.clone(),
+                album: tr.album.clone(),
+                artwork_url: tr.artwork.clone(),
+            });
+            (
+                m,
+                false,
+                self.smooth_position_sec(),
+                self.snap.duration_sec,
+                self.snap.shuffle_mode > 0,
+                self.snap.repeat_mode,
+            )
+        };
+
+        self.smtc_platform = chosen;
+        smtc.sync(
+            meta.as_ref(),
+            playing,
+            pos_sec,
+            dur_sec,
+            shuffle,
+            repeat_mode,
+            force,
+        );
+        self.smtc = Some(smtc);
+    }
+
+    pub fn handle_smtc_command(&mut self, cmd: crate::smtc::SmtcCommand) {
+        let (action, value) = match cmd {
+            crate::smtc::SmtcCommand::Play => ("play", None),
+            crate::smtc::SmtcCommand::Pause => ("pause", None),
+            crate::smtc::SmtcCommand::Next => ("next", None),
+            crate::smtc::SmtcCommand::Prev => ("prev", None),
+            crate::smtc::SmtcCommand::Seek(sec) => ("seek", Some(sec)),
+            crate::smtc::SmtcCommand::SetShuffle(on) => ("shuffle", Some(if on { 1.0 } else { 0.0 })),
+            crate::smtc::SmtcCommand::SetRepeat(mode) => ("repeat", Some(mode as f64)),
+        };
+        if self.smtc_platform == self.active_platform {
+            self.send_control(action, value);
+        } else {
+            match self.smtc_platform {
+                ActivePlatform::Spotify => {
+                    let _ = self.playback_cmd_tx.send(PlaybackCmd::SpotifyControl {
+                        action: action.to_string(),
+                        value,
+                        starting_play: action == "play",
+                    });
+                }
+                ActivePlatform::AppleMusic => {
+                    let _ = self.playback_cmd_tx.send(PlaybackCmd::AppleControl {
+                        action: action.to_string(),
+                        value,
+                    });
+                }
+            }
+        }
+        self.sync_smtc(true);
+    }
+
     pub fn fonts_cache_dir() -> PathBuf {
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)

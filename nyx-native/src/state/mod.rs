@@ -290,6 +290,7 @@ pub enum UiMsg {
     UpdateReadyToRestart,
     UpdateFailed(String),
     SpotifyError(String),
+    SmtcCmd(crate::smtc::SmtcCommand),
     Toast {
         text: String,
         is_error: bool,
@@ -508,6 +509,10 @@ pub struct AppState {
     last_rpc_pos: f64,
     last_rpc_at: Option<Instant>,
 
+    // Windows Native SMTC bridge
+    pub(crate) smtc: Option<crate::smtc::SmtcBridge>,
+    pub(crate) smtc_platform: ActivePlatform,
+
     // Toast
     pub toast: Option<(String, bool, Instant, Instant)>,
 }
@@ -721,6 +726,8 @@ impl AppState {
             last_rpc_key: String::new(),
             last_rpc_pos: 0.0,
             last_rpc_at: None,
+            smtc: None,
+            smtc_platform: init_platform,
             toast: None,
         };
 

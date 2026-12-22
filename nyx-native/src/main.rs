@@ -11,6 +11,7 @@ mod gpu;
 mod icons;
 mod lyrics_ext;
 mod physics;
+mod smtc;
 mod sound_check;
 mod spotify_api;
 mod spotify_player;
@@ -133,6 +134,7 @@ fn utf16_idx_to_byte(s: &str, idx: usize) -> usize {
 }
 const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_NYX_ACTIVATE: u32 = WM_APP + 2;
+const WM_SMTC_WAKE: u32 = WM_APP + 3;
 const TRAY_ICON_ID: u32 = 1;
 const TRAY_CMD_SHOW: usize = 1001;
 const TRAY_CMD_TOGGLE: usize = 1002;
@@ -1308,6 +1310,8 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
 
+        WM_SMTC_WAKE => LRESULT(0),
+
         WM_TRAYICON => {
             let ev = (lparam.0 & 0xffff) as u32;
             match ev {
@@ -1657,6 +1661,7 @@ fn main() {
         }
     };
     let mut app_state = AppState::new(rt.handle().clone(), rpc);
+    app_state.init_smtc(hwnd, WM_SMTC_WAKE);
     app_state.load_home();
     app_state.load_library();
     app_state.auto_start_embedded_spotify();
@@ -1803,6 +1808,7 @@ fn main() {
         }
     }
 
+    ctx.state.shutdown_smtc();
     spotify_soloist::shutdown();
     spotify_player::shutdown();
     sound_check::shutdown();

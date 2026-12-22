@@ -366,6 +366,7 @@ impl AppState {
                             }
                         }
                         self.sync_discord_rpc(false);
+                        self.sync_smtc(false);
                     } else if gen == self.sp_playback_applied_seq
                         && spotify_api::is_authorized()
                         && spotify_soloist::is_ready()
@@ -384,6 +385,7 @@ impl AppState {
                             spotify_soloist::child_pid(),
                             crate::sound_check::SoundCheckTarget::Spotify,
                         );
+                        self.sync_smtc(false);
                     }
                 }
                 UiMsg::SpotifyDevicesLoaded(devs) => {
@@ -761,6 +763,9 @@ impl AppState {
                     let now = Instant::now();
                     self.toast = Some((e, true, now, now + Duration::from_secs(5)));
                 }
+                UiMsg::SmtcCmd(cmd) => {
+                    self.handle_smtc_command(cmd);
+                }
                 UiMsg::Toast { text, is_error } => {
                     let now = Instant::now();
                     if is_error {
@@ -895,6 +900,7 @@ impl AppState {
                 crate::sound_check::SoundCheckTarget::AppleMusic,
             );
             self.sync_discord_rpc(false);
+            self.sync_smtc(false);
         } else if self.active_platform == ActivePlatform::Spotify
             && spotify_api::is_authorized()
             && now.duration_since(self.last_sp_poll_at)

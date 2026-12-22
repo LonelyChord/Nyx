@@ -205,6 +205,7 @@ impl AppState {
                 }
             }
         }
+        self.sync_smtc(true);
     }
 
     pub fn start_spotify_login(&mut self) {
