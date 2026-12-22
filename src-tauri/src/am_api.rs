@@ -29,7 +29,7 @@ static HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
         .tcp_nodelay(true)
         .user_agent(USER_AGENT)
         .build()
-        .expect("reqwest client")
+        .unwrap_or_default()
 });
 
 static JWT_RE: Lazy<Regex> = Lazy::new(|| {

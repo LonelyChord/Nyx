@@ -62,17 +62,26 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
 
 #[inline]
 pub fn lerp_clamped(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t.clamp(0.0, 1.0)
+    // NaN t (poisoned animation state) must not propagate into layout:
+    // treat it as finished rather than rendering NaN geometry forever.
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 1.0 };
+    a + (b - a) * t
 }
 
 #[inline]
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if !x.is_finite() || !edge0.is_finite() || !edge1.is_finite() {
+        return 0.0;
+    }
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
 /// Exact Newton-Raphson CSS `cubic-bezier(x1, y1, x2, y2)`.
 pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
+    if !x.is_finite() {
+        return 1.0;
+    }
     if x <= 0.0 {
         return 0.0;
     }
@@ -118,7 +127,7 @@ pub enum EaseKind {
 impl EaseKind {
     #[inline]
     pub fn eval(self, t: f32) -> f32 {
-        let u = t.clamp(0.0, 1.0);
+        let u = if t.is_finite() { t.clamp(0.0, 1.0) } else { 1.0 };
         match self {
             EaseKind::NyxSpring => nyx_spring(u),
             EaseKind::PillSpring => nyx_pill_spring(u),
@@ -134,20 +143,47 @@ pub struct AnimTrack {
     pub started_at: Instant,
     pub duration_sec: f32,
     pub kind: EaseKind,
+    /// Extra initial velocity (units/sec) carried over from the previous
+    /// track on retarget, beyond what the easing curve itself starts with.
+    /// Applied as vel_carry * duration * t*(1-t)^2, which is 0 at both ends
+    /// and has slope 1 at t=0, so retargeting mid-flight no longer snaps
+    /// the velocity to the new curve's starting slope.
+    pub vel_carry: f32,
 }
 
 impl AnimTrack {
     pub fn settled(val: f32, now: Instant) -> Self {
+        let val = if val.is_finite() { val } else { 0.0 };
         Self {
             from: val,
             to: val,
             started_at: now,
             duration_sec: 0.0,
             kind: EaseKind::NyxSpring,
+            vel_carry: 0.0,
         }
     }
 
+    /// Current velocity in units/sec (numeric derivative of sample()).
+    pub fn velocity(&self, now: Instant) -> f32 {
+        if !self.is_active(now) {
+            return 0.0;
+        }
+        let d = std::time::Duration::from_micros(500);
+        let ahead = self.sample(now + d);
+        let behind = self.sample(now.checked_sub(d).unwrap_or(now));
+        let v = (ahead - behind) / 0.001;
+        if v.is_finite() { v } else { 0.0 }
+    }
+
     pub fn set_target(&mut self, target: f32, duration_sec: f32, kind: EaseKind, now: Instant) {
+        if !target.is_finite() {
+            // A NaN/inf target would poison sample() forever; settle at the
+            // current (sanitized) value instead.
+            let cur = self.sample(now);
+            *self = Self::settled(cur, now);
+            return;
+        }
         let cur = self.sample(now);
         if (target - self.to).abs() < 1e-4 && self.is_active(now) {
             return;
@@ -157,18 +193,37 @@ impl AnimTrack {
             self.to = target;
             self.duration_sec = 0.0;
             self.started_at = now;
+            self.vel_carry = 0.0;
             return;
         }
+        // Preserve current velocity across the retarget: the new curve
+        // starts with slope (target-cur)*ease'(0)/duration, so carry the
+        // difference as extra initial velocity (see vel_carry).
+        let v_old = self.velocity(now);
+        let duration = if duration_sec.is_finite() {
+            duration_sec.max(0.001)
+        } else {
+            0.3
+        };
+        let dist = target - cur;
+        let ease_slope0 = (kind.eval(0.001) - kind.eval(0.0)) / 0.001;
+        let v_ease = dist * ease_slope0 / duration;
+        // Cap the carry so its peak extra displacement (max of t*(1-t)^2
+        // is 4/27 at t=1/3) stays within 60% of the travel distance;
+        // momentum is preserved without wild overshoot on short retargets.
+        let max_carry = 0.6 * dist.abs() / (duration * (4.0 / 27.0));
+        let carry = (v_old - v_ease).clamp(-max_carry, max_carry);
         self.from = cur;
         self.to = target;
         self.started_at = now;
-        self.duration_sec = duration_sec.max(0.001);
+        self.duration_sec = duration;
         self.kind = kind;
+        self.vel_carry = if carry.is_finite() { carry } else { 0.0 };
     }
 
     #[inline]
     pub fn raw_t(&self, now: Instant) -> f32 {
-        if self.duration_sec <= 0.0001 {
+        if !self.duration_sec.is_finite() || self.duration_sec <= 0.0001 {
             return 1.0;
         }
         (now.saturating_duration_since(self.started_at).as_secs_f32() / self.duration_sec)
@@ -177,16 +232,31 @@ impl AnimTrack {
 
     #[inline]
     pub fn sample(&self, now: Instant) -> f32 {
+        // Never hand NaN/inf to layout: fall back to whichever endpoint
+        // is finite (0 if neither is).
+        let from = if self.from.is_finite() { self.from } else { 0.0 };
+        let to = if self.to.is_finite() { self.to } else { from };
         let raw = self.raw_t(now);
         if raw >= 1.0 {
-            return self.to;
+            return to;
         }
-        lerp(self.from, self.to, self.kind.eval(raw))
+        let carry = if self.vel_carry.is_finite() {
+            self.vel_carry * self.duration_sec * raw * (1.0 - raw).powi(2)
+        } else {
+            0.0
+        };
+        let v = lerp(from, to, self.kind.eval(raw)) + carry;
+        if v.is_finite() { v } else { to }
     }
 
     #[inline]
     pub fn is_active(&self, now: Instant) -> bool {
-        self.duration_sec > 0.0001
+        // Non-finite state reports inactive so the render loop can idle
+        // instead of redrawing forever on a poisoned track.
+        self.from.is_finite()
+            && self.to.is_finite()
+            && self.duration_sec.is_finite()
+            && self.duration_sec > 0.0001
             && (self.to - self.from).abs() > 1e-4
             && now.saturating_duration_since(self.started_at).as_secs_f32() < self.duration_sec
     }
@@ -266,32 +336,91 @@ impl Spring1D {
     }
 
     pub fn snap(&mut self, val: f32) {
+        let val = if val.is_finite() { val } else { 0.0 };
         self.pos = val;
         self.vel = 0.0;
         self.target = val;
     }
 
     pub fn set_target(&mut self, target: f32) {
-        self.target = target;
+        // Ignore non-finite targets: one NaN scroll offset must not
+        // poison the spring (and the redraw loop) permanently.
+        if target.is_finite() {
+            self.target = target;
+        }
     }
 
-    pub fn step(&mut self, dt: f32, params: SpringParams, eps_pos: f32, eps_vel: f32) -> bool {
-        if (self.pos - self.target).abs() <= eps_pos && self.vel.abs() <= eps_vel {
+    /// Repair non-finite state in place; returns false if it had to
+    /// reset to a settled spring (caller should stop animating).
+    fn sanitize(&mut self) -> bool {
+        if !self.target.is_finite() {
+            self.target = if self.pos.is_finite() { self.pos } else { 0.0 };
+        }
+        if !self.pos.is_finite() {
             self.pos = self.target;
             self.vel = 0.0;
             return false;
         }
-        let mut remaining = dt.clamp(0.0, 0.064);
-        let inv_m = 1.0 / params.mass.max(0.01);
+        if !self.vel.is_finite() {
+            self.vel = 0.0;
+        }
+        true
+    }
+
+    pub fn step(&mut self, dt: f32, params: SpringParams, eps_pos: f32, eps_vel: f32) -> bool {
+        if !self.sanitize() {
+            return false;
+        }
+        let eps_pos = if eps_pos.is_finite() { eps_pos.abs() } else { 1e-3 };
+        let eps_vel = if eps_vel.is_finite() { eps_vel.abs() } else { 1e-3 };
+        let settled = |s: &Self| {
+            (s.pos - s.target).abs() <= eps_pos && s.vel.abs() <= eps_vel
+        };
+        if settled(self) {
+            self.pos = self.target;
+            self.vel = 0.0;
+            return false;
+        }
+        if !dt.is_finite() || dt <= 0.0 {
+            // No time passed (or a broken clock): still animating, but
+            // do not integrate garbage.
+            return true;
+        }
+        // Integrate the real elapsed time in <=4ms sub-steps instead of
+        // clamping dt to 64ms: a dropped frame / hitch used to make the
+        // animation run in slow motion because the excess time was
+        // discarded. Cap total simulated time at 250ms (a spring has
+        // effectively settled by then) so a long stall cannot cause a
+        // sub-step spiral; 250ms / 4ms = 63 sub-steps worst case.
+        let mut remaining = dt.min(0.25);
+        let mass = if params.mass.is_finite() { params.mass.max(0.01) } else { 1.0 };
+        let stiffness = if params.stiffness.is_finite() {
+            params.stiffness.max(0.0)
+        } else {
+            100.0
+        };
+        let damping = if params.damping.is_finite() {
+            params.damping.max(0.0)
+        } else {
+            20.0
+        };
+        let inv_m = 1.0 / mass;
         const MAX_SUBSTEP: f32 = 0.004;
         while remaining > 1e-6 {
             let h = remaining.min(MAX_SUBSTEP);
-            let force = -params.stiffness * (self.pos - self.target) - params.damping * self.vel;
+            let force = -stiffness * (self.pos - self.target) - damping * self.vel;
             self.vel += force * inv_m * h;
             self.pos += self.vel * h;
             remaining -= h;
+            if !self.pos.is_finite() || !self.vel.is_finite() {
+                // Numerical blow-up: snap to target and stop rather
+                // than feeding NaN into layout / redraw-forever.
+                self.pos = self.target;
+                self.vel = 0.0;
+                return false;
+            }
         }
-        if (self.pos - self.target).abs() <= eps_pos && self.vel.abs() <= eps_vel {
+        if settled(self) {
             self.pos = self.target;
             self.vel = 0.0;
             false

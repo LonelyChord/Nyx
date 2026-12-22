@@ -36,7 +36,11 @@ pub fn create_squircle_geometry(
     let y1 = rect.y + rect.h;
     let half_w = rect.w * 0.5;
     let half_h = rect.h * 0.5;
-    let min_half = half_w.min(half_h);
+    // Degenerate input (negative/NaN size or radius from animation math)
+    // must not panic in clamp() where min > max or a bound is NaN.
+    let min_half = half_w.min(half_h).max(0.0);
+    let min_half = if min_half.is_finite() { min_half } else { 0.0 };
+    let radius = if radius.is_finite() { radius } else { 0.0 };
     let r = radius.clamp(0.0, min_half);
 
     if r < 0.5 {

@@ -23,19 +23,17 @@ pub enum LyricsSourcePref {
     Amll,
     Netease,
     QqMusic,
-    AutoTranslate,
-    OriginalOnly,
+    Lrclib,
 }
 
 impl LyricsSourcePref {
-    pub const ALL: [LyricsSourcePref; 7] = [
+    // QQ Music legacy search endpoint is deprecated; omit dead QqMusic from dropdown
+    pub const ALL: [LyricsSourcePref; 5] = [
         LyricsSourcePref::Auto,
         LyricsSourcePref::AppleMusic,
         LyricsSourcePref::Amll,
         LyricsSourcePref::Netease,
-        LyricsSourcePref::QqMusic,
-        LyricsSourcePref::AutoTranslate,
-        LyricsSourcePref::OriginalOnly,
+        LyricsSourcePref::Lrclib,
     ];
 
     pub fn cache_tag(self) -> &'static str {
@@ -45,8 +43,7 @@ impl LyricsSourcePref {
             Self::Amll => "amll",
             Self::Netease => "ncm",
             Self::QqMusic => "qq",
-            Self::AutoTranslate => "mt",
-            Self::OriginalOnly => "orig",
+            Self::Lrclib => "lrclib",
         }
     }
 
@@ -57,8 +54,53 @@ impl LyricsSourcePref {
             Self::Amll => "AMLL 社群",
             Self::Netease => "網易雲音樂",
             Self::QqMusic => "QQ 音樂",
-            Self::AutoTranslate => "自動繁中翻譯",
-            Self::OriginalOnly => "僅原文（關閉翻譯）",
+            Self::Lrclib => "LRCLIB",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TranslationSourcePref {
+    Auto,
+    Off,
+    AppleMusic,
+    Amll,
+    Netease,
+    QqMusic,
+    AutoTranslate,
+}
+
+impl TranslationSourcePref {
+    pub const ALL: [TranslationSourcePref; 6] = [
+        TranslationSourcePref::Auto,
+        TranslationSourcePref::Off,
+        TranslationSourcePref::AppleMusic,
+        TranslationSourcePref::Amll,
+        TranslationSourcePref::Netease,
+        TranslationSourcePref::AutoTranslate,
+    ];
+
+    pub fn cache_tag(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::AppleMusic => "apple",
+            Self::Amll => "amll",
+            Self::Netease => "ncm",
+            Self::QqMusic => "qq",
+            Self::AutoTranslate => "mt",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自動最佳",
+            Self::Off => "關閉翻譯",
+            Self::AppleMusic => "Apple 翻譯",
+            Self::Amll => "AMLL 翻譯",
+            Self::Netease => "網易雲翻譯",
+            Self::QqMusic => "QQ 翻譯",
+            Self::AutoTranslate => "自動繁中",
         }
     }
 }
@@ -67,15 +109,79 @@ impl LyricsSourcePref {
 #[serde(rename_all = "camelCase")]
 struct CachedLyrics {
     lines: Vec<LyricLine>,
-    source_label: String,
+    lyrics_source: String,
+    translation_source: String,
     has_syllables: bool,
     has_translations: bool,
+    /// Unix seconds when cached; 0 = legacy entry without timestamp (treated as expired).
+    #[serde(default)]
+    saved_at_unix: u64,
+    /// Track duration the lyrics were resolved for; 0 = unknown (legacy).
+    #[serde(default)]
+    duration_ms: u64,
+    /// Low-coverage result (missing syllables/translations we wanted): short TTL so a
+    /// degraded result is retried soon instead of being served forever.
+    #[serde(default)]
+    degraded: bool,
+}
+
+const CACHE_TTL_SECS: u64 = 30 * 24 * 3600;
+const CACHE_DEGRADED_TTL_SECS: u64 = 24 * 3600;
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Fraction of lines carrying syllable timing / a translation, 0.0..=1.0.
+fn syllable_coverage(lines: &[LyricLine]) -> f32 {
+    if lines.is_empty() {
+        return 0.0;
+    }
+    let cnt = lines
+        .iter()
+        .filter(|l| l.words.as_ref().is_some_and(|w| w.len() >= 2))
+        .count();
+    cnt as f32 / lines.len() as f32
+}
+
+fn translation_coverage(lines: &[LyricLine]) -> f32 {
+    if lines.is_empty() {
+        return 0.0;
+    }
+    let cnt = lines
+        .iter()
+        .filter(|l| !l.translation.trim().is_empty())
+        .count();
+    cnt as f32 / lines.len() as f32
+}
+
+/// Sanity check before a third-party result replaces existing (official) lyrics:
+/// timestamps must fit the track duration and the line count must not collapse,
+/// which would indicate a different version/edit of the song.
+fn replacement_aligned(candidate: &[LyricLine], existing: &[LyricLine], duration_ms: u64) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    if duration_ms > 0 {
+        let max_start = candidate.iter().filter_map(|l| l.start).max().unwrap_or(0);
+        if max_start > duration_ms as i64 + 10_000 {
+            return false;
+        }
+    }
+    if existing.len() > 10 && candidate.len() * 5 < existing.len() * 2 {
+        return false;
+    }
+    true
 }
 
 #[derive(Clone, Debug)]
 pub struct LyricsResult {
     pub lines: Vec<LyricLine>,
-    pub source_label: String,
+    pub lyrics_source: String,
+    pub translation_source: String,
 }
 
 fn cache_dir() -> PathBuf {
@@ -91,19 +197,32 @@ fn sanitize_cache_key(
     catalog_id: &str,
     title: &str,
     artist: &str,
+    duration_ms: u64,
+    want_third_party: bool,
     pref: LyricsSourcePref,
+    tr_pref: TranslationSourcePref,
 ) -> String {
-    let tag = pref.cache_tag();
+    let ltag = pref.cache_tag();
+    let ttag = tr_pref.cache_tag();
+    let tp = if want_third_party { "tp" } else { "no" };
+    // Duration (whole seconds) distinguishes same-title different versions/edits.
+    let dur_s = duration_ms / 1000;
     let cid = catalog_id.trim();
     if !cid.is_empty() && cid.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') {
-        return format!("v4_{tag}_{cid}");
+        return format!("v8_{ltag}_{ttag}_{tp}_{cid}_d{dur_s}");
     }
+    // Length-prefixed fields so ("a|b", "c") and ("a", "b|c") cannot collide.
     let mut h: u64 = 0xcbf29ce484222325;
-    for b in title.as_bytes().iter().chain(b"|").chain(artist.as_bytes()) {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    format!("v4_{tag}_h{h:016x}")
+    let mut mix = |bytes: &[u8]| {
+        for b in (bytes.len() as u64).to_le_bytes().iter().chain(bytes.iter()) {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(title.as_bytes());
+    mix(artist.as_bytes());
+    mix(&dur_s.to_le_bytes());
+    format!("v8_{ltag}_{ttag}_{tp}_h{h:016x}_d{dur_s}")
 }
 
 /// 0.01ms 100% offline Simplified Chinese -> Traditional Chinese conversion via Windows LCMapStringEx.
@@ -178,14 +297,65 @@ fn is_live_or_remix_name(name: &str) -> bool {
 
 fn load_cache(key: &str) -> Option<CachedLyrics> {
     let p = cache_dir().join(format!("{key}.json"));
-    let raw = fs::read_to_string(p).ok()?;
-    serde_json::from_str(&raw).ok()
+    let raw = fs::read_to_string(&p).ok()?;
+    let cached: CachedLyrics = serde_json::from_str(&raw).ok()?;
+    // Legacy entries (no timestamp) and expired entries are ignored and removed;
+    // degraded results expire after a day so they get retried.
+    let ttl = if cached.degraded {
+        CACHE_DEGRADED_TTL_SECS
+    } else {
+        CACHE_TTL_SECS
+    };
+    if cached.saved_at_unix == 0 || now_unix().saturating_sub(cached.saved_at_unix) > ttl {
+        let _ = fs::remove_file(&p);
+        return None;
+    }
+    Some(cached)
+}
+
+static CACHE_PRUNE_ONCE: std::sync::Once = std::sync::Once::new();
+
+fn prune_lyrics_cache_once() {
+    CACHE_PRUNE_ONCE.call_once(|| {
+        let dir = cache_dir();
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        let mut current_files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = ent.file_name();
+            let s = name.to_string_lossy();
+            // Remove legacy v1..v7 cache files (v8 keys include duration/preferences)
+            if s.ends_with(".json") && !s.starts_with("v8_") {
+                let _ = fs::remove_file(&p);
+                continue;
+            }
+            let mtime = ent
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            current_files.push((mtime, p));
+        }
+        // Cap v8 cache at 600 files (evict oldest 20%)
+        if current_files.len() > 600 {
+            current_files.sort_by_key(|(t, _)| *t);
+            let remove_n = current_files.len() - 480;
+            for (_, p) in current_files.into_iter().take(remove_n) {
+                let _ = fs::remove_file(p);
+            }
+        }
+    });
 }
 
 fn save_cache(key: &str, data: &CachedLyrics) {
     if data.lines.is_empty() {
         return;
     }
+    prune_lyrics_cache_once();
     let p = cache_dir().join(format!("{key}.json"));
     if let Ok(s) = serde_json::to_string(data) {
         let _ = fs::write(p, s);
@@ -266,8 +436,9 @@ struct TransEntry {
 fn orig_text_compatible(target_orig: &str, src_orig: &str) -> bool {
     let sn = norm_match_str(src_orig);
     if sn.is_empty() {
-        // Source had no original line to compare against -> allow timestamp-only match
-        return true;
+        // No original line to verify against: an empty original must not bypass
+        // verification (it would match every target line by timestamp alone).
+        return false;
     }
     let tn = norm_match_str(target_orig);
     if tn.is_empty() {
@@ -519,6 +690,20 @@ fn norm_match_str(s: &str) -> String {
         .collect()
 }
 
+/// `contains` where an empty needle/haystack never counts as a match
+/// (`"".contains("")` and `x.contains("")` are both true in Rust).
+fn contains_nonempty(haystack: &str, needle: &str) -> bool {
+    !haystack.is_empty() && !needle.is_empty() && haystack.contains(needle)
+}
+
+/// Artist match requiring both sides non-empty, so a same-title cover by a
+/// different (or unknown) artist is not accepted on title alone.
+fn artist_matches(cand_a: &str, want_a: &str) -> bool {
+    !cand_a.is_empty()
+        && !want_a.is_empty()
+        && (cand_a == want_a || contains_nonempty(cand_a, want_a) || contains_nonempty(want_a, cand_a))
+}
+
 fn is_credit_line(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() {
@@ -547,7 +732,7 @@ async fn search_netease_song_id(
     let q = format!("{} {}", title.trim(), artist.trim()).trim().to_string();
     if !q.is_empty() {
         if let Ok(resp) = client
-            .post("https://music.163.com/api/search/get/web")
+            .post("https://music.163.com/api/cloudsearch/pc")
             .header("Referer", "https://music.163.com/")
             .form(&[("s", q.as_str()), ("type", "1"), ("limit", "8"), ("offset", "0")])
             .timeout(Duration::from_secs(4))
@@ -561,7 +746,11 @@ async fn search_netease_song_id(
                         for s in songs {
                             let Some(id) = s.get("id").and_then(Value::as_u64) else { continue };
                             let name = s.get("name").and_then(Value::as_str).unwrap_or("");
-                            let dur = s.get("duration").and_then(Value::as_u64).unwrap_or(0);
+                            let dur = s
+                                .get("dt")
+                                .or_else(|| s.get("duration"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
                             if duration_ms > 0 && dur > 0 && duration_ms.abs_diff(dur) > 3600 {
                                 continue;
                             }
@@ -570,7 +759,8 @@ async fn search_netease_song_id(
                             }
                             let cand_t = norm_match_str(name);
                             let cand_artists: String = s
-                                .get("artists")
+                                .get("ar")
+                                .or_else(|| s.get("artists"))
                                 .and_then(Value::as_array)
                                 .map(|arr| {
                                     arr.iter()
@@ -582,18 +772,17 @@ async fn search_netease_song_id(
                             let cand_a = norm_match_str(&cand_artists);
 
                             let mut score = 0i32;
-                            if !want_t.is_empty() {
+                            if !want_t.is_empty() && !cand_t.is_empty() {
                                 if cand_t == want_t {
                                     score += 65;
-                                } else if cand_t.contains(&want_t) || want_t.contains(&cand_t) {
+                                } else if contains_nonempty(&cand_t, &want_t)
+                                    || contains_nonempty(&want_t, &cand_t)
+                                {
                                     score += 42;
                                 }
                             }
-                            if !want_a.is_empty()
-                                && (cand_a == want_a
-                                    || cand_a.contains(&want_a)
-                                    || want_a.contains(&cand_a))
-                            {
+                            let artist_ok = artist_matches(&cand_a, &want_a);
+                            if artist_ok {
                                 score += 35;
                             }
                             if duration_ms > 0 && dur > 0 {
@@ -604,7 +793,16 @@ async fn search_netease_song_id(
                                     score += 10;
                                 }
                             }
-                            if score >= 65 && best.is_none_or(|(bs, _)| score > bs) {
+                            // Title alone (>=65) must not accept a same-title cover:
+                            // require an artist match, an unknown wanted artist, or a
+                            // tight duration match.
+                            let tight_dur = duration_ms > 0
+                                && dur > 0
+                                && duration_ms.abs_diff(dur) <= 1500;
+                            if score >= 65
+                                && (artist_ok || want_a.is_empty() || tight_dur)
+                                && best.is_none_or(|(bs, _)| score > bs)
+                            {
                                 best = Some((score, id));
                             }
                         }
@@ -620,62 +818,77 @@ async fn search_netease_song_id(
     // Pass 2: Lyrics-snippet reverse lookup (type=1006) — solves Romaji/English localized titles
     // (e.g. Apple Music "Gira Gira" -> NetEase "ギラギラ" via first Japanese lyric line + artist!)
     if let Some(hint) = lyric_hint {
-        let q_lyr = format!("{} {}", hint.trim(), artist.trim()).trim().to_string();
-        if let Ok(resp) = client
-            .post("https://music.163.com/api/search/get/web")
-            .header("Referer", "https://music.163.com/")
-            .form(&[("s", q_lyr.as_str()), ("type", "1006"), ("limit", "8"), ("offset", "0")])
-            .timeout(Duration::from_secs(4))
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(songs) = v.pointer("/result/songs").and_then(Value::as_array) {
-                        let mut best: Option<(i32, u64)> = None;
-                        for (rank, s) in songs.iter().enumerate() {
-                            let Some(id) = s.get("id").and_then(Value::as_u64) else { continue };
-                            let name = s.get("name").and_then(Value::as_str).unwrap_or("");
-                            let dur = s.get("duration").and_then(Value::as_u64).unwrap_or(0);
-                            if duration_ms > 0 && dur > 0 && duration_ms.abs_diff(dur) > 3600 {
-                                continue;
-                            }
-                            if !want_live && is_live_or_remix_name(name) {
-                                continue;
-                            }
-                            let cand_artists: String = s
-                                .get("artists")
-                                .and_then(Value::as_array)
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|a| a.get("name").and_then(Value::as_str))
-                                        .collect::<Vec<_>>()
-                                        .join(" ")
-                                })
-                                .unwrap_or_default();
-                            let cand_a = norm_match_str(&cand_artists);
-                            let artist_ok = want_a.is_empty()
-                                || cand_a == want_a
-                                || cand_a.contains(&want_a)
-                                || want_a.contains(&cand_a);
-                            if !artist_ok {
-                                continue;
-                            }
-                            let mut score = 60 - (rank as i32 * 4);
-                            if duration_ms > 0 && dur > 0 {
-                                let diff = duration_ms.abs_diff(dur);
-                                if diff <= 1200 {
-                                    score += 30;
-                                } else if diff <= 2500 {
-                                    score += 15;
+        let h_trim = hint.trim();
+        let mut lyric_queries: Vec<String> = Vec::new();
+        if !artist.trim().is_empty() {
+            lyric_queries.push(format!("{h_trim} {}", artist.trim()));
+        }
+        if h_trim.chars().count() >= 6 {
+            lyric_queries.push(h_trim.to_string());
+        }
+        for q_lyr in lyric_queries {
+            if let Ok(resp) = client
+                .post("https://music.163.com/api/cloudsearch/pc")
+                .header("Referer", "https://music.163.com/")
+                .form(&[("s", q_lyr.as_str()), ("type", "1006"), ("limit", "8"), ("offset", "0")])
+                .timeout(Duration::from_secs(4))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        if let Some(songs) = v.pointer("/result/songs").and_then(Value::as_array) {
+                            let mut best: Option<(i32, u64)> = None;
+                            for (rank, s) in songs.iter().enumerate() {
+                                let Some(id) = s.get("id").and_then(Value::as_u64) else { continue };
+                                let name = s.get("name").and_then(Value::as_str).unwrap_or("");
+                                let dur = s
+                                    .get("dt")
+                                    .or_else(|| s.get("duration"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                if duration_ms > 0 && dur > 0 && duration_ms.abs_diff(dur) > 3600 {
+                                    continue;
+                                }
+                                if !want_live && is_live_or_remix_name(name) {
+                                    continue;
+                                }
+                                let cand_artists: String = s
+                                    .get("ar")
+                                    .or_else(|| s.get("artists"))
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|a| a.get("name").and_then(Value::as_str))
+                                            .collect::<Vec<_>>()
+                                            .join(" ")
+                                    })
+                                    .unwrap_or_default();
+                                let cand_a = norm_match_str(&cand_artists);
+                                let artist_ok = artist_matches(&cand_a, &want_a);
+                                let tight_dur = duration_ms > 0 && dur > 0 && duration_ms.abs_diff(dur) <= 2500;
+                                if !artist_ok && !tight_dur {
+                                    continue;
+                                }
+                                let mut score = 60 - (rank as i32 * 4);
+                                if artist_ok {
+                                    score += 35;
+                                }
+                                if duration_ms > 0 && dur > 0 {
+                                    let diff = duration_ms.abs_diff(dur);
+                                    if diff <= 1200 {
+                                        score += 30;
+                                    } else if diff <= 2500 {
+                                        score += 15;
+                                    }
+                                }
+                                if best.is_none_or(|(bs, _)| score > bs) {
+                                    best = Some((score, id));
                                 }
                             }
-                            if best.is_none_or(|(bs, _)| score > bs) {
-                                best = Some((score, id));
+                            if let Some((_, id)) = best {
+                                return Some(id);
                             }
-                        }
-                        if let Some((_, id)) = best {
-                            return Some(id);
                         }
                     }
                 }
@@ -742,6 +955,14 @@ fn parse_netease_yrc(raw: &str) -> Vec<LyricLine> {
 fn parse_lrc_pairs(raw: &str) -> Vec<(i64, String)> {
     static LRC_RE: Lazy<Regex> =
         Lazy::new(|| Regex::new(r"\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]").unwrap());
+    static OFFSET_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?i)\[offset:\s*([+-]?\d+)\s*\]").unwrap());
+    // [offset:+500] shifts lyrics earlier by 500ms (positive = sooner), per LRC convention.
+    let offset_ms: i64 = OFFSET_RE
+        .captures(raw)
+        .and_then(|c| c[1].parse::<i64>().ok())
+        .unwrap_or(0)
+        .clamp(-30_000, 30_000);
     let mut out = Vec::new();
     for line in raw.lines() {
         let trim = line.trim();
@@ -759,7 +980,7 @@ fn parse_lrc_pairs(raw: &str) -> Vec<(i64, String)> {
                 Some(f) => f.parse::<i64>().unwrap_or(0),
                 None => 0,
             };
-            stamps.push(m * 60_000 + s * 1000 + ms);
+            stamps.push((m * 60_000 + s * 1000 + ms - offset_ms).max(0));
             last_end = cap.get(0).map(|m| m.end()).unwrap_or(last_end);
         }
         if stamps.is_empty() {
@@ -832,13 +1053,21 @@ async fn fetch_lrclib_lyrics(
     client: &reqwest::Client,
     title: &str,
     artist: &str,
+    duration_ms: u64,
 ) -> Option<Vec<LyricLine>> {
     if title.trim().is_empty() {
         return None;
     }
+    let mut query: Vec<(&str, String)> = vec![
+        ("track_name", title.trim().to_string()),
+        ("artist_name", artist.trim().to_string()),
+    ];
+    if duration_ms > 0 {
+        query.push(("duration", (duration_ms / 1000).to_string()));
+    }
     let resp = client
         .get("https://lrclib.net/api/get")
-        .query(&[("track_name", title.trim()), ("artist_name", artist.trim())])
+        .query(&query)
         .timeout(Duration::from_secs(4))
         .send()
         .await
@@ -847,6 +1076,29 @@ async fn fetch_lrclib_lyrics(
         return None;
     }
     let v: Value = resp.json().await.ok()?;
+    // Verify the returned record really is this track/version, not a same-title cover.
+    if duration_ms > 0 {
+        if let Some(dur_s) = v.get("duration").and_then(Value::as_f64) {
+            if dur_s > 0.0 && (dur_s * 1000.0 - duration_ms as f64).abs() > 4000.0 {
+                return None;
+            }
+        }
+    }
+    let want_t = norm_match_str(title);
+    let cand_t = norm_match_str(v.get("trackName").and_then(Value::as_str).unwrap_or(""));
+    if !want_t.is_empty()
+        && !cand_t.is_empty()
+        && cand_t != want_t
+        && !contains_nonempty(&cand_t, &want_t)
+        && !contains_nonempty(&want_t, &cand_t)
+    {
+        return None;
+    }
+    let want_a = norm_match_str(artist);
+    let cand_a = norm_match_str(v.get("artistName").and_then(Value::as_str).unwrap_or(""));
+    if !want_a.is_empty() && !cand_a.is_empty() && !artist_matches(&cand_a, &want_a) {
+        return None;
+    }
     let synced = v.get("syncedLyrics").and_then(Value::as_str)?;
     let pairs = parse_lrc_pairs(synced);
     if pairs.is_empty() {
@@ -957,19 +1209,18 @@ async fn search_qq_song_mid(
                 .unwrap_or_default();
             let cand_a = norm_match_str(&singers);
             let cand_t = norm_match_str(name);
-            let artist_ok = want_a.is_empty()
-                || cand_a == want_a
-                || cand_a.contains(&want_a)
-                || want_a.contains(&cand_a);
+            let artist_ok = want_a.is_empty() || artist_matches(&cand_a, &want_a);
             if !artist_ok {
                 continue;
             }
 
             let mut score = 40 - (rank as i32 * 3);
-            if !want_t.is_empty() {
+            if !want_t.is_empty() && !cand_t.is_empty() {
                 if cand_t == want_t {
                     score += 55;
-                } else if cand_t.contains(&want_t) || want_t.contains(&cand_t) {
+                } else if contains_nonempty(&cand_t, &want_t)
+                    || contains_nonempty(&want_t, &cand_t)
+                {
                     score += 36;
                 }
             }
@@ -1176,78 +1427,106 @@ pub async fn resolve_enhanced_lyrics<F>(
     want_translation: bool,
     want_third_party: bool,
     source_pref: LyricsSourcePref,
+    tr_pref: TranslationSourcePref,
     mut on_progress: F,
 ) -> LyricsResult
 where
     F: FnMut(LyricsResult),
 {
-    let effective_want_tr = want_translation && source_pref != LyricsSourcePref::OriginalOnly;
-    let cache_key = sanitize_cache_key(&catalog_id, &title, &artist, source_pref);
+    let effective_tr_pref = if !want_translation {
+        TranslationSourcePref::Off
+    } else {
+        tr_pref
+    };
+    let effective_want_tr = effective_tr_pref != TranslationSourcePref::Off;
+    let cache_key = sanitize_cache_key(
+        &catalog_id,
+        &title,
+        &artist,
+        duration_ms,
+        want_third_party,
+        source_pref,
+        effective_tr_pref,
+    );
 
-    // 0. Check local disk cache (0ms instant!)
     if let Some(cached) = load_cache(&cache_key) {
-        let tr_ok = !effective_want_tr
-            || cached.has_translations
-            || !needs_chinese_translation(&cached.lines);
+        // Same key but a materially different duration = different version; refetch.
+        let dur_ok = cached.duration_ms == 0
+            || duration_ms == 0
+            || cached.duration_ms.abs_diff(duration_ms) <= 4000;
+        let tr_ok = dur_ok
+            && (!effective_want_tr
+                || cached.has_translations
+                || !needs_chinese_translation(&cached.lines));
         let syl_ok = source_pref != LyricsSourcePref::Auto
             || !want_third_party
             || cached.has_syllables;
         if tr_ok && syl_ok && !cached.lines.is_empty() {
             return LyricsResult {
                 lines: cached.lines,
-                source_label: cached.source_label,
+                lyrics_source: cached.lyrics_source,
+                translation_source: cached.translation_source,
             };
         }
     }
 
-    // 1. Apple Music Official Lyrics (with extend=ttmlLocalizations&l=zh-Hant)
-    let mut lines: Vec<LyricLine> = am_api::rpc_get_lyrics(&json!({ "catalogId": catalog_id }))
-        .await
-        .ok()
-        .and_then(|v| v.get("lines").cloned())
-        .and_then(|arr| serde_json::from_value(arr).ok())
-        .unwrap_or_default();
+    let apple_lines: Vec<LyricLine> = if matches!(
+        source_pref,
+        LyricsSourcePref::Auto | LyricsSourcePref::AppleMusic
+    ) || effective_tr_pref == TranslationSourcePref::AppleMusic
+    {
+        am_api::rpc_get_lyrics(&json!({ "catalogId": catalog_id }))
+            .await
+            .ok()
+            .and_then(|v| v.get("lines").cloned())
+            .and_then(|arr| serde_json::from_value(arr).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let mut lines: Vec<LyricLine> = if matches!(
+        source_pref,
+        LyricsSourcePref::Auto | LyricsSourcePref::AppleMusic
+    ) {
+        apple_lines.clone()
+    } else {
+        Vec::new()
+    };
 
     let mut source_tag = if has_syllables(&lines) {
-        "Apple Music 逐字".to_string()
+        "Apple 逐字".to_string()
     } else if !lines.is_empty() {
-        "Apple Music 逐行".to_string()
+        "Apple 逐行".to_string()
     } else {
         String::new()
     };
     let mut tr_source_is_sc = false;
-    let mut tr_tag = if has_translations(&lines) {
+    let mut tr_tag = if has_translations(&lines)
+        && matches!(
+            effective_tr_pref,
+            TranslationSourcePref::Auto | TranslationSourcePref::AppleMusic
+        )
+    {
         "官方翻譯".to_string()
     } else {
         String::new()
     };
 
-    // Emit initial Apple Music lyrics immediately so user sees lyrics with zero delay!
     if !lines.is_empty() && source_pref == LyricsSourcePref::Auto {
-        let init_lbl = if tr_tag.is_empty() {
-            source_tag.clone()
-        } else {
-            format!("{source_tag} · {tr_tag}")
-        };
         on_progress(LyricsResult {
             lines: lines.clone(),
-            source_label: init_lbl,
+            lyrics_source: source_tag.clone(),
+            translation_source: tr_tag.clone(),
         });
     }
 
     let client = http_client();
     let lyric_hint = first_lyric_query(&lines);
-    let need_tr_lang =
-        effective_want_tr && (lines.is_empty() || needs_chinese_translation(&lines));
 
-    // Clear official translations when user explicitly requested a different translation source
-    if matches!(
-        source_pref,
-        LyricsSourcePref::Amll
-            | LyricsSourcePref::Netease
-            | LyricsSourcePref::QqMusic
-            | LyricsSourcePref::AutoTranslate
-            | LyricsSourcePref::OriginalOnly
+    if !matches!(
+        effective_tr_pref,
+        TranslationSourcePref::Auto | TranslationSourcePref::AppleMusic
     ) {
         for l in &mut lines {
             l.translation.clear();
@@ -1255,147 +1534,199 @@ where
         tr_tag.clear();
     }
 
-    let use_amll = match source_pref {
+    let need_lyrics_from_amll = match source_pref {
         LyricsSourcePref::Amll => true,
-        LyricsSourcePref::Auto | LyricsSourcePref::AutoTranslate | LyricsSourcePref::OriginalOnly => {
-            want_third_party
-        }
+        LyricsSourcePref::Auto => want_third_party && !has_syllables(&lines),
         _ => false,
     };
-    let use_netease = match source_pref {
-        LyricsSourcePref::Netease | LyricsSourcePref::Amll => true,
-        LyricsSourcePref::Auto | LyricsSourcePref::AutoTranslate | LyricsSourcePref::OriginalOnly => {
-            want_third_party
-        }
-        _ => false,
-    };
-    let use_qq = match source_pref {
-        LyricsSourcePref::QqMusic => true,
-        LyricsSourcePref::Auto => want_third_party,
-        _ => false,
-    };
+    let need_tr_from_amll = effective_want_tr
+        && match effective_tr_pref {
+            TranslationSourcePref::Amll => true,
+            TranslationSourcePref::Auto => want_third_party && !has_translations(&lines),
+            _ => false,
+        };
 
-    // 2. AMLL TTML DataBase by Apple Music catalog ID
-    if use_amll
-        && (source_pref == LyricsSourcePref::Amll
-            || !has_syllables(&lines)
-            || (need_tr_lang && !has_translations(&lines)))
-    {
-        if let Some(amll) = fetch_amll_ttml(&client, "am-lyrics", &catalog_id).await {
-            if source_pref == LyricsSourcePref::Amll || (!has_syllables(&lines) && has_syllables(&amll)) {
+    if need_lyrics_from_amll || need_tr_from_amll {
+        let amll_folder = if !catalog_id.is_empty() && catalog_id.chars().all(|c| c.is_ascii_digit()) {
+            "am-lyrics"
+        } else {
+            "spotify-lyrics"
+        };
+        if let Some(amll) = fetch_amll_ttml(&client, amll_folder, &catalog_id).await {
+            if (source_pref == LyricsSourcePref::Amll
+                || (source_pref == LyricsSourcePref::Auto
+                    && !has_syllables(&lines)
+                    && has_syllables(&amll))
+                || (source_pref == LyricsSourcePref::Auto && lines.is_empty()))
+                && (lines.is_empty() || replacement_aligned(&amll, &lines, duration_ms))
+            {
+                let prev_tr = extract_translation_entries(&lines);
                 lines = amll;
                 source_tag = if has_syllables(&lines) {
                     "AMLL 逐字".to_string()
                 } else {
                     "AMLL 歌詞".to_string()
                 };
-                if effective_want_tr && has_translations(&lines) {
-                    tr_tag = "AMLL 人工翻譯".to_string();
+                if matches!(
+                    effective_tr_pref,
+                    TranslationSourcePref::Auto | TranslationSourcePref::Amll
+                ) && has_translations(&lines)
+                {
+                    tr_tag = "AMLL 翻譯".to_string();
                     tr_source_is_sc = true;
-                } else if !effective_want_tr {
+                } else {
                     for l in &mut lines {
                         l.translation.clear();
                     }
+                    if effective_tr_pref == TranslationSourcePref::AppleMusic && !prev_tr.is_empty() {
+                        merge_translations_verified(&mut lines, &prev_tr);
+                        if has_translations(&lines) {
+                            tr_tag = "官方翻譯".to_string();
+                        }
+                    }
                 }
-            } else if lines.is_empty() {
-                lines = amll;
-                source_tag = "AMLL 歌詞".to_string();
-                if effective_want_tr && has_translations(&lines) {
-                    tr_tag = "AMLL 人工翻譯".to_string();
-                    tr_source_is_sc = true;
-                }
-            } else if need_tr_lang && !has_translations(&lines) && has_translations(&amll) {
+            } else if need_tr_from_amll
+                && !lines.is_empty()
+                && !has_translations(&lines)
+                && has_translations(&amll)
+                && (effective_tr_pref == TranslationSourcePref::Amll || needs_chinese_translation(&lines))
+            {
                 let entries = extract_translation_entries(&amll);
                 merge_translations_verified(&mut lines, &entries);
                 if has_translations(&lines) {
-                    tr_tag = "AMLL 人工翻譯".to_string();
+                    tr_tag = "AMLL 翻譯".to_string();
                     tr_source_is_sc = true;
                 }
             }
         }
     }
 
-    // 3. NetEase Cloud Music (AMLL ncm-lyrics + YRC syllables + tlyric human translations)
-    let still_need_tr = effective_want_tr
-        && (lines.is_empty() || needs_chinese_translation(&lines))
-        && !has_translations(&lines);
-    if use_netease
-        && (source_pref == LyricsSourcePref::Netease
-            || (source_pref == LyricsSourcePref::Amll && !has_translations(&lines))
-            || !has_syllables(&lines)
-            || still_need_tr)
-    {
+    let need_lyrics_from_ncm = match source_pref {
+        LyricsSourcePref::Netease => true,
+        LyricsSourcePref::Amll => lines.is_empty(),
+        LyricsSourcePref::Auto => want_third_party && !has_syllables(&lines),
+        _ => false,
+    };
+    let need_tr_from_ncm = effective_want_tr
+        && !has_translations(&lines)
+        && match effective_tr_pref {
+            TranslationSourcePref::Netease | TranslationSourcePref::Amll => true,
+            TranslationSourcePref::Auto => want_third_party,
+            _ => false,
+        };
+
+    if need_lyrics_from_ncm || need_tr_from_ncm {
         if let Some(ncm_id) =
             search_netease_song_id(&client, &title, &artist, duration_ms, lyric_hint.as_deref())
                 .await
         {
-            // 3a. Try AMLL ncm-lyrics (richest community TTML catalog!)
-            if use_amll && source_pref != LyricsSourcePref::Netease {
+            let try_amll_ncm_lyrics = source_pref == LyricsSourcePref::Amll
+                || (source_pref == LyricsSourcePref::Auto && want_third_party && !has_syllables(&lines));
+            let try_amll_ncm_tr = effective_want_tr
+                && !has_translations(&lines)
+                && matches!(
+                    effective_tr_pref,
+                    TranslationSourcePref::Auto | TranslationSourcePref::Amll
+                )
+                && (effective_tr_pref == TranslationSourcePref::Amll || want_third_party);
+
+            if try_amll_ncm_lyrics || try_amll_ncm_tr {
                 let ncm_id_str = ncm_id.to_string();
                 if let Some(amll_ncm) = fetch_amll_ttml(&client, "ncm-lyrics", &ncm_id_str).await {
-                    if source_pref == LyricsSourcePref::Amll
-                        || (!has_syllables(&lines) && has_syllables(&amll_ncm))
+                    if (source_pref == LyricsSourcePref::Amll
+                        || (source_pref == LyricsSourcePref::Auto
+                            && !has_syllables(&lines)
+                            && has_syllables(&amll_ncm)))
+                        && (lines.is_empty()
+                            || replacement_aligned(&amll_ncm, &lines, duration_ms))
                     {
+                        let prev_tr = extract_translation_entries(&lines);
                         lines = amll_ncm;
                         source_tag = if has_syllables(&lines) {
                             "AMLL 逐字".to_string()
                         } else {
                             "AMLL 歌詞".to_string()
                         };
-                        if effective_want_tr && has_translations(&lines) {
-                            tr_tag = "AMLL 人工翻譯".to_string();
+                        if matches!(
+                            effective_tr_pref,
+                            TranslationSourcePref::Auto | TranslationSourcePref::Amll
+                        ) && has_translations(&lines)
+                        {
+                            tr_tag = "AMLL 翻譯".to_string();
                             tr_source_is_sc = true;
-                        } else if !effective_want_tr {
+                        } else {
                             for l in &mut lines {
                                 l.translation.clear();
                             }
+                            if effective_tr_pref == TranslationSourcePref::AppleMusic
+                                && !prev_tr.is_empty()
+                            {
+                                merge_translations_verified(&mut lines, &prev_tr);
+                                if has_translations(&lines) {
+                                    tr_tag = "官方翻譯".to_string();
+                                }
+                            }
                         }
-                    } else if still_need_tr && has_translations(&amll_ncm) {
+                    } else if try_amll_ncm_tr
+                        && !lines.is_empty()
+                        && has_translations(&amll_ncm)
+                        && (effective_tr_pref == TranslationSourcePref::Amll
+                            || needs_chinese_translation(&lines))
+                    {
                         let entries = extract_translation_entries(&amll_ncm);
                         merge_translations_verified(&mut lines, &entries);
                         if has_translations(&lines) {
-                            tr_tag = "AMLL 人工翻譯".to_string();
+                            tr_tag = "AMLL 翻譯".to_string();
                             tr_source_is_sc = true;
                         }
                     }
                 }
             }
 
-            // 3b. NetEase native YRC syllables + tlyric human translation
-            let need_more_syl = !has_syllables(&lines);
-            let need_more_tr = effective_want_tr
-                && (lines.is_empty() || needs_chinese_translation(&lines))
-                && !has_translations(&lines);
-            if source_pref == LyricsSourcePref::Netease || need_more_syl || need_more_tr {
+            let want_ncm_lrc = source_pref == LyricsSourcePref::Netease
+                || (source_pref == LyricsSourcePref::Auto && want_third_party && !has_syllables(&lines));
+            let want_ncm_tr = effective_want_tr
+                && !has_translations(&lines)
+                && matches!(
+                    effective_tr_pref,
+                    TranslationSourcePref::Auto | TranslationSourcePref::Netease
+                );
+            if want_ncm_lrc || want_ncm_tr {
                 if let Some(ncm) = fetch_netease_lyrics(&client, ncm_id).await {
                     let ncm_orig_for_pair: Vec<LyricLine> = if !ncm.lrc.is_empty() {
                         ncm.lrc.clone()
                     } else {
                         ncm.yrc.clone()
                     };
-                    if (source_pref == LyricsSourcePref::Netease || need_more_syl)
+                    if want_ncm_lrc
                         && has_syllables(&ncm.yrc)
+                        && (lines.is_empty()
+                            || replacement_aligned(&ncm.yrc, &lines, duration_ms))
                     {
                         let existing_tr = extract_translation_entries(&lines);
                         lines = ncm.yrc;
                         source_tag = "網易雲 逐字".to_string();
-                        if effective_want_tr && !existing_tr.is_empty() && source_pref != LyricsSourcePref::Netease {
+                        if effective_want_tr
+                            && !existing_tr.is_empty()
+                            && effective_tr_pref != TranslationSourcePref::Netease
+                        {
                             merge_translations_verified(&mut lines, &existing_tr);
                         }
-                    } else if lines.is_empty() && !ncm.lrc.is_empty() {
+                    } else if want_ncm_lrc && (source_pref == LyricsSourcePref::Netease || lines.is_empty()) && !ncm.lrc.is_empty() {
                         lines = ncm.lrc;
                         source_tag = "網易雲 逐行".to_string();
                     }
-                    if effective_want_tr
-                        && source_pref != LyricsSourcePref::AutoTranslate
-                        && needs_chinese_translation(&lines)
+                    if want_ncm_tr
+                        && !lines.is_empty()
                         && !has_translations(&lines)
                         && !ncm.tlyric.is_empty()
+                        && (effective_tr_pref == TranslationSourcePref::Netease
+                            || needs_chinese_translation(&lines))
                     {
                         let entries = pair_orig_and_tr(&ncm_orig_for_pair, &ncm.tlyric);
                         merge_translations_verified(&mut lines, &entries);
                         if has_translations(&lines) {
-                            tr_tag = "網易雲人工翻譯".to_string();
+                            tr_tag = "網易雲翻譯".to_string();
                             tr_source_is_sc = true;
                         }
                     }
@@ -1404,48 +1735,41 @@ where
         }
     }
 
-    // 3.5. QQ Music synced lyrics + human translation
-    let need_qq_tr = effective_want_tr
-        && (lines.is_empty() || needs_chinese_translation(&lines))
-        && !has_translations(&lines);
-    if use_qq && (source_pref == LyricsSourcePref::QqMusic || lines.is_empty() || need_qq_tr) {
-        if let Some(mid) =
-            search_qq_song_mid(&client, &title, &artist, duration_ms, lyric_hint.as_deref()).await
-        {
-            if let Some(qq) = fetch_qq_lyrics(&client, &mid).await {
-                let qq_orig_for_pair = qq.lrc.clone();
-                if lines.is_empty() && !qq.lrc.is_empty() {
-                    lines = qq.lrc;
-                    source_tag = "QQ 音樂 逐行".to_string();
-                }
-                if effective_want_tr && !qq.trans.is_empty() && !has_translations(&lines) {
-                    let entries = pair_orig_and_tr(&qq_orig_for_pair, &qq.trans);
-                    merge_translations_verified(&mut lines, &entries);
-                    if has_translations(&lines) {
-                        tr_tag = "QQ 音樂翻譯".to_string();
-                        tr_source_is_sc = true;
-                    }
-                }
+    if source_pref == LyricsSourcePref::Lrclib
+        || (source_pref == LyricsSourcePref::Auto && want_third_party && lines.is_empty())
+    {
+        if let Some(lrc) = fetch_lrclib_lyrics(&client, &title, &artist, duration_ms).await {
+            // LRCLIB is a last resort: never replace existing (official) lyrics
+            // unless explicitly preferred and the replacement aligns.
+            if lines.is_empty()
+                || (source_pref == LyricsSourcePref::Lrclib
+                    && replacement_aligned(&lrc, &lines, duration_ms))
+            {
+                lines = lrc;
+                source_tag = "LRCLIB 逐行".to_string();
             }
         }
     }
 
-    // 4. LRCLIB last-resort fallback when completely empty
-    if want_third_party && lines.is_empty() {
-        if let Some(lrc) = fetch_lrclib_lyrics(&client, &title, &artist).await {
-            lines = lrc;
-            source_tag = "LRCLIB 逐行".to_string();
+    if effective_tr_pref == TranslationSourcePref::AppleMusic
+        && !lines.is_empty()
+        && !has_translations(&lines)
+        && has_translations(&apple_lines)
+    {
+        let entries = extract_translation_entries(&apple_lines);
+        merge_translations_verified(&mut lines, &entries);
+        if has_translations(&lines) {
+            tr_tag = "官方翻譯".to_string();
         }
     }
 
-    // 5. Offline Traditional Chinese (zh-TW) conversion (0ms, zero rate limit!) + gap-fill auto-translation
-    if source_pref == LyricsSourcePref::OriginalOnly {
+    if effective_tr_pref == TranslationSourcePref::Off {
         for l in &mut lines {
             l.translation.clear();
         }
-        tr_tag = "僅原文".to_string();
-    } else if effective_want_tr && !lines.is_empty() && needs_chinese_translation(&lines) {
-        if source_pref == LyricsSourcePref::AutoTranslate {
+        tr_tag = "關閉".to_string();
+    } else if effective_want_tr && !lines.is_empty() && (effective_tr_pref == TranslationSourcePref::AutoTranslate || needs_chinese_translation(&lines)) {
+        if effective_tr_pref == TranslationSourcePref::AutoTranslate {
             for l in &mut lines {
                 l.translation.clear();
             }
@@ -1461,67 +1785,79 @@ where
             }
         }
 
-        // Fill any lines still missing translations (either whole song had none, or source skipped lines)
-        let missing_indices: Vec<usize> = lines
-            .iter()
-            .enumerate()
-            .filter_map(|(i, l)| {
-                let txt = l.text.trim();
-                if l.translation.trim().is_empty()
-                    && !txt.is_empty()
-                    && !is_credit_line(txt)
-                    && txt.chars().any(|c| c.is_alphabetic())
-                {
-                    Some(i)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if !missing_indices.is_empty() {
-            let missing_texts: Vec<String> = missing_indices
+        let allow_gap_fill = matches!(
+            effective_tr_pref,
+            TranslationSourcePref::Auto | TranslationSourcePref::AutoTranslate
+        );
+        if allow_gap_fill {
+            let missing_indices: Vec<usize> = lines
                 .iter()
-                .map(|&i| lines[i].text.clone())
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    let txt = l.text.trim();
+                    if l.translation.trim().is_empty()
+                        && !txt.is_empty()
+                        && !is_credit_line(txt)
+                        && txt.chars().any(|c| c.is_alphabetic())
+                    {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                })
                 .collect();
-            let translated = batch_translate_to_zhtw(&client, &missing_texts, "auto").await;
-            let mut any_filled = false;
-            for (&idx, t) in missing_indices.iter().zip(translated.into_iter()) {
-                if !t.is_empty() && t != lines[idx].text.trim() {
-                    lines[idx].translation = to_traditional_chinese_offline(&t);
-                    any_filled = true;
+            if !missing_indices.is_empty() {
+                let missing_texts: Vec<String> = missing_indices
+                    .iter()
+                    .map(|&i| lines[i].text.clone())
+                    .collect();
+                let translated = batch_translate_to_zhtw(&client, &missing_texts, "auto").await;
+                let mut any_filled = false;
+                for (&idx, t) in missing_indices.iter().zip(translated.into_iter()) {
+                    if !t.is_empty() && t != lines[idx].text.trim() {
+                        lines[idx].translation = to_traditional_chinese_offline(&t);
+                        any_filled = true;
+                    }
                 }
-            }
-            if any_filled && tr_tag.is_empty() {
-                tr_tag = "自動繁中翻譯".to_string();
+                if any_filled && tr_tag.is_empty() {
+                    tr_tag = "自動繁中".to_string();
+                }
             }
         }
     }
 
     let final_has_syl = has_syllables(&lines);
     let final_has_tr = has_translations(&lines);
-    let source_label = if source_tag.is_empty() {
-        String::new()
-    } else if tr_tag.is_empty() {
-        source_tag
-    } else {
-        format!("{source_tag} · {tr_tag}")
-    };
 
     if !lines.is_empty() {
+        // Degraded = we wanted syllables/translations but coverage is low
+        // (has_* alone passes at only 25% coverage). Such entries get a 1-day
+        // TTL in load_cache instead of being served permanently.
+        let degraded = (source_pref == LyricsSourcePref::Auto
+            && want_third_party
+            && syllable_coverage(&lines) < 0.5)
+            || (effective_want_tr
+                && needs_chinese_translation(&lines)
+                && translation_coverage(&lines) < 0.5);
         save_cache(
             &cache_key,
             &CachedLyrics {
                 lines: lines.clone(),
-                source_label: source_label.clone(),
+                lyrics_source: source_tag.clone(),
+                translation_source: tr_tag.clone(),
                 has_syllables: final_has_syl,
                 has_translations: final_has_tr,
+                saved_at_unix: now_unix(),
+                duration_ms,
+                degraded,
             },
         );
     }
 
     LyricsResult {
         lines,
-        source_label,
+        lyrics_source: source_tag,
+        translation_source: tr_tag,
     }
 }
 
@@ -1552,12 +1888,12 @@ mod tests {
         let tr = vec![
             TransEntry {
                 ms: 17120,
-                orig: String::new(),
+                orig: "渴望と澱む宣言 裂けた瑕疵 喰らう禁忌の餞".to_string(),
                 tr: "渴望與宣言沈沒 傷口破裂 終嚥下禁忌之餞宴".to_string(),
             },
             TransEntry {
                 ms: 21050,
-                orig: String::new(),
+                orig: "無残な其の姿は 己が咎".to_string(),
                 tr: "那悽慘的模樣乃自身之罪".to_string(),
             },
         ];
@@ -1609,6 +1945,22 @@ mod tests {
         assert_eq!(lines[1].translation, "如果我，如果我，如果我，如果我");
         // Must NOT attach "What if I" -> "如果我" to "Bury me, bury me" (leaves clean for gap-fill!)
         assert_eq!(lines[2].translation, "");
+    }
+
+    #[test]
+    fn test_empty_orig_never_verifies() {
+        assert!(!orig_text_compatible("何か", ""));
+        assert!(!orig_text_compatible("", "何か"));
+        assert!(orig_text_compatible("何か", "何か"));
+    }
+
+    #[test]
+    fn test_lrc_offset_applied() {
+        let pairs = parse_lrc_pairs("[offset:+500]\n[00:10.00]hello\n[00:12.50]world");
+        assert_eq!(pairs[0].0, 9500);
+        assert_eq!(pairs[1].0, 12000);
+        let pairs = parse_lrc_pairs("[offset:-250]\n[00:10.00]hello");
+        assert_eq!(pairs[0].0, 10250);
     }
 
     #[test]

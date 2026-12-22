@@ -7,7 +7,7 @@ use crate::am_agent::{self, AgentTrack, NativePlaybackSnapshot};
 use crate::am_api::{self, LyricLine};
 use crate::art_cache;
 use crate::discord_rpc::{DiscordActivityPayload, DiscordRpcState, DEFAULT_DISCORD_APP_ID};
-use crate::lyrics_ext::LyricsSourcePref;
+use crate::lyrics_ext::{LyricsSourcePref, TranslationSourcePref};
 use crate::physics::{AnimTrack, EaseKind, RectF, Spring1D, SPRING_LYRIC_BLUR, SPRING_LYRIC_FOCUS, SPRING_LYRIC_SCROLL, SPRING_PAGE_SCROLL, SPRING_PRESS_IN, SPRING_PRESS_OUT};
 use crate::settings::{self, GpuiSettings};
 use crate::spotify_api::{self, SpotifyAuth, SpotifyDevice, SpotifyPlaybackState};
@@ -16,10 +16,11 @@ use crate::spotify_soloist::{self, SoloistStatus};
 use crate::updater::{self, UpdateCheckResult, UpdateInfo};
 use crate::win_audio::{self, AudioDeviceInfo};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -202,6 +203,7 @@ pub enum UiMsg {
         recent: Vec<AgentTrack>,
     },
     SearchLoaded {
+        gen: u64,
         platform: ActivePlatform,
         term: String,
         songs: Vec<AgentTrack>,
@@ -210,28 +212,58 @@ pub enum UiMsg {
         playlists: Vec<CollectionCard>,
     },
     SpotifyAuthDone(Result<SpotifyAuth, String>),
-    SpotifyPlaybackLoaded(SpotifyPlaybackState),
+    SpotifyPlaybackLoaded {
+        gen: u64,
+        state: SpotifyPlaybackState,
+    },
     SpotifyDevicesLoaded(Vec<SpotifyDevice>),
     SpotifyEngineStatus(EmbeddedPlayerStatus),
     SoloistStatus(SoloistStatus),
-    DetailLoaded(CollectionDetail),
-    ArtistLoaded(ArtistDetail),
+    DetailLoaded {
+        gen: u64,
+        detail: CollectionDetail,
+    },
+    ArtistLoaded {
+        gen: u64,
+        artist: ArtistDetail,
+    },
     LyricsLoaded {
+        gen: u64,
+        is_final: bool,
         song_id: String,
         lines: Vec<LyricLine>,
-        source_label: String,
+        lyrics_source: String,
+        translation_source: String,
     },
     SongRatingLoaded {
         song_id: String,
         loved: bool,
+        // Local-toggle sequence captured when the fetch started; if a newer
+        // local toggle for this song landed meanwhile, this result is stale.
+        toggle_seq: u64,
+        // Bumped on platform switch / Spotify logout so in-flight rating
+        // results from the previous session cannot resurrect loved state.
+        epoch: u64,
     },
     TrackRatingUpdated {
         song_id: String,
         catalog_id: String,
         loved: bool,
+        toggle_seq: u64,
+        epoch: u64,
     },
-    PlaylistCreated(CollectionCard),
+    PlaylistCreated {
+        platform: ActivePlatform,
+        card: CollectionCard,
+    },
+    // Home/library load failure: keep previously loaded content instead of
+    // overwriting it with empty lists, and clear the loading flag.
+    ContentLoadFailed {
+        platform: ActivePlatform,
+        message: String,
+    },
     ArtDecoded(DecodedArt),
+    ArtDecodeFailed(String),
     ProfileSynced,
     FontsReady,
     AppleAuthDone(Result<am_api::AuthStore, String>),
@@ -247,6 +279,304 @@ pub enum UiMsg {
         text: String,
         is_error: bool,
     },
+}
+
+
+/// Playback commands are executed strictly in submission order by a single
+/// worker task (see `run_playback_queue`), so rapid play/pause/next/seek/
+/// volume clicks can no longer race each other via independent spawns.
+pub(crate) enum PlaybackCmd {
+    SpotifyControl {
+        action: String,
+        value: Option<f64>,
+        starting_play: bool,
+    },
+    AppleControl {
+        action: String,
+        value: Option<f64>,
+    },
+    SpotifyPlayTracks {
+        tracks: Vec<AgentTrack>,
+        start_index: usize,
+        shuffle: bool,
+        pref_dev: Option<String>,
+    },
+    ApplePlayTracks {
+        tracks: Vec<AgentTrack>,
+        start_index: usize,
+        shuffle: bool,
+    },
+    SpotifyPlayCollection {
+        col_type: String,
+        id: String,
+        pref_dev: Option<String>,
+    },
+    ApplePlayCollection {
+        col_type: String,
+        id: String,
+        is_station: bool,
+    },
+    SpotifyQueueIndex {
+        idx: usize,
+    },
+    SpotifyTransfer {
+        device_id: String,
+        device_name: String,
+        play_now: bool,
+    },
+}
+
+impl PlaybackCmd {
+    /// Seek/volume commands coalesce: only the latest pending value of the
+    /// same kind on the same platform is worth sending to the engine.
+    fn coalesce_key(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            PlaybackCmd::SpotifyControl { action, .. } if action == "seek" => {
+                Some(("spotify", "seek"))
+            }
+            PlaybackCmd::SpotifyControl { action, .. } if action == "volume" => {
+                Some(("spotify", "volume"))
+            }
+            PlaybackCmd::AppleControl { action, .. } if action == "seek" => {
+                Some(("apple", "seek"))
+            }
+            PlaybackCmd::AppleControl { action, .. } if action == "volume" => {
+                Some(("apple", "volume"))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn next_playback_seq(seq: &AtomicU64) -> u64 {
+    seq.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Delayed authoritative playback refresh after a control/play command.
+/// Detached from the command queue so the sleep does not block later
+/// commands; the generation is assigned when the fetch starts, so a newer
+/// push event or poll arriving in between wins over this refresh.
+fn spawn_spotify_playback_refresh(
+    tx: Sender<UiMsg>,
+    seq: Arc<AtomicU64>,
+    delay: Duration,
+) {
+    tokio::spawn(async move {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let gen = next_playback_seq(&seq);
+        if let Ok(pb) = spotify_api::get_playback_state().await {
+            let _ = tx.send(UiMsg::SpotifyPlaybackLoaded { gen, state: pb });
+        }
+    });
+}
+
+async fn run_playback_queue(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<PlaybackCmd>,
+    tx: Sender<UiMsg>,
+    sp_seq: Arc<AtomicU64>,
+) {
+    let mut pending: VecDeque<PlaybackCmd> = VecDeque::new();
+    loop {
+        let cmd = match pending.pop_front() {
+            Some(c) => c,
+            None => match rx.recv().await {
+                Some(c) => c,
+                None => return,
+            },
+        };
+        // Drain everything already queued and drop superseded seek/volume
+        // values (a later same-kind command in the queue wins).
+        while let Ok(c) = rx.try_recv() {
+            pending.push_back(c);
+        }
+        let cmd = if let Some(key) = cmd.coalesce_key() {
+            if pending.iter().any(|c| c.coalesce_key() == Some(key)) {
+                continue;
+            }
+            cmd
+        } else {
+            cmd
+        };
+        match cmd {
+            PlaybackCmd::SpotifyControl {
+                action,
+                value,
+                starting_play,
+            } => {
+                if starting_play {
+                    let _ =
+                        tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await;
+                }
+                match spotify_api::control(&action, value).await {
+                    Ok(_) => {
+                        if !spotify_soloist::is_ready() {
+                            spawn_spotify_playback_refresh(
+                                tx.clone(),
+                                Arc::clone(&sp_seq),
+                                Duration::from_millis(320),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::Toast {
+                            text: format!("Spotify 控制失敗：{e}"),
+                            is_error: true,
+                        });
+                        spawn_spotify_playback_refresh(
+                            tx.clone(),
+                            Arc::clone(&sp_seq),
+                            Duration::ZERO,
+                        );
+                    }
+                }
+            }
+            PlaybackCmd::AppleControl { action, value } => {
+                let _ = tokio::task::spawn_blocking(move || am_agent::control(&action, value))
+                    .await;
+            }
+            PlaybackCmd::SpotifyPlayTracks {
+                tracks,
+                start_index,
+                shuffle,
+                pref_dev,
+            } => {
+                let _ = tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await;
+                match spotify_api::play_tracks(&tracks, start_index, shuffle, pref_dev.as_deref())
+                    .await
+                {
+                    Ok(_) => spawn_spotify_playback_refresh(
+                        tx.clone(),
+                        Arc::clone(&sp_seq),
+                        Duration::from_millis(450),
+                    ),
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::Toast {
+                            text: format!("Spotify 播放失敗：{e}"),
+                            is_error: true,
+                        });
+                    }
+                }
+            }
+            PlaybackCmd::ApplePlayTracks {
+                tracks,
+                start_index,
+                shuffle,
+            } => {
+                let res = tokio::task::spawn_blocking(move || {
+                    am_agent::play_tracks(tracks, start_index, shuffle, true)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                if let Err(e) = res {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("播放失敗：{e}"),
+                        is_error: true,
+                    });
+                }
+            }
+            PlaybackCmd::SpotifyPlayCollection {
+                col_type,
+                id,
+                pref_dev,
+            } => {
+                let _ = tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await;
+                match spotify_api::play_collection(&col_type, &id, pref_dev.as_deref()).await {
+                    Ok(_) => spawn_spotify_playback_refresh(
+                        tx.clone(),
+                        Arc::clone(&sp_seq),
+                        Duration::from_millis(450),
+                    ),
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::Toast {
+                            text: format!("Spotify 播放失敗：{e}"),
+                            is_error: true,
+                        });
+                    }
+                }
+            }
+            PlaybackCmd::ApplePlayCollection {
+                col_type,
+                id,
+                is_station,
+            } => {
+                let res: Result<Vec<AgentTrack>, String> = if is_station {
+                    am_api::fetch_station_tracks(&id).await
+                } else {
+                    am_api::fetch_collection_tracks(&col_type, &id, Some("zh-TW"), 5)
+                        .await
+                        .map(|(_obj, tr)| tr)
+                };
+                match res {
+                    Ok(tracks) => {
+                        if !tracks.is_empty() {
+                            let play_res = tokio::task::spawn_blocking(move || {
+                                am_agent::play_tracks(tracks, 0, false, true)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                            if let Err(e) = play_res {
+                                let _ = tx.send(UiMsg::Toast {
+                                    text: format!("播放失敗：{e}"),
+                                    is_error: true,
+                                });
+                            }
+                        } else {
+                            let _ = tx.send(UiMsg::Toast {
+                                text: "目前沒有可播放的曲目".to_string(),
+                                is_error: true,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::Toast {
+                            text: format!("無法播放：{e}"),
+                            is_error: true,
+                        });
+                    }
+                }
+            }
+            PlaybackCmd::SpotifyQueueIndex { idx } => {
+                if let Err(e) = spotify_soloist::play_queue_index(idx) {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("切換待播曲目失敗：{e}"),
+                        is_error: true,
+                    });
+                }
+            }
+            PlaybackCmd::SpotifyTransfer {
+                device_id,
+                device_name,
+                play_now,
+            } => match spotify_api::transfer_playback(&device_id, play_now).await {
+                Ok(_) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("已切換 Spotify 播放裝置至「{device_name}」"),
+                        is_error: false,
+                    });
+                    spawn_spotify_playback_refresh(
+                        tx.clone(),
+                        Arc::clone(&sp_seq),
+                        Duration::from_millis(450),
+                    );
+                    let tx_dev = tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        if let Ok(devs) = spotify_api::get_devices().await {
+                            let _ = tx_dev.send(UiMsg::SpotifyDevicesLoaded(devs));
+                        }
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("切換裝置失敗：{e}"),
+                        is_error: true,
+                    });
+                }
+            },
+        }
+    }
 }
 
 fn parse_card(v: &Value, default_type: &str) -> Option<CollectionCard> {
@@ -427,6 +757,21 @@ pub struct AppState {
     pub search_playlists: Vec<CollectionCard>,
     pub detail: Option<CollectionDetail>,
     pub artist_detail: Option<ArtistDetail>,
+    // Request generations: only the latest issued request of each kind may
+    // apply its result (stale async completions are dropped).
+    pub detail_gen: u64,
+    pub artist_gen: u64,
+    pub search_gen: u64,
+    pub lyrics_gen: u64,
+    // Monotonic sequence for Spotify playback states (polls, refreshes and
+    // engine push events share it) plus the newest sequence applied so far.
+    pub sp_playback_seq: Arc<AtomicU64>,
+    pub sp_playback_applied_seq: u64,
+    // Serialized playback command queue (see PlaybackCmd).
+    pub playback_cmd_tx: tokio::sync::mpsc::UnboundedSender<PlaybackCmd>,
+    // While set and unexpired, optimistic shuffle/repeat values in `snap`
+    // win over server snapshots that may not have caught up yet.
+    pub shuffle_repeat_hold_until: Option<Instant>,
 
     // Playback & Monotonic 240Hz Clock
     pub snap: NativePlaybackSnapshot,
@@ -450,6 +795,9 @@ pub struct AppState {
     pub lyrics_source: String,
     pub lyrics_source_pref: LyricsSourcePref,
     pub lyrics_source_menu: Option<(f32, f32, bool)>,
+    pub translation_source: String,
+    pub translation_source_pref: TranslationSourcePref,
+    pub translation_source_menu: Option<(f32, f32, bool)>,
     pub lyrics_lines: Vec<LyricLine>,
     pub lyrics_loading: bool,
     pub lyric_focus_springs: Vec<Spring1D>,
@@ -514,8 +862,21 @@ pub struct AppState {
     pub track_menu: Option<TrackMenuState>,
     pub create_playlist_modal: Option<CreatePlaylistModal>,
 
+    // Loved/rating sequencing: each local toggle takes a sequence number
+    // recorded per song id, so stale rating fetches and rollbacks from an
+    // earlier toggle cannot overwrite a newer local toggle. `loved_epoch`
+    // invalidates in-flight rating results across platform switch/logout.
+    pub loved_toggle_counter: u64,
+    pub loved_local_seq: HashMap<String, u64>,
+    pub loved_epoch: u64,
+
     // Async Artwork Decode Deduplication
     pub art_decode_requested: HashSet<String>,
+    // Failed artwork URLs with failure time: retried after a TTL instead of
+    // being negatively cached for the whole session.
+    pub art_failed_at: HashMap<String, Instant>,
+    // Bounds concurrent artwork download/decode tasks.
+    pub art_semaphore: Arc<tokio::sync::Semaphore>,
     pub pending_gpu_art: Vec<DecodedArt>,
     pub clear_blur_lyrics_flag: bool,
     pub reload_fonts_flag: bool,
@@ -578,6 +939,14 @@ impl AppState {
         };
         let def_solid = 0x4f46e5;
         let now = Instant::now();
+        let sp_playback_seq = Arc::new(AtomicU64::new(0));
+        let (playback_cmd_tx, playback_cmd_rx) =
+            tokio::sync::mpsc::unbounded_channel::<PlaybackCmd>();
+        rt.spawn(run_playback_queue(
+            playback_cmd_rx,
+            tx.clone(),
+            Arc::clone(&sp_playback_seq),
+        ));
 
         let state = Self {
             rt,
@@ -635,6 +1004,14 @@ impl AppState {
             search_playlists: Vec::new(),
             detail: None,
             artist_detail: None,
+            detail_gen: 0,
+            artist_gen: 0,
+            search_gen: 0,
+            lyrics_gen: 0,
+            sp_playback_seq,
+            sp_playback_applied_seq: 0,
+            playback_cmd_tx,
+            shuffle_repeat_hold_until: None,
             snap,
             snap_synced_at: now,
             last_agent_pos_sec: init_pos,
@@ -654,6 +1031,9 @@ impl AppState {
             lyrics_source: String::new(),
             lyrics_source_pref: LyricsSourcePref::Auto,
             lyrics_source_menu: None,
+            translation_source: String::new(),
+            translation_source_pref: TranslationSourcePref::Auto,
+            translation_source_menu: None,
             lyrics_lines: Vec::new(),
             lyrics_loading: false,
             lyric_focus_springs: Vec::new(),
@@ -707,7 +1087,12 @@ impl AppState {
             loved_ids: HashSet::new(),
             track_menu: None,
             create_playlist_modal: None,
+            loved_toggle_counter: 0,
+            loved_local_seq: HashMap::new(),
+            loved_epoch: 0,
             art_decode_requested: HashSet::new(),
+            art_failed_at: HashMap::new(),
+            art_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             pending_gpu_art: Vec::new(),
             clear_blur_lyrics_flag: false,
             reload_fonts_flag: true,
@@ -737,8 +1122,9 @@ impl AppState {
         let est = if self.snap.playing {
             let elapsed = self.snap_synced_at.elapsed().as_secs_f64();
             if self.active_platform == ActivePlatform::Spotify && spotify_soloist::is_ready() {
-                // Soloist pushes event-driven WS updates + 4s loopback heartbeat; never freeze at 1.5s.
                 base + elapsed
+            } else if self.active_platform == ActivePlatform::Spotify {
+                base + elapsed.min(3.5)
             } else {
                 base + elapsed.min(1.5)
             }
@@ -773,11 +1159,27 @@ impl AppState {
         if trimmed.is_empty() || self.art_decode_requested.contains(trimmed) {
             return;
         }
+        // Negative cache with TTL: a failed URL may be retried after 60s
+        // (e.g. transient network failure) instead of staying blank forever.
+        if let Some(failed_at) = self.art_failed_at.get(trimmed) {
+            if failed_at.elapsed() < Duration::from_secs(60) {
+                return;
+            }
+        }
+        self.art_failed_at.remove(trimmed);
+        if self.art_failed_at.len() > 512 {
+            self.art_failed_at
+                .retain(|_, t| t.elapsed() < Duration::from_secs(60));
+        }
         self.art_decode_requested.insert(trimmed.to_string());
         let key = trimmed.to_string();
         let tx = self.tx.clone();
         let rt = self.rt.clone();
+        let semaphore = Arc::clone(&self.art_semaphore);
         rt.spawn(async move {
+            // Bound concurrent artwork download/decode work; extra requests
+            // wait here instead of all hitting disk/network at once.
+            let _permit = semaphore.acquire_owned().await;
             let raw_bytes: Option<Vec<u8>> = if key.starts_with("data:image/") {
                 key.find("base64,").and_then(|pos| {
                     use base64::Engine as _;
@@ -825,8 +1227,10 @@ impl AppState {
                 .flatten();
                 if let Some(d) = decoded {
                     let _ = tx.send(UiMsg::ArtDecoded(d));
+                    return;
                 }
             }
+            let _ = tx.send(UiMsg::ArtDecodeFailed(key));
         });
     }
 
@@ -906,6 +1310,11 @@ impl AppState {
                     top_playlists,
                     top_songs,
                 } => {
+                    // A Spotify load issued before logout must not resurrect
+                    // cleared content when it lands afterwards.
+                    if platform == ActivePlatform::Spotify && !spotify_api::is_authorized() {
+                        continue;
+                    }
                     if platform == ActivePlatform::Spotify {
                         self.spotify_error = None;
                     }
@@ -938,11 +1347,15 @@ impl AppState {
                     songs,
                     recent,
                 } => {
+                    if platform == ActivePlatform::Spotify && !spotify_api::is_authorized() {
+                        continue;
+                    }
                     if platform == self.active_platform {
                         self.playlists = playlists;
                         self.lib_albums = albums;
                         self.lib_songs = songs;
                         self.recent_tracks = recent;
+                        self.loading_text = None;
                     } else {
                         let c = match platform {
                             ActivePlatform::AppleMusic => &mut self.apple_cache,
@@ -955,6 +1368,7 @@ impl AppState {
                     }
                 }
                 UiMsg::SearchLoaded {
+                    gen,
                     platform,
                     term,
                     songs,
@@ -962,7 +1376,10 @@ impl AppState {
                     albums,
                     playlists,
                 } => {
-                    if platform == self.active_platform {
+                    if gen == self.search_gen
+                        && term == self.search_term_shown
+                        && platform == self.active_platform
+                    {
                         self.search_term_shown = term;
                         self.search_songs = songs;
                         self.search_artists = artists;
@@ -1004,8 +1421,16 @@ impl AppState {
                         }
                     }
                 }
-                UiMsg::SpotifyPlaybackLoaded(sp) => {
-                    if self.active_platform == ActivePlatform::Spotify {
+                UiMsg::SpotifyPlaybackLoaded { gen, state: sp } => {
+                    // Drop out-of-order polls/refreshes: a newer playback
+                    // state (poll or engine push event) was already applied.
+                    if gen > self.sp_playback_applied_seq {
+                        self.sp_playback_applied_seq = gen;
+                    }
+                    if gen == self.sp_playback_applied_seq
+                        && self.active_platform == ActivePlatform::Spotify
+                        && spotify_api::is_authorized()
+                    {
                         let now = Instant::now();
                         let prev_id = self
                             .snap
@@ -1032,8 +1457,13 @@ impl AppState {
                         self.snap.connected = sp.active;
                         self.snap.playing = sp.playing;
                         self.snap.duration_sec = sp.duration_sec;
-                        self.snap.shuffle_mode = if sp.shuffle { 1 } else { 0 };
-                        self.snap.repeat_mode = sp.repeat_mode;
+                        let hold_shuffle_repeat = self
+                            .shuffle_repeat_hold_until
+                            .is_some_and(|until| now < until);
+                        if !hold_shuffle_repeat {
+                            self.snap.shuffle_mode = if sp.shuffle { 1 } else { 0 };
+                            self.snap.repeat_mode = sp.repeat_mode;
+                        }
                         let sp_q = self.settings.spotify_audio_quality.as_str();
                         let sp_lossless = spotify_soloist::is_ready() && sp_q == "lossless";
                         self.snap.audio_format = if sp.active {
@@ -1067,8 +1497,9 @@ impl AppState {
                             let track_changed = prev_id != next_id;
                             let state_changed = prev_playing != sp.playing;
                             let drift = (sp.position_sec - est_pos).abs();
-                            let drift_thresh = if spotify_soloist::is_ready() { 0.18 } else { 0.45 };
-                            if track_changed || state_changed || !sp.playing || drift > drift_thresh {
+                            let drift_thresh = if spotify_soloist::is_ready() { 0.03 } else { 0.25 };
+                            let stale_anchor = now.duration_since(self.snap_synced_at) >= Duration::from_secs(2);
+                            if track_changed || state_changed || !sp.playing || drift > drift_thresh || stale_anchor {
                                 self.snap.position_sec = sp.position_sec;
                                 self.snap_synced_at = now;
                                 self.last_agent_pos_sec = sp.position_sec;
@@ -1086,13 +1517,23 @@ impl AppState {
                                 })
                                 .collect();
                         } else if let Some(ref np) = sp.now_playing {
-                            if self.snap.queue.is_empty() {
+                            // Authoritative empty queue with a now-playing
+                            // track: replace any stale queue instead of
+                            // keeping rows from a previous context.
+                            let stale = self.snap.queue.first().map_or(true, |q| {
+                                q.track.effective_id() != np.effective_id()
+                            });
+                            if stale {
                                 self.snap.queue = vec![crate::am_agent::QueueTrackItem {
                                     track: np.clone(),
                                     queue_index: 0,
                                     is_current: true,
                                 }];
                             }
+                        } else {
+                            // Nothing playing and no queue: clear stale rows
+                            // so they cannot be clicked into a wrong index.
+                            self.snap.queue.clear();
                         }
                         self.snap.now_playing = sp.now_playing;
                         self.spotify_active_device = sp.device;
@@ -1112,6 +1553,9 @@ impl AppState {
                     }
                 }
                 UiMsg::SpotifyDevicesLoaded(devs) => {
+                    if !spotify_api::is_authorized() {
+                        continue;
+                    }
                     if let Some(act) = devs.iter().find(|d| d.is_active).cloned() {
                         self.spotify_active_device = Some(act);
                     }
@@ -1178,7 +1622,7 @@ impl AppState {
                         SoloistStatus::WaitingPair => {
                             if !matches!(prev, SoloistStatus::WaitingPair | SoloistStatus::Ready) {
                                 self.toast = Some((
-                                    "Soloist 已啟動！請在手機／網頁 Spotify 點選裝置「Nyx (PC)」完成一次性配對"
+                                    "Soloist 已啟動！請在手機／網頁 Spotify 點選裝置「Nyx Soloist」完成一次性配對"
                                         .to_string(),
                                     false,
                                     now,
@@ -1191,7 +1635,7 @@ impl AppState {
                             self.soloist_key_edit_open = false;
                             if !matches!(prev, SoloistStatus::Ready) {
                                 self.toast = Some((
-                                    "Spotify Soloist 無損引擎「Nyx (PC)」已就緒，可直接出聲播放！"
+                                    "Spotify Soloist 無損引擎「Nyx Soloist」已就緒，可直接出聲播放！"
                                         .to_string(),
                                     false,
                                     now,
@@ -1206,25 +1650,34 @@ impl AppState {
                         SoloistStatus::Stopped | SoloistStatus::NotConfigured | SoloistStatus::Starting => {}
                     }
                 }
-                UiMsg::DetailLoaded(detail) => {
-                    let same = self.active_view == ActiveView::Detail
-                        && self.detail.as_ref().is_some_and(|d| d.id == detail.id);
-                    self.detail = Some(detail);
-                    if !same {
-                        self.navigate_to(ActiveView::Detail);
+                UiMsg::DetailLoaded { gen, detail } => {
+                    // Only the latest detail request may apply, and only
+                    // while the user is still on that detail page; a stale
+                    // completion must not yank navigation back here.
+                    if gen == self.detail_gen {
+                        self.loading_text = None;
+                        if self.active_view == ActiveView::Detail {
+                            self.detail = Some(detail);
+                        }
                     }
-                    self.loading_text = None;
                 }
-                UiMsg::ArtistLoaded(artist) => {
-                    self.artist_detail = Some(artist);
-                    self.loading_text = None;
+                UiMsg::ArtistLoaded { gen, artist } => {
+                    if gen == self.artist_gen {
+                        self.loading_text = None;
+                        if self.active_view == ActiveView::Artist {
+                            self.artist_detail = Some(artist);
+                        }
+                    }
                 }
                 UiMsg::LyricsLoaded {
+                    gen,
+                    is_final,
                     song_id,
                     lines,
-                    source_label,
+                    lyrics_source,
+                    translation_source,
                 } => {
-                    if song_id == self.lyrics_song_id {
+                    if gen == self.lyrics_gen && song_id == self.lyrics_song_id {
                         let same_count =
                             !self.lyrics_lines.is_empty() && self.lyrics_lines.len() == lines.len();
                         if !same_count {
@@ -1237,26 +1690,57 @@ impl AppState {
                             self.hovered_lyric_idx = None;
                         }
                         self.lyrics_lines = lines;
-                        self.lyrics_source = source_label;
-                        self.lyrics_loading = false;
+                        self.lyrics_source = lyrics_source;
+                        self.translation_source = translation_source;
+                        // Partial (progress) results keep the loading flag
+                        // until the final result for this generation lands.
+                        if is_final {
+                            self.lyrics_loading = false;
+                        }
                         self.clear_blur_lyrics_flag = true;
                     }
                 }
-                UiMsg::SongRatingLoaded { song_id, loved } => {
-                    if loved {
-                        self.loved_ids.insert(song_id.clone());
-                    } else {
-                        self.loved_ids.remove(&song_id);
-                    }
-                    if song_id == self.loved_song_id {
-                        self.is_loved = loved;
+                UiMsg::SongRatingLoaded {
+                    song_id,
+                    loved,
+                    toggle_seq,
+                    epoch,
+                } => {
+                    // Drop results from before a platform switch/logout, and
+                    // fetches that started before a newer local toggle.
+                    let local_seq = self
+                        .loved_local_seq
+                        .get(&song_id)
+                        .copied()
+                        .unwrap_or(0);
+                    if epoch == self.loved_epoch && local_seq <= toggle_seq {
+                        if loved {
+                            self.loved_ids.insert(song_id.clone());
+                        } else {
+                            self.loved_ids.remove(&song_id);
+                        }
+                        if song_id == self.loved_song_id {
+                            self.is_loved = loved;
+                        }
                     }
                 }
                 UiMsg::TrackRatingUpdated {
                     song_id,
                     catalog_id,
                     loved,
+                    toggle_seq,
+                    epoch,
                 } => {
+                    // Rollback of a failed toggle: only apply if no newer
+                    // local toggle for this song has superseded it.
+                    let local_seq = [&song_id, &catalog_id]
+                        .iter()
+                        .filter_map(|k| self.loved_local_seq.get(*k).copied())
+                        .max()
+                        .unwrap_or(0);
+                    if epoch != self.loved_epoch || local_seq > toggle_seq {
+                        continue;
+                    }
                     for k in [&song_id, &catalog_id] {
                         if !k.is_empty() {
                             if loved {
@@ -1276,11 +1760,45 @@ impl AppState {
                         self.is_loved = loved;
                     }
                 }
-                UiMsg::PlaylistCreated(card) => {
-                    self.playlists.insert(0, card);
+                UiMsg::PlaylistCreated { platform, card } => {
+                    // Route to the platform the playlist was created on, even
+                    // if the user switched platforms while it was in flight.
+                    if platform == ActivePlatform::Spotify && !spotify_api::is_authorized() {
+                        continue;
+                    }
+                    let list = if platform == self.active_platform {
+                        &mut self.playlists
+                    } else {
+                        match platform {
+                            ActivePlatform::AppleMusic => &mut self.apple_cache.playlists,
+                            ActivePlatform::Spotify => &mut self.spotify_cache.playlists,
+                        }
+                    };
+                    if !list.iter().any(|c| c.id == card.id) {
+                        list.insert(0, card);
+                    }
+                }
+                UiMsg::ContentLoadFailed { platform, message } => {
+                    // Keep whatever content is already shown; only surface
+                    // the failure and clear the loading flag.
+                    if platform == self.active_platform {
+                        self.loading_text = None;
+                        let now = Instant::now();
+                        self.toast = Some((
+                            message,
+                            true,
+                            now,
+                            now + Duration::from_secs(5),
+                        ));
+                    }
                 }
                 UiMsg::ArtDecoded(d) => {
+                    self.art_failed_at.remove(&d.url);
                     self.pending_gpu_art.push(d);
+                }
+                UiMsg::ArtDecodeFailed(url) => {
+                    self.art_decode_requested.remove(&url);
+                    self.art_failed_at.insert(url, Instant::now());
                 }
                 UiMsg::ProfileSynced => {
                     let av = am_api::get_auth_snapshot().user_avatar;
@@ -1444,11 +1962,20 @@ impl AppState {
             let agent_pos_moved = (fresh.position_sec - self.last_agent_pos_sec).abs() > 0.005;
 
             if state_changed || vol_changed || agent_pos_moved {
+                let keep_shuffle = self.snap.shuffle_mode;
+                let keep_repeat = self.snap.repeat_mode;
                 let keep_vol = self.snap.volume;
                 let keep_pos = self.snap.position_sec;
                 let keep_synced = self.snap_synced_at;
                 let agent_pos = fresh.position_sec;
                 self.snap = fresh;
+                if self
+                    .shuffle_repeat_hold_until
+                    .is_some_and(|until| now < until)
+                {
+                    self.snap.shuffle_mode = keep_shuffle;
+                    self.snap.repeat_mode = keep_repeat;
+                }
                 if dragging_vol {
                     self.snap.volume = keep_vol;
                 }
@@ -2101,6 +2628,16 @@ impl AppState {
         self.detail = None;
         self.artist_detail = None;
         self.track_menu = None;
+        self.create_playlist_modal = None;
+        // Loved/lyrics state belongs to the outgoing platform's track;
+        // don't let it bleed into the incoming platform.
+        self.loved_song_id.clear();
+        self.is_loved = false;
+        self.loved_epoch += 1;
+        self.lyrics_loading = false;
+        self.lyric_focus_springs.clear();
+        self.lyric_blur_springs.clear();
+        self.hovered_lyric_idx = None;
         self.spotify_device_menu_open = false;
         self.search_songs.clear();
         self.search_artists.clear();
@@ -2108,6 +2645,10 @@ impl AppState {
         self.search_playlists.clear();
         self.search_term_shown.clear();
         self.active_view = ActiveView::Home;
+        self.detail_gen += 1;
+        self.artist_gen += 1;
+        self.search_gen += 1;
+        self.lyrics_gen += 1;
         self.page_scroll.snap(0.0);
         self.sidebar_scroll.snap(0.0);
         if self.immersive_open || self.cinema_mode {
@@ -2119,6 +2660,10 @@ impl AppState {
             ActivePlatform::AppleMusic => {
                 self.snap = am_agent::get_snapshot();
                 self.snap_synced_at = Instant::now();
+                self.lyrics_song_id.clear();
+                self.lyrics_lines.clear();
+                self.lyrics_source.clear();
+                self.translation_source.clear();
                 if !was_loaded {
                     self.loading_text = Some("正在從 Apple Music 同步曲庫…".to_string());
                     self.load_home();
@@ -2133,6 +2678,7 @@ impl AppState {
                 self.lyrics_song_id.clear();
                 self.lyrics_lines.clear();
                 self.lyrics_source.clear();
+                self.translation_source.clear();
                 if spotify_api::is_authorized() {
                     if !was_loaded {
                         self.loading_text = Some("正在從 Spotify 同步曲庫…".to_string());
@@ -2301,6 +2847,7 @@ impl AppState {
         }
         let tx_st = self.tx.clone();
         let tx_pb = self.tx.clone();
+        let seq_pb = Arc::clone(&self.sp_playback_seq);
         let norm = self.settings.sound_check;
         spotify_player::start_with_cached_credentials(
             self.rt.clone(),
@@ -2309,7 +2856,8 @@ impl AppState {
                 let _ = tx_st.send(UiMsg::SpotifyEngineStatus(st));
             },
             move |pb| {
-                let _ = tx_pb.send(UiMsg::SpotifyPlaybackLoaded(pb));
+                let gen = next_playback_seq(&seq_pb);
+                let _ = tx_pb.send(UiMsg::SpotifyPlaybackLoaded { gen, state: pb });
             },
         );
     }
@@ -2317,6 +2865,7 @@ impl AppState {
     pub fn start_embedded_spotify(&mut self) {
         let tx_st = self.tx.clone();
         let tx_pb = self.tx.clone();
+        let seq_pb = Arc::clone(&self.sp_playback_seq);
         let norm = self.settings.sound_check;
         spotify_player::authorize_and_start(
             self.rt.clone(),
@@ -2325,7 +2874,8 @@ impl AppState {
                 let _ = tx_st.send(UiMsg::SpotifyEngineStatus(st));
             },
             move |pb| {
-                let _ = tx_pb.send(UiMsg::SpotifyPlaybackLoaded(pb));
+                let gen = next_playback_seq(&seq_pb);
+                let _ = tx_pb.send(UiMsg::SpotifyPlaybackLoaded { gen, state: pb });
             },
         );
     }
@@ -2378,6 +2928,7 @@ impl AppState {
     fn launch_soloist_with_key(&mut self, key: String) {
         let tx_st = self.tx.clone();
         let tx_pb = self.tx.clone();
+        let seq_pb = Arc::clone(&self.sp_playback_seq);
         let init_vol = self.settings.volume.clamp(0.0, 1.0);
         spotify_soloist::start(
             self.rt.clone(),
@@ -2387,7 +2938,8 @@ impl AppState {
                 let _ = tx_st.send(UiMsg::SoloistStatus(st));
             },
             move |pb| {
-                let _ = tx_pb.send(UiMsg::SpotifyPlaybackLoaded(pb));
+                let gen = next_playback_seq(&seq_pb);
+                let _ = tx_pb.send(UiMsg::SpotifyPlaybackLoaded { gen, state: pb });
             },
         );
     }
@@ -2410,24 +2962,68 @@ impl AppState {
     }
 
     pub fn logout_spotify(&mut self) {
-        spotify_soloist::shutdown();
+        // Invalidate every in-flight async result that could resurrect
+        // Spotify state after the clear below: generation counters for
+        // detail/artist/search/lyrics, playback sequence, loved epoch.
+        // Home/library/device/playlist results are additionally dropped in
+        // poll_updates while Spotify is unauthorized.
+        self.detail_gen += 1;
+        self.artist_gen += 1;
+        self.search_gen += 1;
+        self.lyrics_gen += 1;
+        self.loved_epoch += 1;
+        self.sp_playback_applied_seq = next_playback_seq(&self.sp_playback_seq);
+        spotify_soloist::clear_user_session();
         spotify_player::disconnect_and_clear();
         self.sp_engine_status = EmbeddedPlayerStatus::Disconnected;
+        self.soloist_status = if spotify_soloist::has_api_key() {
+            SoloistStatus::Stopped
+        } else {
+            SoloistStatus::NotConfigured
+        };
+        self.spotify_auth_in_progress = false;
         spotify_api::logout();
         self.spotify_cache = PlatformCache::default();
         self.spotify_devices.clear();
         self.spotify_active_device = None;
         self.spotify_device_menu_open = false;
         self.spotify_error = None;
+        // Loved ids from both platforms share one set; clearing it is the
+        // only way to guarantee no Spotify loved state survives logout.
+        // The current track's rating is re-fetched on next playback.
+        self.loved_ids.clear();
+        self.loved_local_seq.clear();
         if self.active_platform == ActivePlatform::Spotify {
             self.shelves.clear();
             self.top_albums.clear();
+            self.top_playlists.clear();
             self.top_songs.clear();
             self.playlists.clear();
             self.lib_albums.clear();
             self.lib_songs.clear();
             self.recent_tracks.clear();
+            self.search_songs.clear();
+            self.search_artists.clear();
+            self.search_albums.clear();
+            self.search_playlists.clear();
+            self.search_term_shown.clear();
+            self.detail = None;
+            self.artist_detail = None;
+            self.track_menu = None;
+            self.create_playlist_modal = None;
+            self.lyrics_song_id.clear();
+            self.lyrics_lines.clear();
+            self.lyrics_source.clear();
+            self.translation_source.clear();
+            self.lyrics_loading = false;
+            self.lyric_focus_springs.clear();
+            self.lyric_blur_springs.clear();
+            self.hovered_lyric_idx = None;
+            self.loved_song_id.clear();
+            self.is_loved = false;
+            self.loading_text = None;
             self.snap = empty_playback_snap(self.settings.volume.clamp(0.0, 1.0));
+            self.snap_synced_at = Instant::now();
         }
         let now = Instant::now();
         self.toast = Some((
@@ -2447,9 +3043,12 @@ impl AppState {
             return;
         }
         let tx = self.tx.clone();
+        // Sequence assigned at request time: if a newer poll or engine push
+        // event lands first, this result is dropped as stale on arrival.
+        let gen = next_playback_seq(&self.sp_playback_seq);
         self.rt.spawn(async move {
             if let Ok(pb) = spotify_api::get_playback_state().await {
-                let _ = tx.send(UiMsg::SpotifyPlaybackLoaded(pb));
+                let _ = tx.send(UiMsg::SpotifyPlaybackLoaded { gen, state: pb });
             }
         });
     }
@@ -2468,36 +3067,38 @@ impl AppState {
 
     pub fn transfer_spotify_device(&mut self, device_id: String, device_name: String) {
         self.spotify_device_menu_open = false;
-        let tx = self.tx.clone();
         let play_now = self.snap.playing;
-        self.rt.spawn(async move {
-            match spotify_api::transfer_playback(&device_id, play_now).await {
-                Ok(_) => {
-                    let _ = tx.send(UiMsg::Toast {
-                        text: format!("已切換 Spotify 播放裝置至「{device_name}」"),
-                        is_error: false,
-                    });
-                    tokio::time::sleep(Duration::from_millis(450)).await;
-                    if let Ok(pb) = spotify_api::get_playback_state().await {
-                        let _ = tx.send(UiMsg::SpotifyPlaybackLoaded(pb));
-                    }
-                    if let Ok(devs) = spotify_api::get_devices().await {
-                        let _ = tx.send(UiMsg::SpotifyDevicesLoaded(devs));
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(UiMsg::Toast {
-                        text: format!("切換裝置失敗：{e}"),
-                        is_error: true,
-                    });
-                }
-            }
+        let _ = self.playback_cmd_tx.send(PlaybackCmd::SpotifyTransfer {
+            device_id,
+            device_name,
+            play_now,
         });
     }
 
     // ---- Dual-Platform API & Playback Controls ----
 
     pub fn send_control(&mut self, action: &str, value: Option<f64>) {
+        // Optimistic shuffle/repeat: update the snapshot immediately so a
+        // rapid second click computes its target from the new value instead
+        // of re-sending the same one. Server snapshots are held off for a
+        // short window (see shuffle_repeat_hold_until) until they catch up.
+        match action {
+            "shuffle" => {
+                if let Some(v) = value {
+                    self.snap.shuffle_mode = if v > 0.5 { 1 } else { 0 };
+                    self.shuffle_repeat_hold_until =
+                        Some(Instant::now() + Duration::from_millis(2500));
+                }
+            }
+            "repeat" => {
+                if let Some(v) = value {
+                    self.snap.repeat_mode = v.round().clamp(0.0, 2.0) as u8;
+                    self.shuffle_repeat_hold_until =
+                        Some(Instant::now() + Duration::from_millis(2500));
+                }
+            }
+            _ => {}
+        }
         if self.active_platform == ActivePlatform::Spotify {
             let sp_act = if action == "toggle" {
                 let cur = self.smooth_position_sec();
@@ -2510,35 +3111,27 @@ impl AppState {
                 action
             }
             .to_string();
-            let tx = self.tx.clone();
-            self.rt.spawn(async move {
-                if let Err(e) = spotify_api::control(&sp_act, value).await {
-                    let _ = tx.send(UiMsg::Toast {
-                        text: format!("Spotify 控制失敗：{e}"),
-                        is_error: true,
-                    });
-                } else if !spotify_soloist::is_ready() {
-                    tokio::time::sleep(Duration::from_millis(320)).await;
-                    if let Ok(pb) = spotify_api::get_playback_state().await {
-                        let _ = tx.send(UiMsg::SpotifyPlaybackLoaded(pb));
-                    }
-                }
+            let starting_play = sp_act == "play";
+            let _ = self.playback_cmd_tx.send(PlaybackCmd::SpotifyControl {
+                action: sp_act,
+                value,
+                starting_play,
             });
             return;
         }
-        let act = action.to_string();
-        self.rt.spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || am_agent::control(&act, value)).await;
+        let will_play_am = action == "play" || (action == "toggle" && !self.snap.playing);
+        if will_play_am {
+            spotify_soloist::pause_local();
+            spotify_player::pause_local();
+        }
+        let _ = self.playback_cmd_tx.send(PlaybackCmd::AppleControl {
+            action: action.to_string(),
+            value,
         });
     }
 
     pub fn play_tracks(&mut self, tracks: Vec<AgentTrack>, start_index: usize, shuffle: bool) {
-        let tx = self.tx.clone();
         if self.active_platform == ActivePlatform::Spotify {
-            // Pause Apple Music so both platforms never play simultaneously
-            self.rt.spawn(async {
-                let _ = tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await;
-            });
             let pref_dev = self
                 .spotify_active_device
                 .as_ref()
@@ -2549,21 +3142,11 @@ impl AppState {
                         .find(|d| d.name == spotify_player::EMBEDDED_DEVICE_NAME)
                         .map(|d| d.id.clone())
                 });
-            self.rt.spawn(async move {
-                match spotify_api::play_tracks(&tracks, start_index, shuffle, pref_dev.as_deref()).await {
-                    Ok(_) => {
-                        tokio::time::sleep(Duration::from_millis(450)).await;
-                        if let Ok(pb) = spotify_api::get_playback_state().await {
-                            let _ = tx.send(UiMsg::SpotifyPlaybackLoaded(pb));
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(UiMsg::Toast {
-                            text: format!("Spotify 播放失敗：{e}"),
-                            is_error: true,
-                        });
-                    }
-                }
+            let _ = self.playback_cmd_tx.send(PlaybackCmd::SpotifyPlayTracks {
+                tracks,
+                start_index,
+                shuffle,
+                pref_dev,
             });
             return;
         }
@@ -2571,27 +3154,20 @@ impl AppState {
         spotify_soloist::pause_local();
         spotify_player::pause_local();
         if spotify_api::is_authorized() {
-            self.rt.spawn(async {
-                let _ = spotify_api::control("pause", None).await;
+            let _ = self.playback_cmd_tx.send(PlaybackCmd::SpotifyControl {
+                action: "pause".to_string(),
+                value: None,
+                starting_play: false,
             });
         }
-        self.rt.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || {
-                am_agent::play_tracks(tracks, start_index, shuffle, true)
-            })
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-            if let Err(e) = res {
-                let _ = tx.send(UiMsg::Toast {
-                    text: format!("播放失敗：{e}"),
-                    is_error: true,
-                });
-            }
+        let _ = self.playback_cmd_tx.send(PlaybackCmd::ApplePlayTracks {
+            tracks,
+            start_index,
+            shuffle,
         });
     }
 
     pub fn play_collection_now(&self, col_type: String, id: String) {
-        let tx = self.tx.clone();
         if self.active_platform == ActivePlatform::Spotify || col_type.starts_with("spotify-") {
             let pref_dev = self
                 .spotify_active_device
@@ -2603,83 +3179,37 @@ impl AppState {
                         .find(|d| d.name == spotify_player::EMBEDDED_DEVICE_NAME)
                         .map(|d| d.id.clone())
                 });
-            self.rt.spawn(async move {
-                let _ = tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await;
-                match spotify_api::play_collection(&col_type, &id, pref_dev.as_deref()).await {
-                    Ok(_) => {
-                        tokio::time::sleep(Duration::from_millis(450)).await;
-                        if let Ok(pb) = spotify_api::get_playback_state().await {
-                            let _ = tx.send(UiMsg::SpotifyPlaybackLoaded(pb));
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(UiMsg::Toast {
-                            text: format!("Spotify 播放失敗：{e}"),
-                            is_error: true,
-                        });
-                    }
-                }
-            });
+            let _ = self
+                .playback_cmd_tx
+                .send(PlaybackCmd::SpotifyPlayCollection {
+                    col_type,
+                    id,
+                    pref_dev,
+                });
             return;
         }
         let is_station = col_type == "stations" || col_type == "station" || id.starts_with("ra.");
         spotify_soloist::pause_local();
         spotify_player::pause_local();
         if is_station {
-            let _ = tx.send(UiMsg::Toast {
+            let _ = self.tx.send(UiMsg::Toast {
                 text: "正在啟動電台…".to_string(),
                 is_error: false,
             });
         }
-        self.rt.spawn(async move {
-            let res: Result<Vec<AgentTrack>, String> = if is_station {
-                am_api::fetch_station_tracks(&id).await
-            } else {
-                am_api::fetch_collection_tracks(&col_type, &id, Some("zh-TW"), 5)
-                    .await
-                    .map(|(_obj, tr)| tr)
-            };
-            match res {
-                Ok(tracks) => {
-                    if !tracks.is_empty() {
-                        let play_res = tokio::task::spawn_blocking(move || {
-                            am_agent::play_tracks(tracks, 0, false, true)
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(e.to_string()));
-                        if let Err(e) = play_res {
-                            let _ = tx.send(UiMsg::Toast {
-                                text: format!("播放失敗：{e}"),
-                                is_error: true,
-                            });
-                        }
-                    } else {
-                        let _ = tx.send(UiMsg::Toast {
-                            text: "目前沒有可播放的曲目".to_string(),
-                            is_error: true,
-                        });
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(UiMsg::Toast {
-                        text: format!("無法播放：{e}"),
-                        is_error: true,
-                    });
-                }
-            }
-        });
+        let _ = self
+            .playback_cmd_tx
+            .send(PlaybackCmd::ApplePlayCollection {
+                col_type,
+                id,
+                is_station,
+            });
     }
 
     pub fn play_spotify_queue_index(&mut self, idx: usize) {
-        let tx = self.tx.clone();
-        self.rt.spawn(async move {
-            if let Err(e) = spotify_soloist::play_queue_index(idx) {
-                let _ = tx.send(UiMsg::Toast {
-                    text: format!("切換待播曲目失敗：{e}"),
-                    is_error: true,
-                });
-            }
-        });
+        let _ = self
+            .playback_cmd_tx
+            .send(PlaybackCmd::SpotifyQueueIndex { idx });
     }
 
     pub fn open_collection(&mut self, card: CollectionCard, card_key: Option<&str>) {
@@ -2717,6 +3247,9 @@ impl AppState {
             }
         }
         let same_detail = self.active_view == ActiveView::Detail;
+        // Explicit loading flag: detail placeholder has empty tracks, so
+        // without this an empty-but-loaded detail looks like endless loading.
+        self.loading_text = Some(format!("正在載入「{}」…", card.name));
         self.detail = Some(CollectionDetail {
             id: card.id.clone(),
             col_type: card.col_type.clone(),
@@ -2734,6 +3267,8 @@ impl AppState {
         } else {
             self.navigate_to(ActiveView::Detail);
         }
+        self.detail_gen += 1;
+        let gen = self.detail_gen;
         let tx = self.tx.clone();
         let is_sp = self.active_platform == ActivePlatform::Spotify
             || card.col_type.starts_with("spotify-");
@@ -2746,7 +3281,7 @@ impl AppState {
             if is_sp {
                 match spotify_api::fetch_collection_detail(&ctype, &cid).await {
                     Ok(detail) => {
-                        let _ = tx.send(UiMsg::DetailLoaded(detail));
+                        let _ = tx.send(UiMsg::DetailLoaded { gen, detail });
                     }
                     Err(e) => {
                         let _ = tx.send(UiMsg::Toast {
@@ -2789,7 +3324,7 @@ impl AppState {
                             .to_string(),
                         tracks,
                     };
-                    let _ = tx.send(UiMsg::DetailLoaded(detail));
+                    let _ = tx.send(UiMsg::DetailLoaded { gen, detail });
                 }
                 Err(e) => {
                     let _ = tx.send(UiMsg::Toast {
@@ -2835,7 +3370,17 @@ impl AppState {
             if prof.is_some() {
                 let _ = tx.send(UiMsg::ProfileSynced);
             }
-            let home_v = home_res.ok();
+            let home_v = match home_res {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    // Don't overwrite existing home content with empties.
+                    let _ = tx.send(UiMsg::ContentLoadFailed {
+                        platform: ActivePlatform::AppleMusic,
+                        message: format!("Apple Music 首頁載入失敗：{e}"),
+                    });
+                    return;
+                }
+            };
             let mut shelves = Vec::new();
             if let Some(ref h) = home_v {
                 if let Some(arr) = h.get("shelves").and_then(Value::as_array) {
@@ -2888,20 +3433,39 @@ impl AppState {
                 return;
             }
             self.rt.spawn(async move {
-                if let Ok((playlists, albums, songs, recent)) = spotify_api::fetch_library().await {
-                    let _ = tx.send(UiMsg::LibraryLoaded {
-                        platform: ActivePlatform::Spotify,
-                        playlists,
-                        albums,
-                        songs,
-                        recent,
-                    });
+                match spotify_api::fetch_library().await {
+                    Ok((playlists, albums, songs, recent)) => {
+                        let _ = tx.send(UiMsg::LibraryLoaded {
+                            platform: ActivePlatform::Spotify,
+                            playlists,
+                            albums,
+                            songs,
+                            recent,
+                        });
+                    }
+                    Err(e) => {
+                        // Surface failure and clear loading instead of
+                        // silently leaving the spinner up forever.
+                        let _ = tx.send(UiMsg::ContentLoadFailed {
+                            platform: ActivePlatform::Spotify,
+                            message: format!("Spotify 曲庫載入失敗：{e}"),
+                        });
+                    }
                 }
             });
             return;
         }
         self.rt.spawn(async move {
-            let lib = am_api::rpc_get_library().await.ok();
+            let lib = match am_api::rpc_get_library().await {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    let _ = tx.send(UiMsg::ContentLoadFailed {
+                        platform: ActivePlatform::AppleMusic,
+                        message: format!("Apple Music 曲庫載入失敗：{e}"),
+                    });
+                    return;
+                }
+            };
             let playlists = lib
                 .as_ref()
                 .and_then(|v| v.get("playlists").and_then(Value::as_array))
@@ -2938,6 +3502,9 @@ impl AppState {
             return;
         }
         self.navigate_to(ActiveView::Search);
+        self.search_gen += 1;
+        let gen = self.search_gen;
+        self.search_term_shown = term.clone();
         self.loading_text = Some(format!("搜尋「{term}」…"));
         let tx = self.tx.clone();
         let plat = self.active_platform;
@@ -2946,6 +3513,7 @@ impl AppState {
                 match spotify_api::search(&term).await {
                     Ok((songs, artists, albums, playlists)) => {
                         let _ = tx.send(UiMsg::SearchLoaded {
+                            gen,
                             platform: ActivePlatform::Spotify,
                             term,
                             songs,
@@ -2988,6 +3556,7 @@ impl AppState {
                         .map(|a| a.iter().filter_map(|x| parse_card(x, "playlists")).collect())
                         .unwrap_or_default();
                     let _ = tx.send(UiMsg::SearchLoaded {
+                        gen,
                         platform: ActivePlatform::AppleMusic,
                         term,
                         songs,
@@ -3035,13 +3604,15 @@ impl AppState {
             self.navigate_to(ActiveView::Artist);
         }
 
+        self.artist_gen += 1;
+        let gen = self.artist_gen;
         let tx = self.tx.clone();
         let is_sp = self.active_platform == ActivePlatform::Spotify;
         self.rt.spawn(async move {
             if is_sp {
                 match spotify_api::fetch_artist_detail(&clean_name, artist_id.as_deref()).await {
                     Ok(detail) => {
-                        let _ = tx.send(UiMsg::ArtistLoaded(detail));
+                        let _ = tx.send(UiMsg::ArtistLoaded { gen, artist: detail });
                     }
                     Err(e) => {
                         let _ = tx.send(UiMsg::Toast {
@@ -3092,7 +3663,7 @@ impl AppState {
                             .map(|arr| arr.iter().filter_map(|x| parse_card(x, "albums")).collect())
                             .unwrap_or_default(),
                     };
-                    let _ = tx.send(UiMsg::ArtistLoaded(detail));
+                    let _ = tx.send(UiMsg::ArtistLoaded { gen, artist: detail });
                 }
                 Err(e) => {
                     let _ = tx.send(UiMsg::Toast {
@@ -3131,6 +3702,7 @@ impl AppState {
     ) {
         self.lyrics_song_id = song_id.clone();
         self.lyrics_source.clear();
+        self.translation_source.clear();
         self.lyrics_lines.clear();
         self.lyric_focus_springs.clear();
         self.lyric_blur_springs.clear();
@@ -3138,10 +3710,13 @@ impl AppState {
         self.lyrics_scroll_initialized = false;
         self.hovered_lyric_idx = None;
         self.lyrics_loading = true;
+        self.lyrics_gen += 1;
+        let gen = self.lyrics_gen;
         self.clear_blur_lyrics_flag = true;
         let want_translation = self.settings.lyrics_translation;
         let want_third_party = self.settings.third_party_lyrics;
         let source_pref = self.lyrics_source_pref;
+        let tr_pref = self.translation_source_pref;
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let tx_prog = tx.clone();
@@ -3154,19 +3729,26 @@ impl AppState {
                 want_translation,
                 want_third_party,
                 source_pref,
+                tr_pref,
                 move |partial| {
                     let _ = tx_prog.send(UiMsg::LyricsLoaded {
+                        gen,
+                        is_final: false,
                         song_id: sid_prog.clone(),
                         lines: partial.lines,
-                        source_label: partial.source_label,
+                        lyrics_source: partial.lyrics_source,
+                        translation_source: partial.translation_source,
                     });
                 },
             )
             .await;
             let _ = tx.send(UiMsg::LyricsLoaded {
+                gen,
+                is_final: true,
                 song_id,
                 lines: final_res.lines,
-                source_label: final_res.source_label,
+                lyrics_source: final_res.lyrics_source,
+                translation_source: final_res.translation_source,
             });
         });
     }
@@ -3174,12 +3756,26 @@ impl AppState {
     pub fn fetch_song_rating(&mut self, song_id: String, catalog_id: String) {
         self.loved_song_id = song_id.clone();
         self.is_loved = self.loved_ids.contains(&song_id) || self.loved_ids.contains(&catalog_id);
+        // Capture the newest local-toggle sequence for this song; if the
+        // user toggles while the fetch is in flight, the result is dropped
+        // instead of overwriting the optimistic local state.
+        let toggle_seq = [&song_id, &catalog_id]
+            .iter()
+            .filter_map(|k| self.loved_local_seq.get(*k).copied())
+            .max()
+            .unwrap_or(0);
+        let epoch = self.loved_epoch;
         let tx = self.tx.clone();
         let is_sp = self.active_platform == ActivePlatform::Spotify;
         self.rt.spawn(async move {
             if is_sp {
                 let loved = spotify_api::check_saved_track(&song_id).await;
-                let _ = tx.send(UiMsg::SongRatingLoaded { song_id, loved });
+                let _ = tx.send(UiMsg::SongRatingLoaded {
+                    song_id,
+                    loved,
+                    toggle_seq,
+                    epoch,
+                });
                 return;
             }
             let params = if !catalog_id.is_empty() {
@@ -3189,7 +3785,12 @@ impl AppState {
             };
             if let Ok(v) = am_api::rpc_get_song_rating(&params).await {
                 let loved = v.get("loved").and_then(Value::as_bool).unwrap_or(false);
-                let _ = tx.send(UiMsg::SongRatingLoaded { song_id, loved });
+                let _ = tx.send(UiMsg::SongRatingLoaded {
+                    song_id,
+                    loved,
+                    toggle_seq,
+                    epoch,
+                });
             }
         });
     }
@@ -3210,6 +3811,14 @@ impl AppState {
         let song_id = track.id.clone();
         let catalog_id = track.catalog_id.clone();
         let title = track.title.clone();
+        self.loved_toggle_counter += 1;
+        let toggle_seq = self.loved_toggle_counter;
+        let epoch = self.loved_epoch;
+        for k in [song_id.clone(), catalog_id.clone(), track.effective_id().to_string()] {
+            if !k.is_empty() {
+                self.loved_local_seq.insert(k, toggle_seq);
+            }
+        }
         for k in [&song_id, &catalog_id] {
             if !k.is_empty() {
                 if next {
@@ -3250,10 +3859,14 @@ impl AppState {
                     });
                 }
                 Err(e) => {
+                    // Roll back the optimistic toggle (handler drops this
+                    // if a newer toggle has since superseded it).
                     let _ = tx.send(UiMsg::TrackRatingUpdated {
                         song_id,
                         catalog_id,
                         loved: !next,
+                        toggle_seq,
+                        epoch,
                     });
                     let _ = tx.send(UiMsg::Toast {
                         text: format!("更新喜愛狀態失敗：{e}"),
@@ -3359,7 +3972,10 @@ impl AppState {
                 match spotify_api::create_playlist(&name, pending.as_ref().map(|t| t.id.as_str())).await {
                     Ok(card_opt) => {
                         if let Some(card) = card_opt {
-                            let _ = tx.send(UiMsg::PlaylistCreated(card));
+                            let _ = tx.send(UiMsg::PlaylistCreated {
+                                platform: ActivePlatform::Spotify,
+                                card,
+                            });
                         }
                         let msg = if let Some(ref tr) = pending {
                             format!("已建立 Spotify 歌單「{name}」並加入「{}」", tr.title)
@@ -3389,7 +4005,10 @@ impl AppState {
                         .get("playlist")
                         .and_then(|p| parse_card(p, "library-playlists"))
                     {
-                        let _ = tx.send(UiMsg::PlaylistCreated(card));
+                        let _ = tx.send(UiMsg::PlaylistCreated {
+                            platform: ActivePlatform::AppleMusic,
+                            card,
+                        });
                     }
                     let msg = if let Some(ref tr) = pending {
                         format!("已建立「{name}」並加入「{}」", tr.title)
@@ -3465,8 +4084,14 @@ impl AppState {
             match res {
                 Ok(_) => {
                     let _ = tx.send(UiMsg::Toast {
-                        text: if play_next {
+                        // Spotify's queue API only appends; there is no
+                        // insert-next, so don't claim play-next there.
+                        // Apple goes through am_agent::queue_track, which
+                        // honours the play_next flag.
+                        text: if play_next && !is_sp {
                             format!("已將「{title}」排入下一首播放")
+                        } else if play_next {
+                            format!("已將「{title}」加入待播清單（Spotify 不支援插隊至下一首）")
                         } else {
                             format!("已將「{title}」加入待播清單末尾")
                         },
@@ -3520,7 +4145,6 @@ impl AppState {
 
     pub fn set_spotify_audio_quality(&mut self, quality: String) {
         self.settings.spotify_audio_quality = quality.clone();
-        spotify_soloist::set_preferred_quality(&quality);
         self.save_settings();
         let label = match quality.as_str() {
             "very-high" => "極高（Ogg 320 kbps）",
@@ -3534,6 +4158,9 @@ impl AppState {
         );
         if restart {
             self.stop_soloist();
+        }
+        spotify_soloist::set_preferred_quality(&quality);
+        if restart {
             self.start_soloist();
         }
         let now = Instant::now();

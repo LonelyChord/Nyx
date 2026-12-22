@@ -4,10 +4,12 @@
 
 use std::cell::RefCell;
 use std::mem::size_of;
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -35,16 +37,16 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, IsWindow,
-    LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, IDC_ARROW,
-    IDC_HAND, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_CLIPCHILDREN,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer, LoadCursorW, PostMessageW,
+    RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, IDC_ARROW, IDC_HAND, SW_SHOW, WA_INACTIVE,
+    WM_ACTIVATE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::Vector2;
@@ -55,10 +57,16 @@ const DWMWA_USE_IMMERSIVE_DARK_MODE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(20)
 const POPUP_W: f32 = 252.0;
 const POPUP_H: f32 = 228.0;
 
-static REGISTER_ONCE: Once = Once::new();
+static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+const POPUP_TIMER_ID: usize = 1;
 
 thread_local! {
     static ACTIVE_POPUP: RefCell<Option<HWND>> = const { RefCell::new(None) };
+    // When the popup last closed. Clicking the tray icon while the popup is
+    // open first deactivates (and thus closes) it on mouse-down; the
+    // WM_RBUTTONUP that follows would immediately reopen it. Suppressing a
+    // show within a short window after a close gives toggle semantics.
+    static LAST_CLOSED_AT: RefCell<Option<Instant>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +99,7 @@ struct PopupCtx {
     my: f32,
     tracking_leave: bool,
     hover_hand: bool,
+    hover_idx: Option<usize>,
     d2d: ID2D1Factory,
     rt: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
@@ -99,6 +108,7 @@ struct PopupCtx {
     fmt_sub: IDWriteTextFormat,
     fmt_item: IDWriteTextFormat,
     hits: Vec<HitItem>,
+    has_acrylic: bool,
 }
 
 fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
@@ -118,7 +128,7 @@ fn pt_in(r: D2D_RECT_F, x: f32, y: f32) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
-fn make_fmt(dw: &IDWriteFactory, size: f32, bold: bool, semi: bool) -> IDWriteTextFormat {
+fn make_fmt(dw: &IDWriteFactory, size: f32, bold: bool, semi: bool) -> Option<IDWriteTextFormat> {
     let weight = if bold {
         DWRITE_FONT_WEIGHT_BOLD
     } else if semi {
@@ -147,7 +157,7 @@ fn make_fmt(dw: &IDWriteFactory, size: f32, bold: bool, semi: bool) -> IDWriteTe
                 w!("en-US"),
             )
         })
-        .expect("CreateTextFormat")
+        .ok()?
     };
     unsafe {
         let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -162,7 +172,7 @@ fn make_fmt(dw: &IDWriteFactory, size: f32, bold: bool, semi: bool) -> IDWriteTe
             let _ = fmt.SetTrimming(&trim, &sign);
         }
     }
-    fmt
+    Some(fmt)
 }
 
 fn draw_text(
@@ -272,11 +282,11 @@ fn render_popup(ctx: &mut PopupCtx) {
         ctx.rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
     }
 
-    // Subtle frosted tint veil + luminous top sheen
+    let veil_alpha = if ctx.has_acrylic { 0.34 } else { 0.96 };
     let veil = if light {
-        hex(0xf8faff, 0.34)
+        hex(0xf8faff, veil_alpha)
     } else {
-        hex(0x0d0f17, 0.34)
+        hex(0x0d0f17, veil_alpha)
     };
     fill_rr(
         &ctx.rt,
@@ -554,8 +564,15 @@ unsafe extern "system" fn popup_wnd_proc(
                 }
                 ctx.mx = ((lparam.0 & 0xffff) as i16 as f32) / ctx.dpr;
                 ctx.my = (((lparam.0 >> 16) & 0xffff) as i16 as f32) / ctx.dpr;
-                ctx.hover_hand = ctx.hits.iter().any(|h| pt_in(h.rect, ctx.mx, ctx.my));
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                // Only repaint when the hovered item actually changes;
+                // invalidating on every mouse-move repainted the whole
+                // popup at mouse polling rate.
+                let new_hover = ctx.hits.iter().position(|h| pt_in(h.rect, ctx.mx, ctx.my));
+                if new_hover != ctx.hover_idx {
+                    ctx.hover_idx = new_hover;
+                    ctx.hover_hand = new_hover.is_some();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
             LRESULT(0)
         }
@@ -566,7 +583,9 @@ unsafe extern "system" fn popup_wnd_proc(
                 ctx.mx = -100.0;
                 ctx.my = -100.0;
                 ctx.hover_hand = false;
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                if ctx.hover_idx.take().is_some() {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
             LRESULT(0)
         }
@@ -588,10 +607,18 @@ unsafe extern "system" fn popup_wnd_proc(
                 let y = (((lparam.0 >> 16) & 0xffff) as i16 as f32) / ctx.dpr;
                 if let Some(hit) = ctx.hits.iter().find(|h| pt_in(h.rect, x, y)).copied() {
                     let main_hwnd = ctx.info.main_hwnd;
+                    let posted =
+                        PostMessageW(Some(main_hwnd), WM_COMMAND, WPARAM(hit.cmd), LPARAM(0));
+                    if posted.is_err() {
+                        // Command never reached the main window: keep the
+                        // popup open and do not flip the optimistic
+                        // play/pause state, so the UI does not lie.
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        return LRESULT(0);
+                    }
                     if hit.cmd == ctx.info.cmd_toggle {
                         ctx.info.playing = !ctx.info.playing;
                     }
-                    let _ = PostMessageW(Some(main_hwnd), WM_COMMAND, WPARAM(hit.cmd), LPARAM(0));
                     if hit.close_after {
                         let _ = DestroyWindow(hwnd);
                     } else {
@@ -608,6 +635,38 @@ unsafe extern "system" fn popup_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_KILLFOCUS => {
+            let allow_close = ptr.is_null()
+                || (&*ptr).opened_at.elapsed() > Duration::from_millis(180);
+            if allow_close {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            // Safety net against a topmost popup that never got activation
+            // (SetForegroundWindow can fail), in which case WM_ACTIVATE /
+            // WM_KILLFOCUS may never fire and it would stick forever.
+            // Close once it is neither foreground nor under the cursor.
+            if wparam.0 == POPUP_TIMER_ID && !ptr.is_null() {
+                let opened_long_enough =
+                    (&*ptr).opened_at.elapsed() > Duration::from_millis(400);
+                if opened_long_enough && GetForegroundWindow() != hwnd {
+                    let mut pt = POINT::default();
+                    let mut rect = RECT::default();
+                    let cursor_inside = GetCursorPos(&mut pt).is_ok()
+                        && GetWindowRect(hwnd, &mut rect).is_ok()
+                        && pt.x >= rect.left
+                        && pt.x < rect.right
+                        && pt.y >= rect.top
+                        && pt.y < rect.bottom;
+                    if !cursor_inside {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_ACTIVATE => {
             if (wparam.0 & 0xffff) as u32 == WA_INACTIVE {
                 let allow_close = if ptr.is_null() {
@@ -622,6 +681,10 @@ unsafe extern "system" fn popup_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(Some(hwnd), POPUP_TIMER_ID);
+            LAST_CLOSED_AT.with(|cell| {
+                *cell.borrow_mut() = Some(Instant::now());
+            });
             ACTIVE_POPUP.with(|cell| {
                 let mut g = cell.borrow_mut();
                 if *g == Some(hwnd) {
@@ -639,25 +702,46 @@ unsafe extern "system" fn popup_wnd_proc(
 }
 
 pub fn close_tray_popup() {
-    ACTIVE_POPUP.with(|cell| {
-        if let Some(h) = cell.borrow_mut().take() {
-            unsafe {
-                if IsWindow(Some(h)).as_bool() {
-                    let _ = DestroyWindow(h);
-                }
+    // Take the handle and end the borrow BEFORE DestroyWindow: destroying
+    // synchronously sends WM_DESTROY, whose handler borrow_mut()s
+    // ACTIVE_POPUP again. Holding the RefMut across the call panicked
+    // (BorrowMutError) inside the wndproc and aborted the process.
+    let handle = ACTIVE_POPUP.with(|cell| cell.borrow_mut().take());
+    if let Some(h) = handle {
+        unsafe {
+            if IsWindow(Some(h)).as_bool() {
+                let _ = DestroyWindow(h);
             }
         }
-    });
+    }
 }
 
 pub fn show_tray_popup(info: TrayPopupInfo) {
-    close_tray_popup();
+    // Toggle semantics: invoking show while the popup is open closes it.
+    let already_open = ACTIVE_POPUP.with(|cell| match *cell.borrow() {
+        Some(h) => unsafe { IsWindow(Some(h)).as_bool() },
+        None => false,
+    });
+    if already_open {
+        close_tray_popup();
+        return;
+    }
+    // The tray click that closed the popup via deactivation delivers its
+    // WM_RBUTTONUP right after; do not treat that as a fresh open request.
+    let just_closed = LAST_CLOSED_AT.with(|cell| {
+        cell.borrow()
+            .map(|t| t.elapsed() < Duration::from_millis(250))
+            .unwrap_or(false)
+    });
+    if just_closed {
+        return;
+    }
 
     let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
         return;
     };
     let class_name = w!("NyxTrayPopupClass");
-    REGISTER_ONCE.call_once(|| {
+    if !CLASS_REGISTERED.load(Ordering::Relaxed) {
         let cursor = unsafe { LoadCursorW(None, IDC_ARROW).ok() };
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -668,44 +752,80 @@ pub fn show_tray_popup(info: TrayPopupInfo) {
             lpszClassName: class_name,
             ..Default::default()
         };
-        unsafe {
-            RegisterClassExW(&wc);
+        let atom = unsafe { RegisterClassExW(&wc) };
+        if atom == 0 {
+            // Already-registered (e.g. after a previous attempt) is fine;
+            // any other failure means CreateWindowExW would fail too, so
+            // bail out instead of silently proceeding. Not latching the
+            // flag lets a later show retry registration.
+            let already = unsafe { GetLastError() } == ERROR_CLASS_ALREADY_EXISTS;
+            if !already {
+                return;
+            }
         }
-    });
-
-    let dpi = unsafe { GetDpiForWindow(info.main_hwnd) };
-    let dpr = if dpi >= 48 { dpi as f32 / 96.0 } else { 1.0 };
-    let px_w = (POPUP_W * dpr).round() as i32;
-    let px_h = (POPUP_H * dpr).round() as i32;
+        CLASS_REGISTERED.store(true, Ordering::Relaxed);
+    }
 
     let mut pt = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut pt);
     }
     let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let mut dpi_x = 96u32;
+    let mut dpi_y = 96u32;
+    let dpi = unsafe {
+        if windows::Win32::UI::HiDpi::GetDpiForMonitor(
+            mon,
+            windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI,
+            &mut dpi_x,
+            &mut dpi_y,
+        )
+        .is_ok()
+            && dpi_x >= 48
+        {
+            dpi_x
+        } else {
+            96
+        }
+    };
+    let dpr = if dpi >= 48 { dpi as f32 / 96.0 } else { 1.0 };
+    let px_w = (POPUP_W * dpr).round() as i32;
+    let px_h = (POPUP_H * dpr).round() as i32;
     let mut mi = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    unsafe {
-        let _ = GetMonitorInfoW(mon, &mut mi);
-    }
-    let work = mi.rcWork;
+    let have_work = unsafe { GetMonitorInfoW(mon, &mut mi).as_bool() };
+    let work = if have_work && mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top
+    {
+        mi.rcWork
+    } else {
+        // No usable monitor info: fall back to a generous box around the
+        // cursor so the clamp below cannot push the popup off-screen.
+        RECT {
+            left: pt.x - 4096,
+            top: pt.y - 4096,
+            right: pt.x + 4096,
+            bottom: pt.y + 4096,
+        }
+    };
     let pad = (10.0 * dpr).round() as i32;
-    let mut x = pt.x - px_w / 2;
+    // Prefer above the cursor (tray is usually at the bottom); flip below
+    // when there is no room, then clamp fully inside the work area. The
+    // clamp bounds are ordered so a work area smaller than the popup
+    // pins it to the top-left instead of producing an inverted range.
     let mut y = pt.y - px_h - pad;
-    if x + px_w > work.right - pad {
-        x = work.right - px_w - pad;
-    }
-    if x < work.left + pad {
-        x = work.left + pad;
-    }
     if y < work.top + pad {
         y = pt.y + pad;
     }
-    if y + px_h > work.bottom - pad {
-        y = work.bottom - px_h - pad;
-    }
+    let x = (pt.x - px_w / 2).clamp(
+        work.left + pad,
+        (work.right - px_w - pad).max(work.left + pad),
+    );
+    let y = y.clamp(
+        work.top + pad,
+        (work.bottom - px_h - pad).max(work.top + pad),
+    );
 
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
@@ -726,8 +846,7 @@ pub fn show_tray_popup(info: TrayPopupInfo) {
         return;
     };
 
-    // Enable native Windows 11 Acrylic Frosted Glass + Rounded Corners + Dark/Light Mode!
-    unsafe {
+    let has_acrylic = unsafe {
         let margins = MARGINS {
             cxLeftWidth: -1,
             cxRightWidth: -1,
@@ -750,13 +869,14 @@ pub fn show_tray_popup(info: TrayPopupInfo) {
             size_of::<windows::Win32::Graphics::Dwm::DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
         let backdrop = DWMSBT_TRANSIENTWINDOW;
-        let _ = DwmSetWindowAttribute(
+        DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,
             &backdrop as *const _ as *const std::ffi::c_void,
             size_of::<windows::Win32::Graphics::Dwm::DWM_SYSTEMBACKDROP_TYPE>() as u32,
-        );
-    }
+        )
+        .is_ok()
+    };
 
     let Ok(d2d): windows::core::Result<ID2D1Factory> =
         (unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) })
@@ -813,9 +933,16 @@ pub fn show_tray_popup(info: TrayPopupInfo) {
         return;
     };
 
-    let fmt_title = make_fmt(&dw, 13.0, true, false);
-    let fmt_sub = make_fmt(&dw, 11.5, false, false);
-    let fmt_item = make_fmt(&dw, 12.5, false, true);
+    let (Some(fmt_title), Some(fmt_sub), Some(fmt_item)) = (
+        make_fmt(&dw, 13.0, true, false),
+        make_fmt(&dw, 11.5, false, false),
+        make_fmt(&dw, 12.5, false, true),
+    ) else {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return;
+    };
 
     let ctx = Box::new(PopupCtx {
         info,
@@ -825,6 +952,7 @@ pub fn show_tray_popup(info: TrayPopupInfo) {
         my: -100.0,
         tracking_leave: false,
         hover_hand: false,
+        hover_idx: None,
         d2d,
         rt,
         brush,
@@ -833,6 +961,7 @@ pub fn show_tray_popup(info: TrayPopupInfo) {
         fmt_sub,
         fmt_item,
         hits: Vec::with_capacity(8),
+        has_acrylic,
     });
     let raw = Box::into_raw(ctx);
     unsafe {
@@ -845,6 +974,9 @@ pub fn show_tray_popup(info: TrayPopupInfo) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+        // Periodic check that closes a popup which never became foreground
+        // (see WM_TIMER); killed in WM_DESTROY.
+        let _ = SetTimer(Some(hwnd), POPUP_TIMER_ID, 500, None);
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }

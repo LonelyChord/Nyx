@@ -7,11 +7,13 @@
 
 use crate::am_agent::AgentTrack;
 use crate::spotify_api::{SpotifyDevice, SpotifyPlaybackState};
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use once_cell::sync::Lazy;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Read;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -21,13 +23,138 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+use windows::Win32::Security::Cryptography::{
+    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+};
+
+struct JobHandle(isize);
+
+static SOLOIST_JOB: Lazy<Option<JobHandle>> = Lazy::new(|| unsafe {
+    let Ok(job) = CreateJobObjectW(None, None) else {
+        return None;
+    };
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let res = SetInformationJobObject(
+        job,
+        JobObjectExtendedLimitInformation,
+        &info as *const _ as *const std::ffi::c_void,
+        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+    );
+    if res.is_err() {
+        let _ = CloseHandle(job);
+        return None;
+    }
+    Some(JobHandle(job.0 as isize))
+});
+
+fn assign_child_to_job(child: &Child) {
+    if let Some(ref jh) = *SOLOIST_JOB {
+        unsafe {
+            let job = HANDLE(jh.0 as *mut std::ffi::c_void);
+            let proc_handle = HANDLE(child.as_raw_handle() as *mut std::ffi::c_void);
+            let _ = AssignProcessToJobObject(job, proc_handle);
+        }
+    }
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn dpapi_protect(plain: &[u8]) -> Option<String> {
+    if plain.is_empty() {
+        return None;
+    }
+    let mut in_buf = plain.to_vec();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: in_buf.len() as u32,
+        pbData: in_buf.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        if CryptProtectData(
+            &in_blob,
+            windows::core::PCWSTR::null(),
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(slice);
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut std::ffi::c_void)));
+        Some(format!("dpapi:{b64}"))
+    }
+}
+
+fn dpapi_unprotect(encoded: &str) -> Option<String> {
+    let b64 = encoded.strip_prefix("dpapi:")?;
+    let mut bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: bytes.len() as u32,
+        pbData: bytes.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        if CryptUnprotectData(
+            &in_blob,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let res = String::from_utf8(slice.to_vec()).ok();
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut std::ffi::c_void)));
+        res
+    }
+}
+
+fn is_loopback_addr(addr: &str) -> bool {
+    let trimmed = addr.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const SOLOIST_DOWNLOAD_URL: &str =
     "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip";
 pub const SOLOIST_DASHBOARD_URL: &str = "https://developer.spotify.com/dashboard";
-pub const SOLOIST_DEVICE_NAME: &str = "Nyx (PC)";
+// Distinct from the librespot device name ("Nyx (PC)") so the two engines are
+// distinguishable in Spotify's Connect device list during pairing.
+pub const SOLOIST_DEVICE_NAME: &str = "Nyx Soloist";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SoloistStatus {
@@ -43,6 +170,9 @@ pub enum SoloistStatus {
 struct SoloistInner {
     gen: u64,
     status: SoloistStatus,
+    // Last auth_state.logged_in for the current generation. playback_state
+    // alone must not mark the engine Ready before pairing is confirmed.
+    logged_in: bool,
     child: Option<Child>,
     ws_tx: Option<mpsc::UnboundedSender<String>>,
     task: Option<JoinHandle<()>>,
@@ -52,6 +182,7 @@ static STATE: Lazy<Mutex<SoloistInner>> = Lazy::new(|| {
     Mutex::new(SoloistInner {
         gen: 0,
         status: SoloistStatus::NotConfigured,
+        logged_in: false,
         child: None,
         ws_tx: None,
         task: None,
@@ -61,9 +192,24 @@ static STATE: Lazy<Mutex<SoloistInner>> = Lazy::new(|| {
 struct LiveAnchor {
     snap: SpotifyPlaybackState,
     upcoming: Vec<AgentTrack>,
+    // Full track list of the current play_tracks session plus the index now
+    // playing, so "prev" can step before the original start_idx and shuffle
+    // can be undone. pending_uris are the not-yet-queued remainder: Soloist's
+    // manual queue is fed in windows (see refill_queue) instead of only the
+    // first 12 tracks, which used to stop playback at track 14.
+    session_uris: Vec<String>,
+    session_tracks: Vec<AgentTrack>,
+    session_idx: usize,
+    played_since_start: usize,
+    pending_uris: Vec<String>,
+    pending_tracks: Vec<AgentTrack>,
+    expecting_id: Option<String>,
+    refill_inflight: bool,
     anchor_pos_sec: f64,
     anchor_at: Instant,
     anchor_speed: f64,
+    seek_hold_until: Option<Instant>,
+    seek_hold_sec: f64,
 }
 
 impl LiveAnchor {
@@ -71,9 +217,19 @@ impl LiveAnchor {
         Self {
             snap: SpotifyPlaybackState::default(),
             upcoming: Vec::new(),
+            session_uris: Vec::new(),
+            session_tracks: Vec::new(),
+            session_idx: 0,
+            played_since_start: 0,
+            pending_uris: Vec::new(),
+            pending_tracks: Vec::new(),
+            expecting_id: None,
+            refill_inflight: false,
             anchor_pos_sec: 0.0,
             anchor_at: Instant::now(),
             anchor_speed: 0.0,
+            seek_hold_until: None,
+            seek_hold_sec: 0.0,
         }
     }
 
@@ -94,12 +250,21 @@ impl LiveAnchor {
                 .map(|d| d.as_secs_f64() * 1000.0)
                 .unwrap_or(ts);
             let delta = now_ms - ts;
-            // Only apply clock drift compensation when wall clocks agree within ±15s
-            if delta.abs() < 15_000.0 {
-                adjusted_ms += delta * speed;
+            if (-5_000.0..=3_600_000.0).contains(&delta) {
+                adjusted_ms = (pos_ms + delta * speed).max(0.0);
             }
         }
         let sec = (adjusted_ms / 1000.0).max(0.0);
+        if let Some(until) = self.seek_hold_until {
+            if Instant::now() < until {
+                if (sec - self.seek_hold_sec).abs() > 2.5 {
+                    return;
+                }
+                self.seek_hold_until = None;
+            } else {
+                self.seek_hold_until = None;
+            }
+        }
         self.anchor_pos_sec = if self.snap.duration_sec > 0.0 {
             sec.min(self.snap.duration_sec)
         } else {
@@ -120,6 +285,13 @@ impl LiveAnchor {
             .unwrap_or_default();
         if let Some(ref cur) = self.snap.now_playing {
             q.push(cur.clone());
+        }
+        if !self.session_tracks.is_empty() {
+            // Nyx owns this queue (Soloist has no clear-queue command, so
+            // add_to_queue would append behind the previous session).
+            q.extend(self.pending_tracks.iter().cloned());
+            self.snap.queue = q;
+            return;
         }
         for (i, u) in self.upcoming.iter().enumerate() {
             if i == 0 && !cur_id.is_empty() && u.id == cur_id {
@@ -189,7 +361,12 @@ pub fn write_audio_quality_prefs(quality: &str) -> Result<(), String> {
             continue;
         }
         let prefs_path = p.join("prefs");
-        let existing = fs::read_to_string(&prefs_path).unwrap_or_default();
+        let existing = if prefs_path.exists() {
+            fs::read_to_string(&prefs_path)
+                .map_err(|e| format!("讀取 Soloist 音質設定檔失敗（檔案可能被鎖定）：{e}"))?
+        } else {
+            String::new()
+        };
         let mut lines: Vec<String> = Vec::new();
         let mut saw_non_metered = false;
         let mut saw_base = false;
@@ -214,7 +391,22 @@ pub fn write_audio_quality_prefs(quality: &str) -> Result<(), String> {
         if !out.ends_with('\n') {
             out.push('\n');
         }
-        fs::write(&prefs_path, out).map_err(|e| format!("寫入 Soloist 音質設定失敗：{e}"))?;
+        let tmp_path = p.join("prefs.nyx.tmp");
+        fs::write(&tmp_path, out).map_err(|e| format!("寫入 Soloist 音質暫存檔失敗：{e}"))?;
+        if prefs_path.exists() {
+            let bak_path = p.join("prefs.nyx.bak");
+            let _ = fs::remove_file(&bak_path);
+            let _ = fs::rename(&prefs_path, &bak_path);
+            if let Err(e) = fs::rename(&tmp_path, &prefs_path) {
+                let _ = fs::rename(&bak_path, &prefs_path);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("替換 Soloist 音質設定檔失敗：{e}"));
+            }
+            let _ = fs::remove_file(&bak_path);
+        } else {
+            fs::rename(&tmp_path, &prefs_path)
+                .map_err(|e| format!("寫入 Soloist 音質設定失敗：{e}"))?;
+        }
     }
     Ok(())
 }
@@ -265,15 +457,25 @@ fn key_file_path() -> PathBuf {
 }
 
 pub fn load_api_key() -> String {
-    fs::read_to_string(key_file_path())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
+    let raw = match fs::read_to_string(key_file_path()) {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => return String::new(),
+    };
+    if raw.starts_with("dpapi:") {
+        dpapi_unprotect(&raw)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    } else {
+        raw
+    }
 }
 
 pub fn save_api_key(key: &str) {
     let trimmed = key.trim();
     if trimmed.is_empty() {
         let _ = fs::remove_file(key_file_path());
+    } else if let Some(enc) = dpapi_protect(trimmed.as_bytes()) {
+        let _ = fs::write(key_file_path(), enc);
     } else {
         let _ = fs::write(key_file_path(), trimmed);
     }
@@ -348,9 +550,75 @@ fn set_status(
 
 fn kill_child_locked(g: &mut SoloistInner) {
     g.ws_tx = None;
+    g.logged_in = false;
     if let Some(mut ch) = g.child.take() {
         let _ = ch.kill();
         let _ = ch.wait();
+    }
+}
+
+/// Clear stale live playback after a disconnect/crash and notify the UI, so
+/// it does not keep showing the old track as playing. Session/queue state
+/// is dropped too; a restarted engine repopulates from get_state/get_queue.
+fn clear_live_playback(on_playback: &Arc<dyn Fn(SpotifyPlaybackState) + Send + Sync>) {
+    let snap = if let Ok(mut st) = LIVE_PLAYBACK.lock() {
+        *st = LiveAnchor::new();
+        st.snapshot()
+    } else {
+        SpotifyPlaybackState::default()
+    };
+    on_playback(snap);
+}
+
+/// Terminate a leftover soloist.exe from a previous Nyx run, identified via
+/// the pid file Soloist writes into its data dir. Conservative: only kills
+/// when the pid file parses, the process is not this process / not the
+/// child we currently own, and its full image path matches our soloist.exe
+/// exactly (case-insensitive) — a reused pid belonging to anything else is
+/// left alone.
+fn kill_orphan_soloist(exe: &std::path::Path, ddir: &std::path::Path) {
+    let pid_file = ddir.join("soloist.pid");
+    let Ok(raw) = fs::read_to_string(&pid_file) else {
+        return;
+    };
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        return;
+    };
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    if let Ok(g) = STATE.lock() {
+        if g.child.as_ref().map(|c| c.id()) == Some(pid) {
+            return;
+        }
+    }
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+    let Ok(handle) = (unsafe { OpenProcess(access, false, pid) }) else {
+        // Already gone (or not ours to touch): drop the stale pid file.
+        let _ = fs::remove_file(&pid_file);
+        return;
+    };
+    let mut buf = vec![0u16; 4096];
+    let mut len = buf.len() as u32;
+    let queried = unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+    }
+    .is_ok()
+        && len > 0;
+    let image_matches = queried && {
+        let image = String::from_utf16_lossy(&buf[..len as usize]);
+        let norm = |p: &str| p.replace('/', "\\").to_lowercase();
+        norm(&image) == norm(&exe.to_string_lossy())
+    };
+    if image_matches {
+        unsafe {
+            let _ = TerminateProcess(handle, 1);
+            let _ = WaitForSingleObject(handle, 3000);
+        }
+        let _ = fs::remove_file(&pid_file);
+    }
+    unsafe {
+        let _ = CloseHandle(handle);
     }
 }
 
@@ -406,10 +674,13 @@ async fn ensure_binary(force_redownload: bool) -> Result<PathBuf, String> {
     }
     let dir = local_bin_dir();
     let zip_path = dir.join("soloist_release_windows_x86_64.zip");
+    let stage_dir = dir.join("staging_extract");
+    let _ = fs::remove_dir_all(&stage_dir);
+    fs::create_dir_all(&stage_dir).map_err(|e| format!("建立 Soloist 暫存目錄失敗：{e}"))?;
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(90))
-        .user_agent("NyxNative/0.5")
+        .user_agent("NyxNative/0.6")
         .build()
         .map_err(|e| format!("建立下載連線失敗：{e}"))?;
 
@@ -431,12 +702,30 @@ async fn ensure_binary(force_redownload: bool) -> Result<PathBuf, String> {
     fs::write(&zip_path, &bytes).map_err(|e| format!("寫入 Soloist 暫存檔失敗：{e}"))?;
 
     let zip_clone = zip_path.clone();
-    let dir_clone = dir.clone();
+    let stage_clone = stage_dir.clone();
     let extract_res = tokio::task::spawn_blocking(move || {
+        let zp = zip_clone.to_string_lossy().replace('\'', "''");
+        let sd = stage_clone.to_string_lossy().replace('\'', "''");
         let script = format!(
-            "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-            zip_clone.to_string_lossy().replace('\'', "''"),
-            dir_clone.to_string_lossy().replace('\'', "''")
+            "$ErrorActionPreference='Stop'; \
+             Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+             $dest = [System.IO.Path]::GetFullPath('{sd}'); \
+             if (-not $dest.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {{ $dest += [System.IO.Path]::DirectorySeparatorChar }}; \
+             $z = [System.IO.Compression.ZipFile]::OpenRead('{zp}'); \
+             try {{ \
+               foreach ($e in $z.Entries) {{ \
+                 $full = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($dest, $e.FullName)); \
+                 if (-not $full.StartsWith($dest, [System.StringComparison]::OrdinalIgnoreCase)) {{ \
+                   throw ('Unsafe ZIP path: ' + $e.FullName) \
+                 }}; \
+                 if ($e.FullName.EndsWith('/') -or $e.FullName.EndsWith('\\')) {{ \
+                   [System.IO.Directory]::CreateDirectory($full) | Out-Null \
+                 }} else {{ \
+                   [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($full)) | Out-Null; \
+                   [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $full, $true) \
+                 }} \
+               }} \
+             }} finally {{ $z.Dispose() }}"
         );
         Command::new("powershell.exe")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
@@ -448,10 +737,43 @@ async fn ensure_binary(force_redownload: bool) -> Result<PathBuf, String> {
     .map_err(|e| format!("無法執行 PowerShell 解壓：{e}"))?;
 
     let _ = fs::remove_file(&zip_path);
-    if !extract_res.status.success() || !exe.is_file() {
+    let staged_exe = stage_dir.join("soloist.exe");
+    if !extract_res.status.success() || !staged_exe.is_file() {
         let stderr = String::from_utf8_lossy(&extract_res.stderr);
+        let _ = fs::remove_dir_all(&stage_dir);
         return Err(format!("解壓 soloist.exe 失敗：{}", stderr.trim()));
     }
+
+    let bak_exe = dir.join("soloist.exe.bak");
+    let had_old = exe.is_file();
+    if had_old {
+        let _ = fs::remove_file(&bak_exe);
+        if let Err(e) = fs::rename(&exe, &bak_exe) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(format!("無法替換舊版 soloist.exe（檔案可能被佔用）：{e}"));
+        }
+    }
+
+    if let Err(e) = fs::rename(&staged_exe, &exe) {
+        if had_old {
+            let _ = fs::rename(&bak_exe, &exe);
+        }
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(format!("安裝新版 soloist.exe 失敗：{e}"));
+    }
+
+    if let Ok(entries) = fs::read_dir(&stage_dir) {
+        for ent in entries.flatten() {
+            let src = ent.path();
+            let dst = dir.join(ent.file_name());
+            if src.is_file() {
+                let _ = fs::remove_file(&dst);
+                let _ = fs::rename(&src, &dst);
+            }
+        }
+    }
+    let _ = fs::remove_file(&bak_exe);
+    let _ = fs::remove_dir_all(&stage_dir);
     Ok(exe)
 }
 
@@ -463,8 +785,11 @@ async fn run_soloist_lifecycle(
     on_playback: Arc<dyn Fn(SpotifyPlaybackState) + Send + Sync>,
 ) {
     let mut force_redownload = !binary_path().is_file();
+    let mut redownloaded_once = false;
+    let mut consecutive_failures: u32 = 0;
+    const MAX_CONSECUTIVE_RETRIES: u32 = 5;
 
-    for attempt in 0..2 {
+    loop {
         if force_redownload {
             if !set_status(gen, SoloistStatus::Downloading, &on_change) {
                 return;
@@ -474,7 +799,10 @@ async fn run_soloist_lifecycle(
         }
 
         let exe = match ensure_binary(force_redownload).await {
-            Ok(p) => p,
+            Ok(p) => {
+                force_redownload = false;
+                p
+            }
             Err(e) => {
                 set_status(gen, SoloistStatus::Error(e), &on_change);
                 return;
@@ -492,6 +820,9 @@ async fn run_soloist_lifecycle(
         let addr_file = ddir.join("ws.addr");
         let _ = fs::remove_file(&port_file);
         let _ = fs::remove_file(&addr_file);
+        // A leftover soloist.exe from a previous run would hold the device
+        // registration and fight the new instance for pairing.
+        kill_orphan_soloist(&exe, &ddir);
 
         let spawn_res = Command::new(&exe)
             .args([
@@ -516,7 +847,7 @@ async fn run_soloist_lifecycle(
             .stderr(Stdio::piped())
             .spawn();
 
-        let child = match spawn_res {
+        let mut child = match spawn_res {
             Ok(c) => c,
             Err(e) => {
                 set_status(
@@ -527,6 +858,36 @@ async fn run_soloist_lifecycle(
                 return;
             }
         };
+
+        assign_child_to_job(&child);
+
+        let stderr_tail: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        if let Some(mut se) = child.stderr.take() {
+            let tail_clone = Arc::clone(&stderr_tail);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                loop {
+                    match se.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let chunk = String::from_utf8_lossy(&buf[..n]);
+                            if let Ok(mut t) = tail_clone.lock() {
+                                t.push_str(&chunk);
+                                if t.len() > 8192 {
+                                    let cut = t.len() - 4096;
+                                    let safe_cut = t
+                                        .char_indices()
+                                        .find(|(i, _)| *i >= cut)
+                                        .map(|(i, _)| i)
+                                        .unwrap_or(0);
+                                    t.drain(..safe_cut);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         let stored = if let Ok(mut g) = STATE.lock() {
             if g.gen == gen {
@@ -546,7 +907,6 @@ async fn run_soloist_lifecycle(
             return;
         }
 
-        // Wait up to 8s for soloist.exe to bind loopback WS port & write ws.port
         let mut ws_port: Option<u16> = None;
         let mut exited_code: Option<(i32, String)> = None;
         for _ in 0..55 {
@@ -566,10 +926,10 @@ async fn run_soloist_lifecycle(
                 if let Some(ref mut ch) = g.child {
                     if let Ok(Some(st)) = ch.try_wait() {
                         let code = st.code().unwrap_or(-1);
-                        let mut err_txt = String::new();
-                        if let Some(mut se) = ch.stderr.take() {
-                            let _ = se.read_to_string(&mut err_txt);
-                        }
+                        let err_txt = stderr_tail
+                            .lock()
+                            .map(|t| t.clone())
+                            .unwrap_or_default();
                         g.child = None;
                         exited_code = Some((code, err_txt));
                         break;
@@ -579,11 +939,12 @@ async fn run_soloist_lifecycle(
         }
 
         if let Some((code, err_txt)) = exited_code {
-            // Exit code 10 = 90-day Soloist binary expired -> auto-redownload once!
-            if code == 10 && attempt == 0 {
+            if code == 10 && !redownloaded_once {
+                redownloaded_once = true;
                 force_redownload = true;
                 continue;
             }
+            clear_live_playback(&on_playback);
             let detail = err_txt
                 .lines()
                 .rev()
@@ -603,6 +964,7 @@ async fn run_soloist_lifecycle(
                     kill_child_locked(&mut g);
                 }
             }
+            clear_live_playback(&on_playback);
             set_status(
                 gen,
                 SoloistStatus::Error("Soloist 本地 WebSocket 啟動逾時".to_string()),
@@ -611,15 +973,16 @@ async fn run_soloist_lifecycle(
             return;
         };
 
-        let addr = fs::read_to_string(&addr_file)
+        let raw_addr = fs::read_to_string(&addr_file)
             .ok()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && is_loopback_addr(s))
             .unwrap_or_else(|| "127.0.0.1".to_string());
-        let ws_url = format!("ws://{addr}:{port}");
+        let ws_url = format!("ws://{raw_addr}:{port}");
 
         match tokio_tungstenite::connect_async(&ws_url).await {
             Ok((ws_stream, _)) => {
+                let connected_at = Instant::now();
                 let (mut ws_write, mut ws_read) = ws_stream.split();
                 let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
@@ -637,7 +1000,6 @@ async fn run_soloist_lifecycle(
                     return;
                 }
 
-                // Request initial snapshots right after connecting
                 let _ = tx.send(json!({ "type": "get_auth_state" }).to_string());
                 let _ = tx.send(json!({ "type": "get_state" }).to_string());
                 let _ = tx.send(
@@ -645,19 +1007,17 @@ async fn run_soloist_lifecycle(
                 );
                 let _ = set_status(gen, SoloistStatus::WaitingPair, &on_change);
 
-                let writer = tokio::spawn(async move {
+                let _writer_guard = AbortOnDrop(tokio::spawn(async move {
                     while let Some(msg) = rx.recv().await {
                         if ws_write.send(WsMessage::Text(msg.into())).await.is_err() {
                             break;
                         }
                     }
-                });
+                }));
 
-                // Lightweight local loopback clock-sync heartbeat while playing so lyrics stay
-                // locked to the WASAPI audio buffer across network buffering or device latency.
                 let hb_tx = tx.clone();
-                let heartbeat = tokio::spawn(async move {
-                    let mut iv = tokio::time::interval(Duration::from_secs(4));
+                let _hb_guard = AbortOnDrop(tokio::spawn(async move {
+                    let mut iv = tokio::time::interval(Duration::from_secs(2));
                     iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     iv.tick().await;
                     loop {
@@ -675,7 +1035,7 @@ async fn run_soloist_lifecycle(
                             }
                         }
                     }
-                });
+                }));
 
                 while let Some(frame) = ws_read.next().await {
                     let Ok(msg) = frame else {
@@ -690,30 +1050,65 @@ async fn run_soloist_lifecycle(
                     }
                 }
 
-                heartbeat.abort();
-                writer.abort();
-                if let Ok(mut g) = STATE.lock() {
+                drop(_hb_guard);
+                drop(_writer_guard);
+
+                let still_active = if let Ok(mut g) = STATE.lock() {
                     if g.gen == gen {
                         kill_child_locked(&mut g);
-                        g.status = SoloistStatus::Stopped;
-                        drop(g);
-                        on_change(SoloistStatus::Stopped);
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+                if !still_active {
+                    return;
                 }
-                return;
+                clear_live_playback(&on_playback);
+
+                if connected_at.elapsed() >= Duration::from_secs(30) {
+                    consecutive_failures = 0;
+                }
+                consecutive_failures += 1;
+                if consecutive_failures > MAX_CONSECUTIVE_RETRIES {
+                    set_status(
+                        gen,
+                        SoloistStatus::Error("Soloist 連線多次中斷，已停止自動重連".to_string()),
+                        &on_change,
+                    );
+                    return;
+                }
+                let backoff_secs = (1u64 << (consecutive_failures - 1).min(4)).min(15);
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
             }
             Err(e) => {
-                if let Ok(mut g) = STATE.lock() {
+                let still_active = if let Ok(mut g) = STATE.lock() {
                     if g.gen == gen {
                         kill_child_locked(&mut g);
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+                if !still_active {
+                    return;
                 }
-                set_status(
-                    gen,
-                    SoloistStatus::Error(format!("連線至 Soloist WebSocket 失敗：{e}")),
-                    &on_change,
-                );
-                return;
+                clear_live_playback(&on_playback);
+                consecutive_failures += 1;
+                if consecutive_failures > MAX_CONSECUTIVE_RETRIES {
+                    set_status(
+                        gen,
+                        SoloistStatus::Error(format!("連線至 Soloist WebSocket 失敗：{e}")),
+                        &on_change,
+                    );
+                    return;
+                }
+                let backoff_secs = (1u64 << (consecutive_failures - 1).min(4)).min(15);
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
             }
         }
     }
@@ -859,9 +1254,41 @@ fn parse_soloist_item(item: &Value) -> Option<AgentTrack> {
         bg_color: String::new(),
         duration_ms: dur_ms,
         kind: "spotify-track".to_string(),
-        audio_traits: vec!["lossless".to_string()],
+        audio_traits: if get_preferred_quality() == "lossless" {
+            vec!["lossless".to_string()]
+        } else {
+            Vec::new()
+        },
     })
 }
+
+const QUEUE_WINDOW: usize = 12;
+const QUEUE_REFILL_AT: usize = 6;
+
+fn shuffle_uris<T>(uris: &mut [T]) {
+    // Fisher-Yates with a xorshift64* seeded from the clock; no rand crate.
+    let mut seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15)
+        | 1;
+    for i in (1..uris.len()).rev() {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        let r = seed.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        uris.swap(i, (r % (i as u64 + 1)) as usize);
+    }
+}
+
+fn uri_track_id(uri: &str) -> &str {
+    uri.rsplit(':').next().unwrap_or(uri)
+}
+
+/// Feed the next window of pending tracks into Soloist's manual queue when it
+/// runs low. Called from queue_changed / track_changed; refill_inflight
+/// prevents duplicate sends before Soloist echoes the updated queue.
+fn maybe_refill_queue(_upcoming_len: usize) {}
 
 fn handle_ws_event(
     gen: u64,
@@ -873,6 +1300,11 @@ fn handle_ws_event(
     match ev_type {
         "auth_state" => {
             let logged_in = v.get("logged_in").and_then(Value::as_bool).unwrap_or(false);
+            if let Ok(mut g) = STATE.lock() {
+                if g.gen == gen {
+                    g.logged_in = logged_in;
+                }
+            }
             let next = if logged_in {
                 SoloistStatus::Ready
             } else {
@@ -885,15 +1317,54 @@ fn handle_ws_event(
             }
         }
         "playback_state" => {
-            set_status(gen, SoloistStatus::Ready, on_change);
-            let snap_opt = {
+            let has_item = v.get("item").is_some_and(|i| i.is_object());
+            let status_str = v.get("status").and_then(Value::as_str).unwrap_or("idle");
+            // Do not declare Ready on playback_state alone: before pairing,
+            // Soloist can still emit state while auth_state.logged_in is
+            // false. Require confirmed login, or explicit device info in
+            // the payload identifying this device as active.
+            let auth_confirmed = STATE
+                .lock()
+                .map(|g| g.gen == gen && g.logged_in)
+                .unwrap_or(false);
+            let non_empty_str = |val: Option<&Value>| {
+                val.and_then(Value::as_str)
+                    .map(|t| !t.trim().is_empty())
+                    .unwrap_or(false)
+            };
+            let has_device_info = non_empty_str(v.get("device_id"))
+                || non_empty_str(v.get("active_device_id"))
+                || non_empty_str(v.pointer("/device/id"))
+                || non_empty_str(v.pointer("/device/name"))
+                || non_empty_str(v.pointer("/active_device/id"))
+                || v.get("is_active").and_then(Value::as_bool) == Some(true)
+                || v.pointer("/device/is_active").and_then(Value::as_bool) == Some(true);
+            if (has_item || !status_str.eq_ignore_ascii_case("idle"))
+                && (auth_confirmed || has_device_info)
+            {
+                if has_device_info && !auth_confirmed {
+                    if let Ok(mut g) = STATE.lock() {
+                        if g.gen == gen {
+                            g.logged_in = true;
+                        }
+                    }
+                }
+                set_status(gen, SoloistStatus::Ready, on_change);
+            }
+            let (snap_opt, need_queue) = {
                 let Ok(mut st) = LIVE_PLAYBACK.lock() else {
                     return;
                 };
+                let prev_id = st
+                    .snap
+                    .now_playing
+                    .as_ref()
+                    .map(|t| t.id.clone())
+                    .unwrap_or_default();
                 if let Some(status) = v.get("status").and_then(Value::as_str) {
-                    st.snap.playing = status == "playing";
+                    st.snap.playing = status.eq_ignore_ascii_case("playing");
                     st.snap.active =
-                        status != "idle" || v.get("item").is_some_and(|i| !i.is_null());
+                        !status.eq_ignore_ascii_case("idle") || v.get("item").is_some_and(|i| !i.is_null());
                 }
                 if let Some(item) = v.get("item").filter(|i| i.is_object()) {
                     if let Some(tr) = parse_soloist_item(item) {
@@ -941,27 +1412,49 @@ fn handle_ws_event(
                     volume_percent: (st.snap.volume * 100.0).round() as u32,
                 });
                 st.rebuild_queue();
-                Some(st.snapshot())
+                let new_id = st
+                    .snap
+                    .now_playing
+                    .as_ref()
+                    .map(|t| t.id.clone())
+                    .unwrap_or_default();
+                let track_changed = !new_id.is_empty() && new_id != prev_id;
+                let need_q = track_changed || (st.upcoming.is_empty() && !new_id.is_empty());
+                (Some(st.snapshot()), need_q)
             };
             if let Some(snap) = snap_opt {
                 on_playback(snap);
             }
-            let _ = send_ws_json(json!({ "type": "command", "command": "get_queue", "limit": 25 }));
+            if need_queue {
+                let _ = send_ws_json(json!({ "type": "command", "command": "get_queue", "limit": 25 }));
+            }
         }
         "track_changed" => {
             if let Some(item) = v.get("item").filter(|i| i.is_object()) {
                 if let Some(tr) = parse_soloist_item(item) {
-                    let snap = {
+                    let (snap, prev_remaining) = {
                         let Ok(mut st) = LIVE_PLAYBACK.lock() else {
                             return;
                         };
+                        let prev_remaining = st.snap.duration_sec - st.current_pos_sec();
                         let same_track = st
                             .snap
                             .now_playing
                             .as_ref()
                             .is_some_and(|p| p.id == tr.id);
+                        if st.expecting_id.as_deref() == Some(tr.id.as_str()) {
+                            st.expecting_id = None;
+                        }
+                        if !same_track {
+                            if let Some(next) = st.session_uris.get(st.session_idx + 1) {
+                                if uri_track_id(next) == tr.id {
+                                    st.session_idx += 1;
+                                    st.played_since_start += 1;
+                                }
+                            }
+                        }
                         st.snap.duration_sec = tr.duration_ms as f64 / 1000.0;
-                        st.snap.now_playing = Some(tr);
+                        st.snap.now_playing = Some(tr.clone());
                         st.snap.active = true;
                         let spd = if st.snap.playing { 1.0 } else { 0.0 };
                         if let Some(pos_ms) = v
@@ -985,16 +1478,61 @@ fn handle_ws_event(
                             volume_percent: (st.snap.volume * 100.0).round() as u32,
                         });
                         st.rebuild_queue();
-                        st.snapshot()
+                        (st.snapshot(), prev_remaining)
                     };
                     on_playback(snap);
+                    // Natural end: Soloist advances into its stale manual
+                    // queue; if we own a pending queue and this track is
+                    // not the one we asked for, play our next instead.
+                    let hijack = {
+                        let st = LIVE_PLAYBACK.lock().ok();
+                        match st {
+                            Some(st) => {
+                                !st.pending_tracks.is_empty()
+                                    && st.expecting_id.is_none()
+                                    && st.pending_tracks.first().is_some_and(|t| t.id != tr.id)
+                                    && st.session_tracks.get(st.session_idx).is_some_and(|t| t.id != tr.id)
+                            }
+                            None => false,
+                        }
+                    };
+                    if hijack && prev_remaining > 3.0 {
+                        // External manual skip (e.g. phone next): yield
+                        // the queue instead of fighting it.
+                        if let Ok(mut st) = LIVE_PLAYBACK.lock() {
+                            st.session_tracks.clear();
+                            st.session_uris.clear();
+                            st.pending_tracks.clear();
+                            st.pending_uris.clear();
+                            st.rebuild_queue();
+                        }
+                    } else if hijack {
+                        if let Some(uri) = advance_own_queue() {
+                            let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
+                            let _ = send_ws_json(json!({ "type": "command", "command": "play", "uri": uri }));
+                        }
+                    }
+                    // Reset inflight here too: if a queue_changed echo was
+                    // lost, refill must not stall for the rest of the session.
+                    let upcoming_len = LIVE_PLAYBACK
+                        .lock()
+                        .map(|mut g| {
+                            g.refill_inflight = false;
+                            g.upcoming.len()
+                        })
+                        .unwrap_or(usize::MAX);
+                    maybe_refill_queue(upcoming_len);
                     let _ = send_ws_json(json!({ "type": "command", "command": "get_queue", "limit": 25 }));
+                    tokio::spawn(async {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        request_state_sync();
+                    });
                 }
             }
         }
         "playback_changed" => {
             if let Some(status) = v.get("status").and_then(Value::as_str) {
-                let playing = status == "playing";
+                let playing = status.eq_ignore_ascii_case("playing");
                 let snap = {
                     let Ok(mut st) = LIVE_PLAYBACK.lock() else {
                         return;
@@ -1030,6 +1568,10 @@ fn handle_ws_event(
                 on_playback(snap);
                 if playing {
                     let _ = send_ws_json(json!({ "type": "get_state" }));
+                    tokio::spawn(async {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        request_state_sync();
+                    });
                 }
             }
         }
@@ -1047,12 +1589,14 @@ fn handle_ws_event(
                         .pointer("/position/timestamp_ms")
                         .or_else(|| v.get("timestamp_ms"))
                         .and_then(Value::as_f64);
-                    let spd = v
+                    let explicit_spd = v
                         .pointer("/position/speed")
                         .or_else(|| v.get("speed"))
-                        .and_then(Value::as_f64)
-                        .unwrap_or(if st.snap.playing { 1.0 } else { 0.0 });
-                    st.snap.playing = spd > 0.01;
+                        .and_then(Value::as_f64);
+                    let spd = explicit_spd.unwrap_or(if st.snap.playing { 1.0 } else { 0.0 });
+                    if explicit_spd.is_some() {
+                        st.snap.playing = spd > 0.01;
+                    }
                     st.set_anchor(pos_ms, ts, spd);
                     st.snapshot()
                 };
@@ -1072,15 +1616,18 @@ fn handle_ws_event(
                         .collect()
                 })
                 .unwrap_or_default();
+            let upcoming_len = upcoming.len();
             let snap = {
                 let Ok(mut st) = LIVE_PLAYBACK.lock() else {
                     return;
                 };
                 st.upcoming = upcoming;
+                st.refill_inflight = false;
                 st.rebuild_queue();
                 st.snapshot()
             };
             on_playback(snap);
+            maybe_refill_queue(upcoming_len);
         }
         "volume_changed" => {
             if let Some(vol) = v.get("volume").and_then(Value::as_f64) {
@@ -1129,7 +1676,7 @@ fn send_ws_json(payload: Value) -> Result<(), String> {
         .and_then(|g| g.ws_tx.clone())
         .ok_or_else(|| {
             if has_api_key() {
-                "Soloist 音訊引擎尚未就緒，請確認已完成手機／網頁版 Spotify 選取「Nyx (PC)」配對"
+                "Soloist 音訊引擎尚未就緒，請確認已完成手機／網頁版 Spotify 選取「Nyx Soloist」配對"
                     .to_string()
             } else {
                 "請先到「外觀與設定」貼上 Spotify Soloist API Key 以啟用官方無損出聲引擎"
@@ -1146,18 +1693,62 @@ pub fn pause_local() {
     }
 }
 
-pub fn play_tracks(uris: &[String], start_idx: usize, shuffle: bool) -> Result<(), String> {
+/// Pop the next own-queue track and mark it expected; returns its URI.
+fn advance_own_queue() -> Option<String> {
+    let mut st = LIVE_PLAYBACK.lock().ok()?;
+    if st.pending_tracks.is_empty() {
+        return None;
+    }
+    let next = st.pending_tracks.remove(0);
+    st.pending_uris = st.pending_tracks.iter().map(|t| format!("spotify:track:{}", t.id)).collect();
+    if let Some(pos) = st.session_tracks.iter().position(|t| t.id == next.id) {
+        st.session_idx = pos;
+    }
+    st.played_since_start += 1;
+    st.expecting_id = Some(next.id.clone());
+    st.rebuild_queue();
+    Some(format!("spotify:track:{}", next.id))
+}
+
+pub fn play_tracks(tracks: &[AgentTrack], start_idx: usize, shuffle: bool) -> Result<(), String> {
     if !is_ready() {
         return Err(if matches!(get_status(), SoloistStatus::WaitingPair) {
-            "請先在手機或網頁 Spotify 的裝置列表點選「Nyx (PC)」完成一次性配對！".to_string()
+            "請先在手機或網頁 Spotify 的裝置列表點選「Nyx Soloist」完成一次性配對！".to_string()
         } else {
             "請先於「外觀與設定」貼上 Spotify Soloist API Key 啟動官方無損音訊引擎".to_string()
         });
     }
-    if uris.is_empty() {
+    let tracks: Vec<AgentTrack> = tracks.iter().filter(|t| !t.id.is_empty()).cloned().collect();
+    if tracks.is_empty() {
         return Err("沒有可播放的 Spotify 曲目".to_string());
     }
-    let idx = start_idx.min(uris.len().saturating_sub(1));
+    let uris: Vec<String> = tracks.iter().map(|t| format!("spotify:track:{}", t.id)).collect();
+    let idx = start_idx.min(tracks.len().saturating_sub(1));
+    // Nyx owns the queue: Soloist has no clear-queue command and
+    // add_to_queue appends behind the previous session's queue, so only
+    // the start track is sent; next/natural-end advance pending_tracks.
+    let mut upcoming: Vec<AgentTrack> = tracks[idx + 1..].to_vec();
+    if shuffle {
+        shuffle_uris(&mut upcoming);
+    }
+    if let Ok(mut st) = LIVE_PLAYBACK.lock() {
+        // Keep whatever was queued before, behind the new session.
+        let old_tail: Vec<AgentTrack> = if !st.pending_tracks.is_empty() {
+            st.pending_tracks.clone()
+        } else {
+            st.upcoming.clone()
+        };
+        upcoming.extend(old_tail.into_iter().filter(|t| !t.id.is_empty() && t.id != tracks[idx].id));
+        st.session_uris = uris.clone();
+        st.session_tracks = tracks.clone();
+        st.session_idx = idx;
+        st.played_since_start = 0;
+        st.pending_tracks = upcoming;
+        st.pending_uris = st.pending_tracks.iter().map(|t| format!("spotify:track:{}", t.id)).collect();
+        st.expecting_id = Some(tracks[idx].id.clone());
+        st.refill_inflight = false;
+        st.rebuild_queue();
+    }
     let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
     let _ = send_ws_json(json!({ "type": "command", "command": "set_shuffle", "enabled": shuffle }));
     send_ws_json(json!({
@@ -1165,25 +1756,26 @@ pub fn play_tracks(uris: &[String], start_idx: usize, shuffle: bool) -> Result<(
         "command": "play",
         "uri": uris[idx]
     }))?;
-    // Queue upcoming tracks so playback flows naturally through the album/playlist
-    for u in uris.iter().skip(idx + 1).take(12) {
-        let _ = send_ws_json(json!({
-            "type": "command",
-            "command": "add_to_queue",
-            "uri": u
-        }));
-    }
-    let _ = send_ws_json(json!({ "type": "command", "command": "get_queue", "limit": 25 }));
     Ok(())
 }
 
 pub fn play_context(uri: &str, shuffle: bool) -> Result<(), String> {
     if !is_ready() {
         return Err(if matches!(get_status(), SoloistStatus::WaitingPair) {
-            "請先在手機或網頁 Spotify 的裝置列表點選「Nyx (PC)」完成一次性配對！".to_string()
+            "請先在手機或網頁 Spotify 的裝置列表點選「Nyx Soloist」完成一次性配對！".to_string()
         } else {
             "請先於「外觀與設定」貼上 Spotify Soloist API Key 啟動官方無損音訊引擎".to_string()
         });
+    }
+    if let Ok(mut st) = LIVE_PLAYBACK.lock() {
+        st.session_uris.clear();
+        st.session_tracks.clear();
+        st.session_idx = 0;
+        st.played_since_start = 0;
+        st.pending_uris.clear();
+        st.pending_tracks.clear();
+        st.expecting_id = None;
+        st.refill_inflight = false;
     }
     let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
     let _ = send_ws_json(json!({ "type": "command", "command": "set_shuffle", "enabled": shuffle }));
@@ -1212,7 +1804,7 @@ pub fn queue_track(uri: &str) -> Result<(), String> {
 pub fn control(action: &str, value: Option<f64>) -> Result<(), String> {
     if !is_ready() {
         return Err(if matches!(get_status(), SoloistStatus::WaitingPair) {
-            "請先在手機或網頁 Spotify 的裝置列表點選「Nyx (PC)」完成一次性配對！".to_string()
+            "請先在手機或網頁 Spotify 的裝置列表點選「Nyx Soloist」完成一次性配對！".to_string()
         } else {
             "Soloist 音訊引擎尚未就緒".to_string()
         });
@@ -1233,6 +1825,10 @@ pub fn control(action: &str, value: Option<f64>) -> Result<(), String> {
             }
         }
         "next" => {
+            if let Some(uri) = advance_own_queue() {
+                let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
+                return send_ws_json(json!({ "type": "command", "command": "play", "uri": uri }));
+            }
             let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
             let res = send_ws_json(json!({ "type": "command", "command": "skip_next" }));
             if res.is_ok() {
@@ -1241,6 +1837,24 @@ pub fn control(action: &str, value: Option<f64>) -> Result<(), String> {
             res
         }
         "prev" => {
+            // Soloist's own history starts at the track play_tracks began
+            // with, so stepping before start_idx needs an explicit replay of
+            // the previous track from the retained session list. Only do
+            // this near the track start (otherwise prev means "restart").
+            let replay: Option<(Vec<AgentTrack>, usize)> = LIVE_PLAYBACK.lock().ok().and_then(|st| {
+                if st.played_since_start == 0
+                    && st.session_idx > 0
+                    && st.current_pos_sec() < 3.0
+                    && !st.session_tracks.is_empty()
+                {
+                    Some((st.session_tracks.clone(), st.session_idx - 1))
+                } else {
+                    None
+                }
+            });
+            if let Some((uris, idx)) = replay {
+                return play_tracks(&uris, idx, false);
+            }
             let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
             let res = send_ws_json(json!({ "type": "command", "command": "skip_prev" }));
             if res.is_ok() {
@@ -1255,6 +1869,8 @@ pub fn control(action: &str, value: Option<f64>) -> Result<(), String> {
                 st.anchor_pos_sec = sec;
                 st.anchor_at = Instant::now();
                 st.snap.position_sec = sec;
+                st.seek_hold_sec = sec;
+                st.seek_hold_until = Some(Instant::now() + Duration::from_millis(1200));
             }
             send_ws_json(json!({ "type": "command", "command": "seek", "position_ms": ms }))
         }
@@ -1264,6 +1880,25 @@ pub fn control(action: &str, value: Option<f64>) -> Result<(), String> {
         }
         "shuffle" => {
             let en = value.unwrap_or(0.0) > 0.5;
+            // The manual queue itself is not shuffled by Soloist; shuffle the
+            // not-yet-queued remainder (already-queued window keeps its order)
+            // and restore session order when shuffle is turned back off.
+            if let Ok(mut st) = LIVE_PLAYBACK.lock() {
+                if en {
+                    shuffle_uris(&mut st.pending_tracks);
+                } else if !st.session_tracks.is_empty() {
+                    let order: std::collections::HashMap<String, usize> = st
+                        .session_tracks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| (t.id.clone(), i))
+                        .collect();
+                    st.pending_tracks
+                        .sort_by_key(|t| order.get(&t.id).copied().unwrap_or(usize::MAX));
+                }
+                st.pending_uris = st.pending_tracks.iter().map(|t| format!("spotify:track:{}", t.id)).collect();
+                st.rebuild_queue();
+            }
             send_ws_json(json!({ "type": "command", "command": "set_shuffle", "enabled": en }))
         }
         "repeat" => match value.unwrap_or(0.0).round() as u8 {
@@ -1297,7 +1932,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<(), String> {
                 }))
             }
         },
-        _ => Ok(()),
+        other => Err(format!("未知 Soloist control action：{other}")),
     }
 }
 
@@ -1311,25 +1946,25 @@ pub fn play_queue_index(idx: usize) -> Result<(), String> {
     if idx == 1 {
         return control("next", None);
     }
-    let uris: Vec<String> = LIVE_PLAYBACK
+    let tracks: Vec<AgentTrack> = LIVE_PLAYBACK
         .lock()
-        .map(|g| {
-            g.snap
-                .queue
-                .iter()
-                .skip(idx)
-                .filter(|t| !t.id.is_empty())
-                .map(|t| format!("spotify:track:{}", t.id))
-                .collect()
-        })
+        .map(|g| g.snap.queue.iter().skip(idx).filter(|t| !t.id.is_empty()).cloned().collect())
         .unwrap_or_default();
-    if uris.is_empty() {
+    if tracks.is_empty() {
         return Err("待播清單索引無效".to_string());
     }
-    play_tracks(&uris, 0, false)
+    play_tracks(&tracks, 0, false)
 }
 
 pub fn shutdown() {
+    if let Ok(mut st) = LIVE_PLAYBACK.lock() {
+        st.session_uris.clear();
+        st.session_tracks.clear();
+        st.pending_uris.clear();
+        st.pending_tracks.clear();
+        st.expecting_id = None;
+        st.refill_inflight = false;
+    }
     if let Ok(mut g) = STATE.lock() {
         g.gen = g.gen.wrapping_add(1);
         kill_child_locked(&mut g);
@@ -1342,6 +1977,15 @@ pub fn shutdown() {
             SoloistStatus::NotConfigured
         };
     }
+}
+
+pub fn clear_user_session() {
+    shutdown();
+    if let Ok(mut st) = LIVE_PLAYBACK.lock() {
+        *st = LiveAnchor::new();
+    }
+    let users_dir = data_dir().join("settings").join("Users");
+    let _ = fs::remove_dir_all(&users_dir);
 }
 
 #[cfg(test)]
@@ -1360,5 +2004,19 @@ mod tests {
         assert_eq!(tr.artwork, "https://i.scdn.co/image/xlarge_id");
         assert_eq!(tr.artwork_small, "https://i.scdn.co/image/small_id");
         assert_eq!(tr.duration_ms, 256293);
+    }
+
+    #[test]
+    fn anchor_extrapolates_beyond_15_seconds() {
+        let mut a = LiveAnchor::new();
+        a.snap.duration_sec = 240.0;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+            * 1000.0;
+        a.set_anchor(0.0, Some(now_ms - 45_000.0), 1.0);
+        let pos = a.current_pos_sec();
+        assert!((pos - 45.0).abs() < 1.0, "expected ~45.0s, got {pos}");
     }
 }

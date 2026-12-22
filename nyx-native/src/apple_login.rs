@@ -11,7 +11,7 @@ use std::mem::size_of;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Once;
+use std::sync::{Arc, Mutex, Once};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2_2,
@@ -20,6 +20,7 @@ use webview2_com::{
     take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, GetCookiesCompletedHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
     WebMessageReceivedEventHandler,
 };
 use windows::core::{w, HSTRING, Interface, PCWSTR, PWSTR};
@@ -54,6 +55,7 @@ pub struct AppleLoginPayload {
 
 const LOGIN_CAPTURE_JS: &str = r#"(function () {
   if (window.top !== window.self) return;
+  if (location.protocol !== "https:" || location.hostname !== "music.apple.com") return;
   if (window.__NYX_AM_LOGIN_WATCH__) return;
   window.__NYX_AM_LOGIN_WATCH__ = true;
 
@@ -98,6 +100,46 @@ struct LoginWinState {
     captured: Option<Result<AppleLoginPayload, String>>,
     clear_cookies: bool,
     poll_busy: bool,
+    // Set once a navigation to music.apple.com has completed; cookie polling
+    // must not run before that, or it can capture a previous account's
+    // residual media-user-token from the persistent WebView2 profile.
+    navigated_to_music: bool,
+}
+
+/// Extract the host from an https URL, rejecting userinfo/port tricks.
+fn https_host(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') || authority.contains(':') {
+        return None;
+    }
+    let host = authority.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || !host.contains('.') {
+        return None;
+    }
+    Some(host)
+}
+
+/// Only Apple-owned domains may be navigated to during login
+/// (music.apple.com, idmsa.apple.com, appleid.apple.com, auth.apple.com, ...).
+fn is_allowed_apple_url(url: &str) -> bool {
+    if url == "about:blank" {
+        return true;
+    }
+    match https_host(url) {
+        Some(h) => {
+            h == "apple.com"
+                || h.ends_with(".apple.com")
+                || h == "icloud.com"
+                || h.ends_with(".icloud.com")
+        }
+        None => false,
+    }
+}
+
+/// Token postMessages are only accepted from the MusicKit page itself.
+fn is_music_apple_url(url: &str) -> bool {
+    https_host(url).as_deref() == Some("music.apple.com")
 }
 
 fn webview_user_data_dir() -> PathBuf {
@@ -120,17 +162,34 @@ where
     F: FnOnce(Result<AppleLoginPayload, String>) + Send + 'static,
 {
     if LOGIN_OPEN.swap(true, Ordering::SeqCst) {
+        // Never drop the callback silently: the caller would wait forever.
+        on_done(Err("Apple Music 登入視窗已開啟".to_string()));
         return;
     }
 
-    std::thread::Builder::new()
+    // Share the callback so a spawn failure can still report through it
+    // (and reset LOGIN_OPEN) instead of leaving login permanently stuck.
+    let on_done = Arc::new(Mutex::new(Some(on_done)));
+    let cb_thread = Arc::clone(&on_done);
+    let spawn_res = std::thread::Builder::new()
         .name("nyx-am-login".to_string())
         .spawn(move || {
             let result = run_login_window_sta(clear_cookies);
             LOGIN_OPEN.store(false, Ordering::SeqCst);
-            on_done(result);
-        })
-        .ok();
+            if let Ok(mut g) = cb_thread.lock() {
+                if let Some(cb) = g.take() {
+                    cb(result);
+                }
+            }
+        });
+    if let Err(e) = spawn_res {
+        LOGIN_OPEN.store(false, Ordering::SeqCst);
+        if let Ok(mut g) = on_done.lock() {
+            if let Some(cb) = g.take() {
+                cb(Err(format!("無法啟動 Apple Music 登入執行緒: {e}")));
+            }
+        }
+    }
 }
 
 unsafe extern "system" fn login_wnd_proc(
@@ -193,7 +252,7 @@ fn poll_cookies_once(state: Rc<RefCell<LoginWinState>>) {
         let Ok(mut g) = state.try_borrow_mut() else {
             return;
         };
-        if g.captured.is_some() || g.poll_busy {
+        if g.captured.is_some() || g.poll_busy || !g.navigated_to_music {
             return;
         }
         let Some(wv) = g.webview.clone() else {
@@ -366,6 +425,7 @@ fn run_login_window_inner(clear_cookies: bool) -> Result<AppleLoginPayload, Stri
         captured: None,
         clear_cookies,
         poll_busy: false,
+        navigated_to_music: false,
     }));
     let raw_state = Rc::into_raw(Rc::clone(&state));
     unsafe {
@@ -389,6 +449,15 @@ fn run_login_window_inner(clear_cookies: bool) -> Result<AppleLoginPayload, Stri
                 return Ok(());
             }
             let Some(env) = env_opt else {
+                if let Ok(mut g) = st_env.try_borrow_mut() {
+                    if g.captured.is_none() {
+                        g.captured = Some(Err("WebView2 環境建立失敗（無環境物件）".to_string()));
+                    }
+                    let hw = g.hwnd;
+                    unsafe {
+                        let _ = PostMessageW(Some(hw), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
                 return Ok(());
             };
             let st_ctrl = Rc::clone(&st_env);
@@ -405,9 +474,28 @@ fn run_login_window_inner(clear_cookies: bool) -> Result<AppleLoginPayload, Stri
                         return Ok(());
                     }
                     let Some(ctrl) = ctrl_opt else {
+                        if let Ok(mut g) = st_ctrl.try_borrow_mut() {
+                            if g.captured.is_none() {
+                                g.captured =
+                                    Some(Err("WebView2 控制器建立失敗（無控制器物件）".to_string()));
+                            }
+                            let hw = g.hwnd;
+                            unsafe {
+                                let _ = PostMessageW(Some(hw), WM_CLOSE, WPARAM(0), LPARAM(0));
+                            }
+                        }
                         return Ok(());
                     };
                     let Ok(wv) = (unsafe { ctrl.CoreWebView2() }) else {
+                        if let Ok(mut g) = st_ctrl.try_borrow_mut() {
+                            if g.captured.is_none() {
+                                g.captured = Some(Err("無法取得 WebView2 核心物件".to_string()));
+                            }
+                            let hw = g.hwnd;
+                            unsafe {
+                                let _ = PostMessageW(Some(hw), WM_CLOSE, WPARAM(0), LPARAM(0));
+                            }
+                        }
                         return Ok(());
                     };
                     let (hw, should_clear) = {
@@ -423,10 +511,29 @@ fn run_login_window_inner(clear_cookies: bool) -> Result<AppleLoginPayload, Stri
                         (g.hwnd, g.clear_cookies)
                     };
 
-                    if should_clear {
-                        if let Ok(wv2) = wv.cast::<ICoreWebView2_2>() {
-                            if let Ok(cm) = unsafe { wv2.CookieManager() } {
+                    // Always drop any residual media-user-token from a previous
+                    // account in the persistent profile before navigating, so
+                    // polling/JS can only capture a token issued by this login.
+                    // (Other Apple ID session cookies are kept unless the caller
+                    // asked to clear everything, so re-login stays one click.)
+                    if let Ok(wv2) = wv.cast::<ICoreWebView2_2>() {
+                        if let Ok(cm) = unsafe { wv2.CookieManager() } {
+                            if should_clear {
                                 let _ = unsafe { cm.DeleteAllCookies() };
+                            } else {
+                                let _ = unsafe {
+                                    cm.DeleteCookies(
+                                        w!("media-user-token"),
+                                        w!("https://music.apple.com"),
+                                    )
+                                };
+                                let _ = unsafe {
+                                    cm.DeleteCookiesWithDomainAndPath(
+                                        w!("media-user-token"),
+                                        w!(".apple.com"),
+                                        w!("/"),
+                                    )
+                                };
                             }
                         }
                     }
@@ -438,6 +545,19 @@ fn run_login_window_inner(clear_cookies: bool) -> Result<AppleLoginPayload, Stri
                             let Some(args) = args_opt else {
                                 return Ok(());
                             };
+                            // Bind the message to its origin: only the
+                            // music.apple.com top page may deliver a token.
+                            // Any other page/iframe (even another Apple
+                            // subdomain) is ignored.
+                            let mut src_pw = PWSTR::null();
+                            if unsafe { args.Source(&mut src_pw) }.is_ok() {
+                                let src = take_pwstr(src_pw);
+                                if !is_music_apple_url(&src) {
+                                    return Ok(());
+                                }
+                            } else {
+                                return Ok(());
+                            }
                             let mut pw = PWSTR::null();
                             if unsafe { args.TryGetWebMessageAsString(&mut pw) }.is_ok() {
                                 let raw = take_pwstr(pw);
@@ -488,6 +608,54 @@ fn run_login_window_inner(clear_cookies: bool) -> Result<AppleLoginPayload, Stri
                     let mut token = 0i64;
                     let _ = unsafe { wv.add_WebMessageReceived(&msg_handler, &mut token) };
 
+                    // Navigation whitelist: the login window may only visit
+                    // Apple-owned domains; anything else is cancelled so a
+                    // stray link/redirect cannot phish credentials or inject
+                    // a token postMessage from a foreign origin.
+                    let nav_handler = NavigationStartingEventHandler::create(Box::new(
+                        move |_wv, args_opt| {
+                            let Some(args) = args_opt else {
+                                return Ok(());
+                            };
+                            let mut uri_pw = PWSTR::null();
+                            let allowed = if unsafe { args.Uri(&mut uri_pw) }.is_ok() {
+                                is_allowed_apple_url(&take_pwstr(uri_pw))
+                            } else {
+                                false
+                            };
+                            if !allowed {
+                                let _ = unsafe { args.SetCancel(true) };
+                            }
+                            Ok(())
+                        },
+                    ));
+                    let mut nav_token = 0i64;
+                    let _ = unsafe { wv.add_NavigationStarting(&nav_handler, &mut nav_token) };
+
+                    // Cookie polling starts only after music.apple.com has
+                    // actually loaded (see poll_cookies_once guard).
+                    let st_nav = Rc::clone(&st_ctrl);
+                    let nav_done_handler = NavigationCompletedEventHandler::create(Box::new(
+                        move |wv_opt, _args_opt| {
+                            if let Some(wv_done) = wv_opt {
+                                let mut src_pw = PWSTR::null();
+                                if unsafe { wv_done.Source(&mut src_pw) }.is_ok() {
+                                    let src = take_pwstr(src_pw);
+                                    if is_music_apple_url(&src) {
+                                        if let Ok(mut g) = st_nav.try_borrow_mut() {
+                                            g.navigated_to_music = true;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(())
+                        },
+                    ));
+                    let mut nav_done_token = 0i64;
+                    let _ = unsafe {
+                        wv.add_NavigationCompleted(&nav_done_handler, &mut nav_done_token)
+                    };
+
                     let js_h = HSTRING::from(LOGIN_CAPTURE_JS);
                     let js_done =
                         AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
@@ -500,11 +668,31 @@ fn run_login_window_inner(clear_cookies: bool) -> Result<AppleLoginPayload, Stri
                         let _ = SetTimer(Some(hw), TIMER_COOKIE_POLL, 900, None);
                     }
 
-                    let _ = unsafe { wv.Navigate(w!("https://music.apple.com/tw/home")) };
+                    if let Err(e) = unsafe { wv.Navigate(w!("https://music.apple.com/tw/home")) } {
+                        if let Ok(mut g) = st_ctrl.try_borrow_mut() {
+                            if g.captured.is_none() {
+                                g.captured = Some(Err(format!("導向 Apple Music 登入頁失敗: {e}")));
+                            }
+                            let hw2 = g.hwnd;
+                            unsafe {
+                                let _ = PostMessageW(Some(hw2), WM_CLOSE, WPARAM(0), LPARAM(0));
+                            }
+                        }
+                    }
                     Ok(())
                 },
             ));
-            let _ = unsafe { env.CreateCoreWebView2Controller(hwnd, &ctrl_handler) };
+            if let Err(e) = unsafe { env.CreateCoreWebView2Controller(hwnd, &ctrl_handler) } {
+                if let Ok(mut g) = st_env.try_borrow_mut() {
+                    if g.captured.is_none() {
+                        g.captured = Some(Err(format!("建立 WebView2 控制器失敗: {e}")));
+                    }
+                    let hw = g.hwnd;
+                    unsafe {
+                        let _ = PostMessageW(Some(hw), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
             Ok(())
         },
     ));

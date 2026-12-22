@@ -45,8 +45,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT,
-    POINT, RECT, WPARAM,
+    CloseHandle, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HGLOBAL, HWND, LPARAM,
+    LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
@@ -60,14 +60,18 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
-    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SPACE,
+    VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
+    VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -76,19 +80,69 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
     GetWindowLongPtrW, GetWindowRect, HICON, IsIconic, IsWindowVisible, IsZoomed, LoadCursorW,
     LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow,
     TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW,
     IDC_HAND, IDC_IBEAM, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_ALLINPUT,
-    SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    MINMAXINFO, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+    SW_RESTORE, SW_SHOW,
     WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
+const WM_IME_COMPOSITION: u32 = 0x010F;
+
+// The windows crate build does not enable Win32_UI_Input_Ime, so declare
+// the four imm32 entry points directly instead of touching Cargo.toml.
+// Signatures per Win32 docs: HIMC is an opaque handle, the FORM structs
+// are plain C structs, all coordinates are client-area physical pixels.
+#[repr(C)]
+struct CompositionForm {
+    dw_style: u32,
+    pt_current_pos: POINT,
+    rc_area: RECT,
+}
+
+#[repr(C)]
+struct CandidateForm {
+    dw_index: u32,
+    dw_style: u32,
+    pt_current_pos: POINT,
+    rc_area: RECT,
+}
+
+#[link(name = "imm32")]
+extern "system" {
+    fn ImmGetContext(hwnd: HWND) -> *mut core::ffi::c_void;
+    fn ImmReleaseContext(hwnd: HWND, himc: *mut core::ffi::c_void) -> i32;
+    fn ImmSetCompositionWindow(himc: *mut core::ffi::c_void, form: *const CompositionForm) -> i32;
+    fn ImmSetCandidateWindow(himc: *mut core::ffi::c_void, form: *const CandidateForm) -> i32;
+    fn ImmGetVirtualKey(hwnd: HWND) -> u32;
+    fn ImmAssociateContext(hwnd: HWND, himc: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+}
+
+const CFS_POINT: u32 = 0x0002;
+const CFS_CANDIDATEPOS: u32 = 0x0040;
+
+/// Byte index in `s` corresponding to UTF-16 code-unit index `idx`
+/// (selection anchor/caret are UTF-16 indices, matching DirectWrite).
+fn utf16_idx_to_byte(s: &str, idx: usize) -> usize {
+    let mut units = 0usize;
+    for (byte, ch) in s.char_indices() {
+        if units >= idx {
+            return byte;
+        }
+        units += ch.len_utf16();
+    }
+    s.len()
+}
 const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_NYX_ACTIVATE: u32 = WM_APP + 2;
 const TRAY_ICON_ID: u32 = 1;
@@ -99,6 +153,9 @@ const TRAY_CMD_PREV: usize = 1004;
 const TRAY_CMD_QUIT: usize = 1005;
 
 const CF_UNICODETEXT: u32 = 13;
+// Registered "TaskbarCreated" broadcast: Explorer restart wipes tray icons,
+// this message tells us to re-add ours. 0 = not registered yet.
+static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn add_tray_icon(hwnd: HWND, icon: HICON) {
     let mut nid = NOTIFYICONDATAW {
@@ -160,8 +217,11 @@ fn read_clipboard_text(hwnd: HWND) -> Option<String> {
             if ptr.is_null() {
                 return None;
             }
+            // Bound the scan by the actual allocation size: clipboard data
+            // from another app is not guaranteed to be NUL-terminated.
+            let max_units = (GlobalSize(HGLOBAL(h.0 as _)) / size_of::<u16>()).min(4096);
             let mut len = 0usize;
-            while *ptr.add(len) != 0 && len < 4096 {
+            while len < max_units && *ptr.add(len) != 0 {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(ptr, len);
@@ -185,14 +245,21 @@ pub(crate) fn write_clipboard_text(hwnd: HWND, text: &str) -> bool {
         if OpenClipboard(Some(hwnd)).is_err() {
             return false;
         }
-        let _ = EmptyClipboard();
+        // Allocate and fill first; only empty the clipboard once the new
+        // data is ready, so a failure does not destroy the user's copy.
         let ok = if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
             let dst = GlobalLock(hmem) as *mut u16;
             if !dst.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
                 let _ = GlobalUnlock(hmem);
-                SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_ok()
+                let _ = EmptyClipboard();
+                let placed = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_ok();
+                if !placed {
+                    let _ = GlobalFree(Some(hmem));
+                }
+                placed
             } else {
+                let _ = GlobalFree(Some(hmem));
                 false
             }
         } else {
@@ -226,9 +293,52 @@ struct WindowCtx {
     tracking_leave: bool,
     force_quit: bool,
     should_quit: bool,
+    tray_icon: Option<HICON>,
+    drag_finishing: bool,
+    occluded_until: Option<Instant>,
+    /// High surrogate from the previous WM_CHAR, awaiting its low half
+    /// (astral-plane characters arrive as two WM_CHAR messages).
+    pending_high_surrogate: Option<u16>,
+    ime_disabled: bool,
+    saved_himc: usize,
 }
 
 impl WindowCtx {
+    fn active_input_str(&self) -> Option<&str> {
+        match self.state.focused_input {
+            InputField::None => None,
+            InputField::Search => Some(&self.state.search_query),
+            InputField::DisplayName => Some(&self.state.display_name_input),
+            InputField::AvatarUrl => Some(&self.state.avatar_url_input),
+            InputField::NewPlaylistName => Some(&self.state.new_playlist_input),
+            InputField::SpotifyClientId => Some(&self.state.spotify_client_id_input),
+            InputField::AppleToken => Some(&self.state.apple_token_input),
+        }
+    }
+
+    /// Consume the current input selection for an edit operation.
+    /// Returns the byte range in the focused input's buffer that the
+    /// edit should replace/delete, or None for a plain caret edit.
+    /// A drag-selection only counts if its snapshot text still matches
+    /// the buffer exactly; a stale selection (e.g. selected lyric text)
+    /// is cleared but never deletes buffer content.
+    fn consume_input_selection(&mut self) -> Option<(usize, usize)> {
+        let all = self.state.input_all_selected;
+        let sel = self.state.text_selection.take();
+        self.state.input_all_selected = false;
+        let buf = self.active_input_str()?;
+        if all {
+            return Some((0, buf.len()));
+        }
+        let sel = sel?;
+        if sel.anchor == sel.caret || sel.text != buf {
+            return None;
+        }
+        let lo = sel.anchor.min(sel.caret);
+        let hi = sel.anchor.max(sel.caret);
+        Some((utf16_idx_to_byte(buf, lo), utf16_idx_to_byte(buf, hi)))
+    }
+
     fn active_input_mut(&mut self) -> Option<&mut String> {
         match self.state.focused_input {
             InputField::None => None,
@@ -252,6 +362,117 @@ fn signed_y(lparam: LPARAM) -> i32 {
     ((lparam.0 >> 16) & 0xffff) as i16 as i32
 }
 
+/// Position the IME composition/candidate windows at the focused
+/// input's caret. Without this the candidate window appears at the
+/// window's top-left corner instead of next to the search box.
+/// Caret x is estimated from the buffer text width (editing appends at
+/// the end); there is no public text-measure API on GpuEngine, so this
+/// is an approximation clamped inside the input rect.
+fn position_ime_at_caret(ctx: &WindowCtx) {
+    let buf = match ctx.active_input_str() {
+        Some(b) => b,
+        None => return,
+    };
+    let inputs: Vec<_> = ctx
+        .last_frame
+        .selectables
+        .iter()
+        .filter(|s| s.is_input)
+        .collect();
+    let target = inputs
+        .iter()
+        .find(|s| s.text == buf)
+        .or_else(|| inputs.first());
+    let target = match target {
+        Some(t) => *t,
+        None => return,
+    };
+    let est_w: f32 = buf
+        .chars()
+        .map(|c| {
+            if (c as u32) > 0x2E7F {
+                target.size_px
+            } else {
+                target.size_px * 0.55
+            }
+        })
+        .sum();
+    let caret_x = (target.rect.x + est_w).clamp(target.rect.x, (target.rect.right() - 2.0).max(target.rect.x));
+    let px = |v: f32| (v * ctx.dpr).round() as i32;
+    let area = RECT {
+        left: px(target.rect.x),
+        top: px(target.rect.y),
+        right: px(target.rect.right()),
+        bottom: px(target.rect.bottom()),
+    };
+    unsafe {
+        let himc = ImmGetContext(ctx.hwnd);
+        if himc.is_null() {
+            return;
+        }
+        let comp = CompositionForm {
+            dw_style: CFS_POINT,
+            pt_current_pos: POINT {
+                x: px(caret_x),
+                y: px(target.rect.y),
+            },
+            rc_area: area,
+        };
+        let _ = ImmSetCompositionWindow(himc, &comp);
+        let cand = CandidateForm {
+            dw_index: 0,
+            dw_style: CFS_CANDIDATEPOS,
+            pt_current_pos: POINT {
+                x: px(caret_x),
+                y: px(target.rect.bottom()),
+            },
+            rc_area: area,
+        };
+        let _ = ImmSetCandidateWindow(himc, &cand);
+        let _ = ImmReleaseContext(ctx.hwnd, himc);
+    }
+}
+
+/// Resize (if pending) and render one frame immediately. Used from WM_SIZE /
+/// WM_PAINT so drag-resize modal loops don't freeze on a stretched frame.
+fn render_now(ctx: &mut WindowCtx) {
+    // IME only while a text input is focused; otherwise Zhuyin eats
+    // Space/S/R as composition keys and shortcuts never fire.
+    let want_ime = ctx.state.focused_input != InputField::None;
+    if want_ime && ctx.ime_disabled {
+        unsafe { ImmAssociateContext(ctx.hwnd, ctx.saved_himc as *mut core::ffi::c_void) };
+        ctx.ime_disabled = false;
+    } else if !want_ime && !ctx.ime_disabled {
+        let prev = unsafe { ImmAssociateContext(ctx.hwnd, core::ptr::null_mut()) };
+        ctx.saved_himc = prev as usize;
+        ctx.ime_disabled = true;
+    }
+    if let Some((rw, rh)) = ctx.pending_resize.take() {
+        if ctx.gpu.resize(rw, rh, ctx.dpr).is_err() {
+            ctx.pending_resize = Some((rw, rh));
+        }
+    }
+    ctx.gpu.wait_frame_latency();
+    let is_max = unsafe { IsZoomed(ctx.hwnd).as_bool() };
+    ctx.last_frame = ui::render_frame(&mut ctx.gpu, &mut ctx.state, is_max);
+    let (_, _, device_lost, occluded) = ctx.gpu.present(true);
+    if occluded {
+        ctx.occluded_until = Some(Instant::now() + Duration::from_millis(250));
+    }
+    if device_lost {
+        let mut cr = RECT::default();
+        unsafe {
+            let _ = GetClientRect(ctx.hwnd, &mut cr);
+        }
+        let rw = (cr.right - cr.left).max(1) as u32;
+        let rh = (cr.bottom - cr.top).max(1) as u32;
+        if let Ok(rebuilt) = GpuEngine::new(ctx.hwnd, rw, rh, ctx.dpr) {
+            ctx.gpu = rebuilt;
+        }
+    }
+    ctx.dirty = false;
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -264,6 +485,15 @@ unsafe extern "system" fn wnd_proc(
     }
     let ctx = &mut *ptr;
 
+    // Explorer restarted: re-add the tray icon it wiped.
+    let taskbar_msg = TASKBAR_CREATED_MSG.load(std::sync::atomic::Ordering::Relaxed);
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        if let Some(ic) = ctx.tray_icon {
+            add_tray_icon(hwnd, ic);
+        }
+        return LRESULT(0);
+    }
+
     match msg {
         WM_ERASEBKGND => LRESULT(1),
 
@@ -272,7 +502,13 @@ unsafe extern "system" fn wnd_proc(
             let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
             let _ = windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
             let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
-            ctx.dirty = true;
+            // During drag move/resize modal loops the main loop never runs;
+            // render here so content doesn't stretch/freeze until release.
+            if ctx.pending_resize.is_some() {
+                render_now(ctx);
+            } else {
+                ctx.dirty = true;
+            }
             LRESULT(0)
         }
 
@@ -367,13 +603,22 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
 
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            mmi.ptMinTrackSize.x = (960.0 * ctx.dpr).round() as i32;
+            mmi.ptMinTrackSize.y = (660.0 * ctx.dpr).round() as i32;
+            LRESULT(0)
+        }
+
         WM_SIZE => {
             if wparam.0 as u32 != SIZE_MINIMIZED {
                 let w = (lparam.0 & 0xffff) as u32;
                 let h = ((lparam.0 >> 16) & 0xffff) as u32;
-                if w > 0 && h > 0 {
+                if w > 0 && h > 0 && (w != ctx.gpu.width_px || h != ctx.gpu.height_px) {
                     ctx.pending_resize = Some((w, h));
-                    ctx.dirty = true;
+                    // Immediate resize+render: modal drag loop starves the
+                    // main loop, so waiting would stretch the old frame.
+                    render_now(ctx);
                 }
             }
             LRESULT(0)
@@ -418,6 +663,9 @@ unsafe extern "system" fn wnd_proc(
             }
             let x = signed_x(lparam) as f32 / ctx.dpr;
             let y = signed_y(lparam) as f32 / ctx.dpr;
+            let moved = (x - ctx.state.mouse_x).abs() > 0.01
+                || (y - ctx.state.mouse_y).abs() > 0.01;
+            let prev_hover = (ctx.hover_hand, ctx.hover_ibeam);
             ctx.state.mouse_x = x;
             ctx.state.mouse_y = y;
 
@@ -473,7 +721,12 @@ unsafe extern "system" fn wnd_proc(
                     ctx.hover_ibeam = false;
                 }
             }
-            ctx.dirty = true;
+            // Only redraw when something visual can change: actual movement
+            // (hover states are position-derived) or a cursor-state flip.
+            // High-Hz mice otherwise force a full repaint per event.
+            if moved || prev_hover != (ctx.hover_hand, ctx.hover_ibeam) {
+                ctx.dirty = true;
+            }
             LRESULT(0)
         }
 
@@ -614,9 +867,13 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
-            if ctx.state.drag_target != DragTarget::None {
+            if ctx.state.drag_target != DragTarget::None && !ctx.drag_finishing {
+                // ReleaseCapture synchronously sends WM_CAPTURECHANGED back
+                // into this proc; guard so finish_drag can't run twice.
+                ctx.drag_finishing = true;
                 let _ = ReleaseCapture();
                 ctx.state.finish_drag();
+                ctx.drag_finishing = false;
             }
             if let Some(pend) = ctx.pending_sel.take() {
                 let _ = ReleaseCapture();
@@ -645,8 +902,19 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEWHEEL => {
             let raw_delta = ((wparam.0 >> 16) & 0xffff) as i16 as f32;
             let step = -(raw_delta / 120.0) * 108.0;
-            let x = ctx.state.mouse_x;
-            let y = ctx.state.mouse_y;
+            // WM_MOUSEWHEEL lParam is in screen coordinates. Use it
+            // instead of the last WM_MOUSEMOVE position, which is stale
+            // when the wheel is used without moving (or after the
+            // window itself moved under a stationary cursor).
+            let mut pt = POINT {
+                x: signed_x(lparam),
+                y: signed_y(lparam),
+            };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let x = pt.x as f32 / ctx.dpr;
+            let y = pt.y as f32 / ctx.dpr;
+            ctx.state.mouse_x = x;
+            ctx.state.mouse_y = y;
 
             let in_overlay = ctx.state.imm_anim > 0.5 || ctx.state.cinema_anim > 0.5;
             if in_overlay && ctx.last_frame.lyrics_rect.contains(x, y) {
@@ -677,21 +945,52 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
 
+        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION => {
+            // Anchor composition/candidate windows at the caret, then
+            // let the default proc drive the IME (it generates the
+            // WM_CHAR result string on commit).
+            position_ime_at_caret(ctx);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
         WM_CHAR => {
-            if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                if !ch.is_control() {
-                    let clear_first = ctx.state.input_all_selected;
-                    if clear_first {
-                        ctx.state.input_all_selected = false;
-                        ctx.state.text_selection = None;
-                    }
+            // WM_CHAR carries one UTF-16 code unit: astral-plane
+            // characters (rare CJK, emoji) arrive as a surrogate pair
+            // across two messages and used to be dropped entirely
+            // because char::from_u32 rejects surrogates.
+            let unit = wparam.0 as u32;
+            let ch_opt = if (0xD800..0xDC00).contains(&unit) {
+                ctx.pending_high_surrogate = Some(unit as u16);
+                None
+            } else if (0xDC00..0xE000).contains(&unit) {
+                match ctx.pending_high_surrogate.take() {
+                    Some(hi) => char::decode_utf16([hi, unit as u16])
+                        .next()
+                        .and_then(|r| r.ok()),
+                    None => None,
+                }
+            } else {
+                ctx.pending_high_surrogate = None;
+                char::from_u32(unit)
+            };
+            if let Some(ch) = ch_opt {
+                if !ch.is_control() && ctx.state.focused_input != InputField::None {
+                    // Typing replaces the selected range (drag-select
+                    // or Ctrl+A), it does not append past it.
+                    let range = ctx.consume_input_selection();
                     if let Some(buf) = ctx.active_input_mut() {
-                        if clear_first {
-                            buf.clear();
-                        }
-                        if buf.len() < 4096 {
-                            buf.push(ch);
-                            ctx.dirty = true;
+                        match range {
+                            Some((lo, hi)) => {
+                                let mut tmp = [0u8; 4];
+                                buf.replace_range(lo..hi, ch.encode_utf8(&mut tmp));
+                                ctx.dirty = true;
+                            }
+                            None => {
+                                if buf.len() < 4096 {
+                                    buf.push(ch);
+                                    ctx.dirty = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -700,7 +999,15 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_KEYDOWN => {
-            let vk = wparam.0 as u16;
+            // With a CJK IME active, keys arrive as VK_PROCESSKEY (0xE5);
+            // recover the real virtual key so shortcuts work outside
+            // text inputs (Space was being eaten by Zhuyin candidate UI).
+            let vk = if wparam.0 as u16 == 0x00E5 && ctx.state.focused_input == InputField::None {
+                let real = unsafe { ImmGetVirtualKey(hwnd) } as u16;
+                if real != 0 { real } else { wparam.0 as u16 }
+            } else {
+                wparam.0 as u16
+            };
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
 
             // Global Ctrl+C copies highlighted text anywhere (Track/Detail/Artist/Immersive/Cinema/Inputs)!
@@ -754,12 +1061,11 @@ unsafe extern "system" fn wnd_proc(
                 if ctrl && vk == b'X' as u16 {
                     if let Some(sel_str) = ctx.state.selected_text_string() {
                         let _ = write_clipboard_text(hwnd, &sel_str);
-                        let all_sel = ctx.state.input_all_selected;
-                        ctx.state.input_all_selected = false;
-                        ctx.state.text_selection = None;
-                        if let Some(buf) = ctx.active_input_mut() {
-                            if all_sel || *buf == sel_str {
-                                buf.clear();
+                        if let Some((lo, hi)) = ctx.consume_input_selection() {
+                            if hi > lo {
+                                if let Some(buf) = ctx.active_input_mut() {
+                                    buf.drain(lo..hi);
+                                }
                             }
                         }
                         ctx.dirty = true;
@@ -767,17 +1073,20 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(0);
                 }
                 if vk == VK_BACK.0 {
-                    let clear_all = ctx.state.input_all_selected;
-                    ctx.state.input_all_selected = false;
-                    ctx.state.text_selection = None;
-                    if let Some(buf) = ctx.active_input_mut() {
-                        if clear_all {
-                            buf.clear();
-                        } else {
-                            buf.pop();
+                    ctx.pending_high_surrogate = None;
+                    match ctx.consume_input_selection() {
+                        Some((lo, hi)) if hi > lo => {
+                            if let Some(buf) = ctx.active_input_mut() {
+                                buf.drain(lo..hi);
+                            }
                         }
-                        ctx.dirty = true;
+                        _ => {
+                            if let Some(buf) = ctx.active_input_mut() {
+                                buf.pop();
+                            }
+                        }
                     }
+                    ctx.dirty = true;
                     return LRESULT(0);
                 }
                 if vk == VK_RETURN.0 {
@@ -802,14 +1111,12 @@ unsafe extern "system" fn wnd_proc(
                             .filter(|c| !c.is_control())
                             .take(4096)
                             .collect();
-                        let clear_all = ctx.state.input_all_selected;
-                        ctx.state.input_all_selected = false;
-                        ctx.state.text_selection = None;
+                        let range = ctx.consume_input_selection();
                         if let Some(buf) = ctx.active_input_mut() {
-                            if clear_all {
-                                buf.clear();
+                            match range {
+                                Some((lo, hi)) => buf.replace_range(lo..hi, &clean),
+                                None => buf.push_str(&clean),
                             }
-                            buf.push_str(&clean);
                             ctx.dirty = true;
                         }
                     }
@@ -824,11 +1131,85 @@ unsafe extern "system" fn wnd_proc(
                     }
                     return LRESULT(0);
                 }
-            } else if vk == VK_SPACE.0 {
-                ctx.state.send_control("toggle", None);
-                ctx.dirty = true;
-                return LRESULT(0);
+            } else {
+                // Playback shortcuts (no text input focused).
+                let repeat = (lparam.0 >> 30) & 1 != 0;
+                let handled = match vk {
+                    v if v == VK_SPACE.0 || v == VK_MEDIA_PLAY_PAUSE.0 => {
+                        if !repeat { ctx.state.send_control("toggle", None); }
+                        true
+                    }
+                    v if v == VK_MEDIA_NEXT_TRACK.0 || (ctrl && v == VK_RIGHT.0) => {
+                        if !repeat { ctx.state.send_control("next", None); }
+                        true
+                    }
+                    v if v == VK_MEDIA_PREV_TRACK.0 || (ctrl && v == VK_LEFT.0) => {
+                        if !repeat { ctx.state.send_control("prev", None); }
+                        true
+                    }
+                    v if v == VK_MEDIA_STOP.0 => {
+                        if !repeat { ctx.state.send_control("pause", None); }
+                        true
+                    }
+                    v if v == VK_LEFT.0 => {
+                        let pos = (ctx.state.smooth_position_sec() - 5.0).max(0.0);
+                        ctx.state.send_control("seek", Some(pos));
+                        true
+                    }
+                    v if v == VK_RIGHT.0 => {
+                        let pos = ctx.state.smooth_position_sec() + 5.0;
+                        ctx.state.send_control("seek", Some(pos));
+                        true
+                    }
+                    v if v == VK_UP.0 => {
+                        let vol = (ctx.state.snap.volume + 0.05).min(1.0);
+                        ctx.state.snap.volume = vol;
+                        ctx.state.send_control("volume", Some(vol));
+                        true
+                    }
+                    v if v == VK_DOWN.0 => {
+                        let vol = (ctx.state.snap.volume - 0.05).max(0.0);
+                        ctx.state.snap.volume = vol;
+                        ctx.state.send_control("volume", Some(vol));
+                        true
+                    }
+                    v if ctrl && v == b'F' as u16 => {
+                        ctx.state.focused_input = InputField::Search;
+                        true
+                    }
+                    v if ctrl && v == b'L' as u16 => {
+                        if !repeat {
+                            let open = !ctx.state.immersive_open;
+                            ctx.state.set_immersive(open);
+                        }
+                        true
+                    }
+                    v if !ctrl && v == b'S' as u16 => {
+                        if !repeat {
+                            let next = if ctx.state.snap.shuffle_mode > 0 { 0.0 } else { 1.0 };
+                            ctx.state.send_control("shuffle", Some(next));
+                        }
+                        true
+                    }
+                    v if !ctrl && v == b'R' as u16 => {
+                        if !repeat {
+                            let next = ((ctx.state.snap.repeat_mode + 1) % 3) as f64;
+                            ctx.state.send_control("repeat", Some(next));
+                        }
+                        true
+                    }
+                    v if !ctrl && v == b'M' as u16 => {
+                        if !repeat { ctx.state.toggle_mute(); }
+                        true
+                    }
+                    _ => false,
+                };
+                if handled {
+                    ctx.dirty = true;
+                    return LRESULT(0);
+                }
             }
+
 
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -1095,6 +1476,10 @@ fn main() {
     };
     unsafe {
         RegisterClassExW(&wc);
+        let taskbar_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+        if taskbar_msg != 0 {
+            TASKBAR_CREATED_MSG.store(taskbar_msg, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     // Determine primary monitor work area for centered 1280x840 DIP launch
@@ -1107,8 +1492,16 @@ fn main() {
         let _ = GetMonitorInfoW(mon, &mut mi);
     }
     let work = mi.rcWork;
-    let init_w = 1280i32.min(work.right - work.left - 40).max(960);
-    let init_h = 840i32.min(work.bottom - work.top - 40).max(660);
+    // 1280x840 DIP scaled by system DPI (window may land on another monitor;
+    // WM_DPICHANGED corrects afterwards), clamped to the work area.
+    let sys_dpi = unsafe { GetDpiForSystem() };
+    let sys_dpr = if sys_dpi >= 48 { sys_dpi as f32 / 96.0 } else { 1.0 };
+    let init_w = ((1280.0 * sys_dpr).round() as i32)
+        .min(work.right - work.left - 40)
+        .max((960.0 * sys_dpr).round() as i32);
+    let init_h = ((840.0 * sys_dpr).round() as i32)
+        .min(work.bottom - work.top - 40)
+        .max((660.0 * sys_dpr).round() as i32);
     let init_x = work.left + ((work.right - work.left - init_w) / 2);
     let init_y = work.top + ((work.bottom - work.top - init_h) / 2);
 
@@ -1178,11 +1571,18 @@ fn main() {
         tracking_leave: false,
         force_quit: false,
         should_quit: false,
+        tray_icon: None,
+        drag_finishing: false,
+        occluded_until: None,
+        pending_high_surrogate: None,
+        ime_disabled: false,
+        saved_himc: 0,
     });
 
     if let Some(ic) = icon.or_else(|| unsafe {
         LoadIconW(None, windows::Win32::UI::WindowsAndMessaging::IDI_APPLICATION).ok()
     }) {
+        ctx.tray_icon = Some(ic);
         add_tray_icon(hwnd, ic);
     }
 
@@ -1195,7 +1595,7 @@ fn main() {
         let is_max = unsafe { IsZoomed(hwnd).as_bool() };
         let first_frame = ui::render_frame(&mut ctx.gpu, &mut ctx.state, is_max);
         ctx.last_frame = first_frame;
-        ctx.gpu.present(false);
+        let _ = ctx.gpu.present(false);
         ctx.dirty = false;
     }
 
@@ -1223,7 +1623,15 @@ fn main() {
         }
 
         if let Some((rw, rh)) = ctx.pending_resize.take() {
-            let _ = ctx.gpu.resize(rw, rh, ctx.dpr);
+            if ctx.gpu.resize(rw, rh, ctx.dpr).is_err() {
+                // Keep for retry next iteration (old size was restored in
+                // gpu::resize); brief wait below avoids a busy spin.
+                ctx.pending_resize = Some((rw, rh));
+                unsafe {
+                    let _ =
+                        MsgWaitForMultipleObjectsEx(None, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                }
+            }
             ctx.dirty = true;
         }
 
@@ -1237,7 +1645,11 @@ fn main() {
             }
             break;
         }
-        let hidden_or_min = unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
+        let occluded = ctx
+            .occluded_until
+            .is_some_and(|until| Instant::now() < until);
+        let hidden_or_min = occluded
+            || unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
         let animating = if hidden_or_min {
             false
         } else {
@@ -1246,12 +1658,30 @@ fn main() {
 
         if !hidden_or_min && (ctx.dirty || poll_dirty || animating) {
             ctx.dirty = false;
+            // Pace to the swap chain (max 1 queued frame) before rendering,
+            // for dirty frames too — not just animations.
+            ctx.gpu.wait_frame_latency();
             let is_max = unsafe { IsZoomed(hwnd).as_bool() };
             let t0 = Instant::now();
             let frame = ui::render_frame(&mut ctx.gpu, &mut ctx.state, is_max);
             ctx.last_frame = frame;
             let ui_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let (d2d_ms, pres_ms) = ctx.gpu.present(animating);
+            let (d2d_ms, pres_ms, device_lost, occluded) = ctx.gpu.present(true);
+            if occluded {
+                ctx.occluded_until = Some(Instant::now() + Duration::from_millis(250));
+            }
+            if device_lost {
+                let mut cr = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut cr);
+                }
+                let rw = (cr.right - cr.left).max(1) as u32;
+                let rh = (cr.bottom - cr.top).max(1) as u32;
+                if let Ok(rebuilt) = GpuEngine::new(hwnd, rw, rh, ctx.dpr) {
+                    ctx.gpu = rebuilt;
+                    ctx.dirty = true;
+                }
+            }
             fps_tracker.record(current_mode_label(&ctx.state), ui_ms, d2d_ms, pres_ms, 0.0);
         } else {
             // Truly idle or playing in background tray: block in OS kernel -> 0% GPU & ~0% CPU!

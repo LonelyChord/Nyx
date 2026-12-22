@@ -12,7 +12,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::time::Instant;
 use windows::core::{Interface, HSTRING, PCSTR, PCWSTR};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F,
     D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F,
@@ -65,10 +65,12 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT,
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2, DXGI_PRESENT,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows_numerics::{Matrix3x2, Vector2};
 
 const SHADERS_HLSL: &str = include_str!("shaders.hlsl");
@@ -274,6 +276,8 @@ pub struct GpuEngine {
     pub width_px: u32,
     pub height_px: u32,
     pub dpr: f32,
+    frame_latency_handle: Option<HANDLE>,
+    device_lost: bool,
     d2d_active: bool,
     clip_stack: Vec<RectF>,
 }
@@ -317,17 +321,27 @@ impl GpuEngine {
                 Quality: 0,
             },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 3,
+            BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-            Flags: 0,
+            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
         };
         let swap_chain = unsafe {
             dxgi_factory
                 .CreateSwapChainForComposition(&device, &sc_desc, None)
                 .map_err(|e| format!("CreateSwapChainForComposition failed: {e}"))?
         };
+        // Frame-latency waitable object: at most 1 queued frame, wait before
+        // rendering the next one instead of queueing ~3 stale frames.
+        let frame_latency_handle = swap_chain
+            .cast::<IDXGISwapChain2>()
+            .ok()
+            .and_then(|sc2| unsafe {
+                let _ = sc2.SetMaximumFrameLatency(1);
+                let h = sc2.GetFrameLatencyWaitableObject();
+                if h.is_invalid() { None } else { Some(h) }
+            });
 
         // DirectComposition binding
         let dcomp_device: IDCompositionDevice = unsafe {
@@ -668,6 +682,8 @@ impl GpuEngine {
             width_px: w,
             height_px: h,
             dpr,
+            frame_latency_handle,
+            device_lost: false,
             d2d_active: false,
             clip_stack: Vec::with_capacity(4),
         })
@@ -839,11 +855,44 @@ impl GpuEngine {
             create_gpu_target(&self.device, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM).map_err(|e| e.to_string())?;
         self.back_buffer = dummy_t.tex;
         self.back_rtv = dummy_t.rtv;
-        unsafe {
+        let resize_res = unsafe {
             self.ctx.Flush();
-            self.swap_chain
-                .ResizeBuffers(3, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())
-                .map_err(|e| format!("ResizeBuffers failed: {e}"))?;
+            self.swap_chain.ResizeBuffers(
+                2,
+                w,
+                h,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+            )
+        };
+        if let Err(e) = resize_res {
+            // Restore the old size instead of leaving 1x1 dummy targets bound
+            // (which rendered a permanent blank window). Caller may retry.
+            let (ow, oh) = (self.width_px, self.height_px);
+            let restored = unsafe {
+                self.swap_chain.ResizeBuffers(
+                    2,
+                    ow,
+                    oh,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                )
+            };
+            if restored.is_ok() {
+                if let Ok((bb, rtv, d2d_t)) =
+                    Self::bind_backbuffer(&self.device, &self.swap_chain, &self.dc, self.dpr)
+                {
+                    self.back_buffer = bb;
+                    self.back_rtv = rtv;
+                    self.d2d_target = d2d_t;
+                }
+            }
+            if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED
+                || e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET
+            {
+                self.device_lost = true;
+            }
+            return Err(format!("ResizeBuffers failed: {e}"));
         }
         let (bb, rtv, d2d_t) = Self::bind_backbuffer(&self.device, &self.swap_chain, &self.dc, dpr)?;
         self.back_buffer = bb;
@@ -910,7 +959,13 @@ impl GpuEngine {
                 for _ in 0..self.clip_stack.len() {
                     self.dc.PopAxisAlignedClip();
                 }
-                let _ = self.dc.EndDraw(None, None);
+                if let Err(e) = self.dc.EndDraw(None, None) {
+                    // D2DERR_RECREATE_TARGET (0x8899000C): device lost, ask
+                    // the caller to rebuild the whole engine.
+                    if e.code().0 == 0x8899000Cu32 as i32 {
+                        self.device_lost = true;
+                    }
+                }
             }
             self.d2d_active = false;
         }
@@ -2199,18 +2254,42 @@ impl GpuEngine {
         self.blurred_lyrics.clear();
     }
 
-    /// Presents the frame to DirectComposition (triple-buffered FLIP_SEQUENTIAL, 240Hz-ready).
+    /// Block until the swap chain is ready for another frame (max 1 queued).
+    /// Call before rendering; timeout guards against a wedged compositor.
+    pub fn wait_frame_latency(&self) {
+        if let Some(h) = self.frame_latency_handle {
+            unsafe {
+                let _ = WaitForSingleObject(h, 100);
+            }
+        }
+    }
+
+    /// Presents the frame to DirectComposition (double-buffered FLIP_SEQUENTIAL).
     /// Note: DirectComposition visual tree is committed at init & resize ONLY (zero per-frame DWM IPC!).
-    /// Returns `(end_d2d_ms, present_ms)` for telemetry.
-    pub fn present(&mut self, vsync: bool) -> (f64, f64) {
+    /// Returns `(end_d2d_ms, present_ms, device_lost, occluded)`.
+    pub fn present(&mut self, vsync: bool) -> (f64, f64, bool, bool) {
         let t0 = Instant::now();
         self.end_d2d();
         let d2d_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t1 = Instant::now();
-        unsafe {
-            let _ = self.swap_chain.Present(if vsync { 1 } else { 0 }, DXGI_PRESENT(0));
-        }
+        let hr = unsafe {
+            self.swap_chain.Present(if vsync { 1 } else { 0 }, DXGI_PRESENT(0))
+        };
+        let device_lost = self.device_lost
+            || hr == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED
+            || hr == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET;
+        let occluded = hr.0 == 0x087A_0001u32 as i32; // DXGI_STATUS_OCCLUDED
         let pres_ms = t1.elapsed().as_secs_f64() * 1000.0;
-        (d2d_ms, pres_ms)
+        (d2d_ms, pres_ms, device_lost, occluded)
+    }
+}
+
+impl Drop for GpuEngine {
+    fn drop(&mut self) {
+        if let Some(h) = self.frame_latency_handle.take() {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
     }
 }

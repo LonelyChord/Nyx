@@ -78,6 +78,8 @@ static ENGINE: Lazy<Mutex<EngineInner>> = Lazy::new(|| {
 
 static LIVE_PLAYBACK: Lazy<Mutex<SpotifyPlaybackState>> =
     Lazy::new(|| Mutex::new(SpotifyPlaybackState::default()));
+static LIVE_ANCHOR_AT: Lazy<Mutex<std::time::Instant>> =
+    Lazy::new(|| Mutex::new(std::time::Instant::now()));
 
 fn cache_root_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
@@ -117,7 +119,20 @@ pub fn device_id() -> String {
 }
 
 pub fn has_cached_credentials() -> bool {
-    credentials_file_path().is_file()
+    // Existence alone is not enough: an empty/corrupt credentials.json
+    // used to send login down the cached path forever, never reaching
+    // OAuth. Require the file to at least parse as JSON.
+    let path = credentials_file_path();
+    match fs::read_to_string(&path) {
+        Ok(raw) => {
+            let ok = serde_json::from_str::<serde_json::Value>(&raw).is_ok();
+            if !ok {
+                let _ = fs::remove_file(&path);
+            }
+            ok
+        }
+        Err(_) => false,
+    }
 }
 
 pub fn get_status() -> EmbeddedPlayerStatus {
@@ -136,10 +151,21 @@ pub fn get_session() -> Option<Session> {
 }
 
 pub fn get_live_playback() -> SpotifyPlaybackState {
-    LIVE_PLAYBACK
+    let mut snap = LIVE_PLAYBACK
         .lock()
         .map(|g| g.clone())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if snap.playing {
+        if let Ok(at) = LIVE_ANCHOR_AT.lock() {
+            let est = snap.position_sec + at.elapsed().as_secs_f64();
+            snap.position_sec = if snap.duration_sec > 0.0 {
+                est.clamp(0.0, snap.duration_sec)
+            } else {
+                est.max(0.0)
+            };
+        }
+    }
+    snap
 }
 
 pub fn self_device() -> SpotifyDevice {
@@ -223,6 +249,9 @@ pub fn start_with_cached_credentials<F, P>(
             }
         };
         let Some(creds) = cache.credentials() else {
+            // Unparseable cached credentials: remove the file so the next
+            // login attempt falls through to OAuth instead of looping here.
+            let _ = fs::remove_file(credentials_file_path());
             update_status(gen, EmbeddedPlayerStatus::Disconnected, &on_change);
             return;
         };
@@ -402,137 +431,188 @@ fn audio_item_to_agent_track(item: &AudioItem) -> AgentTrack {
 async fn connect_and_run(
     gen: u64,
     credentials: Credentials,
-    cache: Cache,
+    _initial_cache: Cache,
     normalisation: bool,
     rt: Handle,
     on_change: Arc<dyn Fn(EmbeddedPlayerStatus) + Send + Sync>,
     on_playback: Arc<dyn Fn(SpotifyPlaybackState) + Send + Sync>,
 ) {
-    let mut session_config = SessionConfig::default();
-    session_config.device_id = device_id();
+    let mut consecutive_failures: u32 = 0;
+    const MAX_RECONNECTS: u32 = 6;
 
-    let initial_volume = cache.volume().unwrap_or(52428); // ~80%
-    let session = Session::new(session_config, Some(cache));
+    loop {
+        if !ENGINE.lock().map(|g| g.gen == gen).unwrap_or(false) {
+            return;
+        }
+        let cache = match Cache::new(Some(cache_root_dir()), None, None, None) {
+            Ok(c) => c,
+            Err(e) => {
+                update_status(
+                    gen,
+                    EmbeddedPlayerStatus::Error(format!("建立快取失敗：{e}")),
+                    &on_change,
+                );
+                return;
+            }
+        };
 
-    // When official Spotify Soloist is configured, keep librespot in ultra-light SpClient-only
-    // mode (no Rodio sink, no duplicate "Nyx (PC)" Spotify Connect device).
-    if crate::spotify_soloist::has_api_key() {
-        if let Err(e) = session.connect(credentials, true).await {
-            let err_str = e.to_string();
-            let friendly = if err_str.to_lowercase().contains("badcredentials")
-                || err_str.to_lowercase().contains("login")
-            {
-                let _ = fs::remove_file(credentials_file_path());
-                "Spotify 憑證已失效，請重新點選「登入 Spotify」".to_string()
+        let mut session_config = SessionConfig::default();
+        session_config.device_id = device_id();
+
+        let initial_volume = cache.volume().unwrap_or(52428); // ~80%
+        let session = Session::new(session_config, Some(cache));
+        let connected_at = std::time::Instant::now();
+
+        if crate::spotify_soloist::has_api_key() {
+            if let Err(e) = session.connect(credentials.clone(), true).await {
+                let err_str = e.to_string();
+                let is_bad_cred = err_str.to_lowercase().contains("badcredentials")
+                    || err_str.to_lowercase().contains("login");
+                if is_bad_cred {
+                    let _ = fs::remove_file(credentials_file_path());
+                    update_status(
+                        gen,
+                        EmbeddedPlayerStatus::Error(
+                            "Spotify 憑證已失效，請重新點選「登入 Spotify」".to_string(),
+                        ),
+                        &on_change,
+                    );
+                    return;
+                }
+                consecutive_failures += 1;
+                if consecutive_failures > MAX_RECONNECTS {
+                    update_status(
+                        gen,
+                        EmbeddedPlayerStatus::Error(format!("Spotify 連線失敗：{err_str}")),
+                        &on_change,
+                    );
+                    return;
+                }
+                let backoff = (2u64 << (consecutive_failures - 1).min(4)).min(30);
+                tokio::time::sleep(Duration::from_secs(backoff)).await;
+                continue;
+            }
+            let username = session.username();
+            let stored = if let Ok(mut g) = ENGINE.lock() {
+                if g.gen == gen {
+                    g.session = Some(session.clone());
+                    g.spirc = None;
+                    g.status = EmbeddedPlayerStatus::Connected(username.clone());
+                    true
+                } else {
+                    session.shutdown();
+                    false
+                }
             } else {
-                format!("Spotify 連線失敗：{err_str}")
+                session.shutdown();
+                false
             };
-            update_status(gen, EmbeddedPlayerStatus::Error(friendly), &on_change);
-            return;
-        }
-        let username = session.username();
-        let stored = if let Ok(mut g) = ENGINE.lock() {
-            if g.gen == gen {
-                g.session = Some(session.clone());
-                g.spirc = None;
-                g.status = EmbeddedPlayerStatus::Connected(username.clone());
-                true
-            } else {
-                session.shutdown();
-                false
+            if !stored {
+                return;
             }
-        } else {
-            session.shutdown();
-            false
-        };
-        if !stored {
-            return;
-        }
-        on_change(EmbeddedPlayerStatus::Connected(username));
-        while !session.is_invalid() {
-            let still_mine = ENGINE.lock().map(|g| g.gen == gen).unwrap_or(false);
+            on_change(EmbeddedPlayerStatus::Connected(username));
+            while !session.is_invalid() {
+                let still_mine = ENGINE.lock().map(|g| g.gen == gen).unwrap_or(false);
+                if !still_mine {
+                    session.shutdown();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let still_mine = if let Ok(mut g) = ENGINE.lock() {
+                if g.gen == gen {
+                    g.session = None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             if !still_mine {
-                session.shutdown();
-                break;
+                return;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        let should_notify = if let Ok(mut g) = ENGINE.lock() {
-            if g.gen == gen {
-                g.session = None;
-                g.task = None;
-                g.status = EmbeddedPlayerStatus::Disconnected;
-                true
-            } else {
-                false
+            if connected_at.elapsed() >= Duration::from_secs(30) {
+                consecutive_failures = 0;
             }
-        } else {
-            false
-        };
-        if should_notify {
-            on_change(EmbeddedPlayerStatus::Disconnected);
+            consecutive_failures += 1;
+            if consecutive_failures > MAX_RECONNECTS {
+                if let Ok(mut g) = ENGINE.lock() {
+                    if g.gen == gen {
+                        g.task = None;
+                        g.status = EmbeddedPlayerStatus::Disconnected;
+                    }
+                }
+                on_change(EmbeddedPlayerStatus::Disconnected);
+                return;
+            }
+            let backoff = (2u64 << (consecutive_failures - 1).min(4)).min(30);
+            tokio::time::sleep(Duration::from_secs(backoff)).await;
+            continue;
         }
-        return;
-    }
 
-    let Some(backend) = audio_backend::find(None) else {
-        update_status(
-            gen,
-            EmbeddedPlayerStatus::Error("找不到系統音訊輸出後端 (Rodio)".into()),
-            &on_change,
-        );
-        return;
-    };
-
-    let Some(mixer_fn) = mixer::find(None) else {
-        update_status(
-            gen,
-            EmbeddedPlayerStatus::Error("找不到混音器 (SoftMixer)".into()),
-            &on_change,
-        );
-        return;
-    };
-
-    let mixer = match mixer_fn(MixerConfig::default()) {
-        Ok(m) => m,
-        Err(e) => {
+        let Some(backend) = audio_backend::find(None) else {
             update_status(
                 gen,
-                EmbeddedPlayerStatus::Error(format!("混音器初始化失敗：{}", e)),
+                EmbeddedPlayerStatus::Error("找不到系統音訊輸出後端 (Rodio)".into()),
                 &on_change,
             );
             return;
-        }
-    };
+        };
 
-    let mut player_config = PlayerConfig::default();
-    player_config.bitrate = Bitrate::Bitrate320;
-    player_config.gapless = true;
-    player_config.normalisation = normalisation;
-    player_config.position_update_interval = Some(Duration::from_millis(500));
+        let Some(mixer_fn) = mixer::find(None) else {
+            update_status(
+                gen,
+                EmbeddedPlayerStatus::Error("找不到混音器 (SoftMixer)".into()),
+                &on_change,
+            );
+            return;
+        };
 
-    let audio_format = AudioFormat::F32;
-    let player = Player::new(
-        player_config,
-        session.clone(),
-        mixer.get_soft_volume(),
-        move || (backend)(None, audio_format),
-    );
-    let mut event_rx = player.get_player_event_channel();
-
-    let connect_config = ConnectConfig {
-        name: EMBEDDED_DEVICE_NAME.to_string(),
-        device_type: DeviceType::Computer,
-        is_group: false,
-        initial_volume,
-        disable_volume: false,
-        volume_steps: 64,
-    };
-
-    let (spirc, spirc_task) =
-        match Spirc::new(connect_config, session.clone(), credentials, player, mixer).await {
-            Ok(pair) => pair,
+        let mixer = match mixer_fn(MixerConfig::default()) {
+            Ok(m) => m,
             Err(e) => {
+                update_status(
+                    gen,
+                    EmbeddedPlayerStatus::Error(format!("混音器初始化失敗：{}", e)),
+                    &on_change,
+                );
+                return;
+            }
+        };
+
+        let mut player_config = PlayerConfig::default();
+        player_config.bitrate = match crate::spotify_soloist::get_preferred_quality().as_str() {
+            "normal" => Bitrate::Bitrate96,
+            "high" => Bitrate::Bitrate160,
+            _ => Bitrate::Bitrate320,
+        };
+        player_config.gapless = true;
+        player_config.normalisation = normalisation;
+        player_config.position_update_interval = Some(Duration::from_millis(500));
+
+        let audio_format = AudioFormat::F32;
+        let player = Player::new(
+            player_config,
+            session.clone(),
+            mixer.get_soft_volume(),
+            move || (backend)(None, audio_format),
+        );
+        let mut event_rx = player.get_player_event_channel();
+
+        let connect_config = ConnectConfig {
+            name: EMBEDDED_DEVICE_NAME.to_string(),
+            device_type: DeviceType::Computer,
+            is_group: false,
+            initial_volume,
+            disable_volume: false,
+            volume_steps: 64,
+        };
+
+        let (spirc, spirc_task) =
+            match Spirc::new(connect_config, session.clone(), credentials.clone(), player, mixer).await {
+                Ok(pair) => pair,
+                Err(e) => {
                 let err_str = e.to_string();
                 let friendly = if err_str.to_lowercase().contains("premium") {
                     "Spotify 原生串流引擎僅支援 Spotify Premium 會員帳號".to_string()
@@ -581,6 +661,7 @@ async fn connect_and_run(
     }
 
     // Spawn 0ms real-time PlayerEvent listener so Nyx UI updates instantaneously without polling!
+    let on_playback_ev = Arc::clone(&on_playback);
     let ev_task = rt.spawn(async move {
         while let Some(ev) = event_rx.recv().await {
             let snap_opt = {
@@ -606,20 +687,32 @@ async fn connect_and_run(
                         lp.active = true;
                         lp.playing = true;
                         lp.position_sec = position_ms as f64 / 1000.0;
+                        if let Ok(mut at) = LIVE_ANCHOR_AT.lock() {
+                            *at = std::time::Instant::now();
+                        }
                     }
                     PlayerEvent::Paused { position_ms, .. } => {
                         lp.active = true;
                         lp.playing = false;
                         lp.position_sec = position_ms as f64 / 1000.0;
+                        if let Ok(mut at) = LIVE_ANCHOR_AT.lock() {
+                            *at = std::time::Instant::now();
+                        }
                     }
                     PlayerEvent::Stopped { .. } => {
                         lp.playing = false;
+                        if let Ok(mut at) = LIVE_ANCHOR_AT.lock() {
+                            *at = std::time::Instant::now();
+                        }
                     }
                     PlayerEvent::Seeked { position_ms, .. }
                     | PlayerEvent::PositionCorrection { position_ms, .. }
                     | PlayerEvent::PositionChanged { position_ms, .. } => {
                         lp.active = true;
                         lp.position_sec = position_ms as f64 / 1000.0;
+                        if let Ok(mut at) = LIVE_ANCHOR_AT.lock() {
+                            *at = std::time::Instant::now();
+                        }
                     }
                     PlayerEvent::VolumeChanged { volume } => {
                         let v = (volume as f64 / 65535.0).clamp(0.0, 1.0);
@@ -651,23 +744,20 @@ async fn connect_and_run(
                 }
             };
             if let Some(snap) = snap_opt {
-                on_playback(snap);
+                on_playback_ev(snap);
             }
         }
     });
 
     on_change(EmbeddedPlayerStatus::Connected(username));
 
-    // Drive Spotify Connect dealer & playback loop until shutdown or remote disconnect.
     spirc_task.await;
     ev_task.abort();
 
-    let should_notify = if let Ok(mut g) = ENGINE.lock() {
+    let still_mine = if let Ok(mut g) = ENGINE.lock() {
         if g.gen == gen {
             g.session = None;
             g.spirc = None;
-            g.task = None;
-            g.status = EmbeddedPlayerStatus::Disconnected;
             true
         } else {
             false
@@ -675,9 +765,26 @@ async fn connect_and_run(
     } else {
         false
     };
+    if !still_mine {
+        return;
+    }
 
-    if should_notify {
+    if connected_at.elapsed() >= Duration::from_secs(30) {
+        consecutive_failures = 0;
+    }
+    consecutive_failures += 1;
+    if consecutive_failures > MAX_RECONNECTS {
+        if let Ok(mut g) = ENGINE.lock() {
+            if g.gen == gen {
+                g.task = None;
+                g.status = EmbeddedPlayerStatus::Disconnected;
+            }
+        }
         on_change(EmbeddedPlayerStatus::Disconnected);
+        return;
+    }
+    let backoff = (2u64 << (consecutive_failures - 1).min(4)).min(30);
+    tokio::time::sleep(Duration::from_secs(backoff)).await;
     }
 }
 

@@ -8,7 +8,7 @@ use crate::am_agent::AgentTrack;
 use crate::am_api::{self, TimedWord};
 use crate::gpu::{color_rgba, GlassParams, GpuEngine};
 use crate::icons::{draw_icon, Icon};
-use crate::lyrics_ext::LyricsSourcePref;
+use crate::lyrics_ext::{LyricsSourcePref, TranslationSourcePref};
 use crate::physics::{cjk_stroke_attenuation, lerp, lerp_clamped, RectF};
 use crate::state::{
     format_ms, format_time, rgb_f32_to_u32, ActivePlatform, ActiveView, AppState, CollectionCard,
@@ -139,6 +139,9 @@ pub enum UiAction {
     ToggleLyricsSourceMenu(f32, f32, bool),
     CloseLyricsSourceMenu,
     SetLyricsSourcePref(LyricsSourcePref),
+    ToggleTranslationSourceMenu(f32, f32, bool),
+    CloseTranslationSourceMenu,
+    SetTranslationSourcePref(TranslationSourcePref),
 }
 
 #[derive(Clone, Debug)]
@@ -653,6 +656,7 @@ pub fn render_frame(
         || state.create_playlist_modal.is_some()
         || state.spotify_device_menu_open
         || state.lyrics_source_menu.is_some()
+        || state.translation_source_menu.is_some()
     {
         gpu.capture_and_blur_backdrop();
     }
@@ -667,6 +671,9 @@ pub fn render_frame(
     }
     if state.lyrics_source_menu.is_some() {
         render_lyrics_source_menu(gpu, state, pal, w, h, &mut frame);
+    }
+    if state.translation_source_menu.is_some() {
+        render_translation_source_menu(gpu, state, pal, w, h, &mut frame);
     }
 
     // ---- LAYER 4: Toast Notification ----
@@ -803,9 +810,9 @@ fn render_topbar(
             let sp_q_short =
                 spotify_soloist::quality_short_label(&state.settings.spotify_audio_quality);
             let dev_name: String = if soloist_ready {
-                format!("Nyx (PC) · {sp_q_short}")
+                format!("Nyx Soloist · {sp_q_short}")
             } else if soloist_pair {
-                "待配對 Nyx (PC)".to_string()
+                "待配對 Nyx Soloist".to_string()
             } else if soloist_busy {
                 "啟動 Soloist…".to_string()
             } else {
@@ -1818,10 +1825,14 @@ fn render_main_stage(
                 );
                 frame.push_hit(
                     btn_play,
-                    UiAction::PlayTrack {
-                        tracks: detail.tracks.clone(),
-                        idx: 0,
-                        shuffle: false,
+                    if detail.id.is_empty() || detail.col_type.starts_with("library-") {
+                        UiAction::PlayTrack {
+                            tracks: detail.tracks.clone(),
+                            idx: 0,
+                            shuffle: false,
+                        }
+                    } else {
+                        UiAction::PlayCollection(detail.col_type.clone(), detail.id.clone())
                     },
                     true,
                 );
@@ -3396,7 +3407,7 @@ fn render_settings_view(
         );
         gpu.draw_text(
             "選擇無損 ALAC、高解析無損、空間音訊或省流量 AAC",
-            RectF::new(am_r.x + 18.0, qrow_y + 21.0, 320.0, 18.0),
+            RectF::new(am_r.x + 18.0, qrow_y + 21.0, (cw - 336.0).clamp(120.0, 320.0), 18.0),
             11.8,
             400,
             pal.text_muted,
@@ -3496,8 +3507,8 @@ fn render_settings_view(
     );
     let sp_summary = if sp_authed {
         let eng_tag = match &state.soloist_status {
-            SoloistStatus::Ready => format!("Nyx (PC) · {sp_q_short}"),
-            SoloistStatus::WaitingPair => "待配對 Nyx (PC)".to_string(),
+            SoloistStatus::Ready => format!("Nyx Soloist · {sp_q_short}"),
+            SoloistStatus::WaitingPair => "待配對 Nyx Soloist".to_string(),
             SoloistStatus::Downloading | SoloistStatus::Starting => "Soloist 啟動中…".to_string(),
             _ => format!("已登入 · {sp_q_short}"),
         };
@@ -3621,10 +3632,12 @@ fn render_settings_view(
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     false,
                 );
-                let key_w = (cw - 252.0).max(150.0);
+                let get_w = if cw < 420.0 { 72.0 } else { 86.0 };
+                let go_w = if cw < 420.0 { 92.0 } else { 114.0 };
+                let key_w = (cw - 36.0 - get_w - go_w - 16.0).max(110.0);
                 let key_r = RectF::new(sp_r.x + 18.0, sy + 94.0, key_w, 32.0);
-                let get_r = RectF::new(key_r.right() + 8.0, sy + 94.0, 86.0, 32.0);
-                let go_r = RectF::new(get_r.right() + 8.0, sy + 94.0, 114.0, 32.0);
+                let get_r = RectF::new(key_r.right() + 8.0, sy + 94.0, get_w, 32.0);
+                let go_r = RectF::new(get_r.right() + 8.0, sy + 94.0, go_w, 32.0);
 
                 let foc = state.focused_input == InputField::SpotifyClientId;
                 gpu.fill_squircle(key_r, 9.0, pal.input_bg);
@@ -3651,10 +3664,20 @@ fn render_settings_view(
                         hl,
                     );
                 }
+                let masked_key: String;
                 let disp = if val.is_empty() {
                     if foc { "" } else { "貼上 Spotify Soloist API Key…" }
-                } else {
+                } else if foc {
                     val.as_str()
+                } else {
+                    let chars: Vec<char> = val.chars().collect();
+                    if chars.len() > 6 {
+                        let tail: String = chars[chars.len() - 4..].iter().collect();
+                        masked_key = format!("••••••••••••{tail}");
+                        masked_key.as_str()
+                    } else {
+                        "••••••••"
+                    }
                 };
                 gpu.draw_text(
                     disp,
@@ -3724,14 +3747,14 @@ fn render_settings_view(
                 let (s_dot, s_title, s_sub, s_running) = match &state.soloist_status {
                     SoloistStatus::Ready => (
                         color_rgba(SPOTIFY_GREEN, pal.alpha),
-                        format!("Soloist 音訊引擎「Nyx (PC)」已連線（{sp_q_short}）"),
+                        format!("Soloist 音訊引擎「Nyx Soloist」已連線（{sp_q_short}）"),
                         "官方 WASAPI 直出 · 支援最高 24-bit/44.1kHz 無損音質".to_string(),
                         true,
                     ),
                     SoloistStatus::WaitingPair => (
                         color_rgba(0xf59e0b, pal.alpha),
                         "Soloist 已啟動 · 等待一次性裝置配對".to_string(),
-                        "請打開手機或網頁 Spotify，在裝置列表點選「Nyx (PC)」即可完成配對".to_string(),
+                        "請打開手機或網頁 Spotify，在裝置列表點選「Nyx Soloist」即可完成配對".to_string(),
                         true,
                     ),
                     SoloistStatus::Downloading => (
@@ -4550,20 +4573,35 @@ fn render_immersive_overlay(
         );
     }
 
-    // Lyrics / Translation source switcher pill directly below Album (Immersive Mode)
+    // Separate Lyrics Source & Translation Source Pills (Immersive Mode)
     if has_np {
         let pill_y = cover_r.bottom() + if album.is_empty() { 78.0 } else { 102.0 } + slide_y;
         let src_disp = if state.lyrics_source_pref == LyricsSourcePref::Auto {
             if state.lyrics_source.is_empty() {
-                "詞源：自動最佳 ▾".to_string()
+                "歌詞：自動最佳 ▾".to_string()
             } else {
-                format!("{} ▾", state.lyrics_source)
+                format!("歌詞：{} ▾", state.lyrics_source)
             }
         } else {
-            format!("詞源：{} ▾", state.lyrics_source_pref.label())
+            format!("歌詞：{} ▾", state.lyrics_source_pref.label())
         };
-        let pw = (src_disp.chars().count() as f32 * 8.6 + 34.0)
-            .clamp(118.0, cover_sz.max(160.0));
+        let tr_on = state.settings.lyrics_translation
+            && state.translation_source_pref != TranslationSourcePref::Off;
+        let tr_disp = if !tr_on {
+            "翻譯：關閉 ▾".to_string()
+        } else if state.translation_source_pref == TranslationSourcePref::Auto {
+            if state.translation_source.is_empty() {
+                "翻譯：自動最佳 ▾".to_string()
+            } else {
+                format!("翻譯：{} ▾", state.translation_source)
+            }
+        } else {
+            format!("翻譯：{} ▾", state.translation_source_pref.label())
+        };
+        let gap = 8.0f32;
+        let total_avail = cover_sz.max(250.0);
+        let pw = (src_disp.chars().count() as f32 * 10.2 + 34.0).clamp(112.0, (total_avail * 0.56).max(132.0));
+        let tr_w = (tr_disp.chars().count() as f32 * 10.2 + 24.0).clamp(100.0, (total_avail - pw - gap).max(122.0));
         let pr = RectF::new(left_x, pill_y, pw, 26.0);
         let hov = pr.contains(state.mouse_x, state.mouse_y) || state.lyrics_source_menu.is_some();
         gpu.fill_squircle(
@@ -4607,6 +4645,43 @@ fn render_immersive_overlay(
         frame.push_hit(
             pr,
             UiAction::ToggleLyricsSourceMenu(pr.x, pr.bottom() + 6.0, false),
+            true,
+        );
+
+        let tr_r = RectF::new(pr.right() + gap, pill_y, tr_w, 26.0);
+        let tr_hov = tr_r.contains(state.mouse_x, state.mouse_y) || state.translation_source_menu.is_some();
+        let [ar, ag, ab] = pal.accent_solid_rgb;
+        let tr_bg = if tr_on {
+            D2D1_COLOR_F { r: ar, g: ag, b: ab, a: (if tr_hov { 0.30 } else { 0.18 }) * imm_content_a }
+        } else {
+            color_rgba(
+                if pal.is_light { 0x0f172a } else { 0xffffff },
+                (if tr_hov { 0.14 } else { 0.08 }) * imm_content_a,
+            )
+        };
+        let tr_bd = if tr_on {
+            D2D1_COLOR_F { r: ar, g: ag, b: ab, a: (if tr_hov { 0.62 } else { 0.38 }) * imm_content_a }
+        } else {
+            color_rgba(
+                if pal.is_light { 0x0f172a } else { 0xffffff },
+                (if tr_hov { 0.28 } else { 0.14 }) * imm_content_a,
+            )
+        };
+        gpu.fill_squircle(tr_r, 13.0, tr_bg);
+        gpu.stroke_squircle(tr_r, 13.0, tr_bd, 1.0);
+        gpu.draw_text(
+            &tr_disp,
+            RectF::new(tr_r.x + 10.0, tr_r.y, tr_r.w - 18.0, tr_r.h),
+            11.5,
+            if tr_on { 600 } else { 500 },
+            if tr_on || tr_hov { tp } else { ts },
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(
+            tr_r,
+            UiAction::ToggleTranslationSourceMenu(tr_r.x, tr_r.bottom() + 6.0, false),
             true,
         );
     }
@@ -4959,7 +5034,7 @@ fn render_playbar_capsule(
         (
             Icon::Lyrics,
             state.immersive_open && state.immersive_tab == ImmersiveTab::Lyrics,
-            UiAction::ToggleImmersive,
+            UiAction::SetImmersiveTab(ImmersiveTab::Lyrics),
         ),
         (
             if state.is_loved { Icon::HeartFilled } else { Icon::Heart },
@@ -4993,13 +5068,15 @@ fn render_playbar_capsule(
             15.0,
             &gpu.brush.clone().into(),
         );
-        // Clicking Queue icon when closed also opens Immersive on Queue tab
+        // Clicking Queue/Lyrics icon when closed opens Immersive on that tab;
+        // clicking it while the OTHER tab is open switches tabs (previously
+        // Lyrics closed the whole overlay); clicking the active tab closes.
         let final_act = match act {
-            UiAction::SetImmersiveTab(ImmersiveTab::Queue) => {
-                if state.immersive_open && state.immersive_tab == ImmersiveTab::Queue {
+            UiAction::SetImmersiveTab(tab) => {
+                if state.immersive_open && state.immersive_tab == tab {
                     UiAction::SetImmersive(false)
                 } else {
-                    UiAction::SetImmersiveTab(ImmersiveTab::Queue)
+                    UiAction::SetImmersiveTab(tab)
                 }
             }
             other => other,
@@ -5420,19 +5497,70 @@ fn render_cinema_overlay(
         render_lyrics_or_queue(gpu, state, pal, right_r, true, right_op, frame);
     }
 
-    // Bottom-right corner Lyrics / Translation Source Switcher Pill (Full-Screen Cinema Mode)
+    // Bottom-right corner Separate Lyrics Source Pill & Translation Source Pill (Full-Screen Cinema Mode)
     if state.snap.now_playing.is_some() && cin_t > 0.15 {
-        let src_disp = if state.lyrics_source_pref == LyricsSourcePref::Auto {
-            if state.lyrics_source.is_empty() {
-                "詞源：自動最佳 ▾".to_string()
+        let tr_on = state.settings.lyrics_translation
+            && state.translation_source_pref != TranslationSourcePref::Off;
+        let tr_disp = if !tr_on {
+            "翻譯：關閉 ▾".to_string()
+        } else if state.translation_source_pref == TranslationSourcePref::Auto {
+            if state.translation_source.is_empty() {
+                "翻譯：自動最佳 ▾".to_string()
             } else {
-                format!("{} ▾", state.lyrics_source)
+                format!("翻譯：{} ▾", state.translation_source)
             }
         } else {
-            format!("詞源：{} ▾", state.lyrics_source_pref.label())
+            format!("翻譯：{} ▾", state.translation_source_pref.label())
         };
-        let pw = (src_disp.chars().count() as f32 * 8.6 + 34.0).clamp(118.0, 260.0);
-        let pr = RectF::new(w - pw - 26.0, h - 44.0, pw, 28.0);
+        let tr_w = (tr_disp.chars().count() as f32 * 10.6 + 28.0).clamp(108.0, 240.0);
+        let tr_r = RectF::new(w - tr_w - 26.0, h - 44.0, tr_w, 28.0);
+        let tr_hov = tr_r.contains(mx, my) || state.translation_source_menu.is_some();
+        let [ar, ag, ab] = pal.accent_solid_rgb;
+        let tr_bg = if tr_on {
+            D2D1_COLOR_F { r: ar, g: ag, b: ab, a: (if tr_hov { 0.36 } else { 0.24 }) * cin_t }
+        } else {
+            color_rgba(
+                if pal.is_light { 0xffffff } else { 0x0f1119 },
+                (if tr_hov { 0.46 } else { 0.30 }) * cin_t,
+            )
+        };
+        let tr_bd = if tr_on {
+            D2D1_COLOR_F { r: ar, g: ag, b: ab, a: (if tr_hov { 0.68 } else { 0.44 }) * cin_t }
+        } else {
+            color_rgba(
+                if pal.is_light { 0x0f172a } else { 0xffffff },
+                (if tr_hov { 0.30 } else { 0.16 }) * cin_t,
+            )
+        };
+        gpu.fill_squircle(tr_r, 14.0, tr_bg);
+        gpu.stroke_squircle(tr_r, 14.0, tr_bd, 1.0);
+        gpu.draw_text(
+            &tr_disp,
+            RectF::new(tr_r.x + 10.0, tr_r.y, tr_r.w - 18.0, tr_r.h),
+            11.5,
+            if tr_on { 600 } else { 500 },
+            if tr_on || tr_hov { tp } else { ts },
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(
+            tr_r,
+            UiAction::ToggleTranslationSourceMenu(tr_r.right(), tr_r.y - 6.0, true),
+            true,
+        );
+
+        let src_disp = if state.lyrics_source_pref == LyricsSourcePref::Auto {
+            if state.lyrics_source.is_empty() {
+                "歌詞：自動最佳 ▾".to_string()
+            } else {
+                format!("歌詞：{} ▾", state.lyrics_source)
+            }
+        } else {
+            format!("歌詞：{} ▾", state.lyrics_source_pref.label())
+        };
+        let pw = (src_disp.chars().count() as f32 * 10.6 + 38.0).clamp(118.0, 250.0);
+        let pr = RectF::new(tr_r.x - pw - 8.0, h - 44.0, pw, 28.0);
         let hov = pr.contains(mx, my) || state.lyrics_source_menu.is_some();
         gpu.fill_squircle(
             pr,
@@ -6221,7 +6349,7 @@ fn render_track_context_menu(
     let is_loved = state.is_track_loved(tr);
     let has_artist = !tr.artist.trim().is_empty();
     let playlists = state.playlists.clone();
-    let shown_pls = playlists.len().min(6);
+    let shown_pls = playlists.len().min(12);
     let pl_extra_h = if menu.show_playlists {
         (shown_pls as f32) * 30.0 + 36.0
     } else {
@@ -6407,7 +6535,7 @@ fn render_track_context_menu(
         );
         gpu.stroke_squircle(sub_r, 10.0, pal.border_subtle, 0.8);
         let mut sy = cy + 2.0;
-        for pl in playlists.iter().take(6) {
+        for pl in playlists.iter().take(12) {
             let pr = RectF::new(sub_r.x + 4.0, sy, sub_r.w - 8.0, 28.0);
             if pr.contains(mx, my) {
                 gpu.fill_squircle(pr, 6.0, pal.hover_wash);
@@ -6738,7 +6866,7 @@ fn render_spotify_device_menu(
     let body_h = if devs.is_empty() {
         62.0
     } else {
-        (devs.len().min(6) as f32) * row_h + 8.0
+        (devs.len().min(10) as f32) * row_h + 8.0
     };
     let footer_h = 54.0f32;
     let menu_h = header_h + body_h + footer_h + 6.0;
@@ -6809,7 +6937,7 @@ fn render_spotify_device_menu(
 
     if devs.is_empty() {
         gpu.draw_text(
-            "找不到作用中的 Spotify 裝置\n點下方即可啟動內建「Nyx (PC)」直接出聲",
+            "找不到作用中的 Spotify 裝置\n點下方即可啟動內建「Nyx Soloist」直接出聲",
             RectF::new(mr.x + 16.0, mr.y + header_h + 10.0, menu_w - 32.0, 44.0),
             12.0,
             400,
@@ -6820,7 +6948,7 @@ fn render_spotify_device_menu(
         );
     } else {
         let mut cy = mr.y + header_h + 6.0;
-        for d in devs.iter().take(6) {
+        for d in devs.iter().take(10) {
             let rr = RectF::new(mr.x + 8.0, cy, menu_w - 16.0, row_h - 4.0);
             let hov = rr.contains(mx, my);
             if d.is_active {
@@ -6936,7 +7064,7 @@ fn render_spotify_device_menu(
                 color_rgba(0xf59e0b, 1.0),
             );
             let txt = match state.soloist_status {
-                SoloistStatus::WaitingPair => "請於官方 App 選「Nyx (PC)」配對",
+                SoloistStatus::WaitingPair => "請於官方 App 選「Nyx Soloist」配對",
                 SoloistStatus::Downloading => "下載官方 Soloist 中…",
                 _ => "啟動 Soloist 引擎中…",
             };
@@ -6988,7 +7116,7 @@ fn render_spotify_device_menu(
                 1.0,
             );
             gpu.draw_text(
-                "＋ 啟動 Soloist 無損引擎「Nyx (PC)」",
+                "＋ 啟動 Soloist 無損引擎「Nyx Soloist」",
                 f_inner,
                 11.5,
                 700,
@@ -7105,7 +7233,7 @@ fn render_lyrics_source_menu(
     frame.push_hit(mr, UiAction::Occlude, false);
 
     gpu.draw_text(
-        "切換歌詞與翻譯詞源",
+        "選擇歌詞來源",
         RectF::new(mr.x + 14.0, mr.y + 8.0, menu_w - 28.0, 22.0),
         12.0,
         700,
@@ -7163,6 +7291,142 @@ fn render_lyrics_source_menu(
             );
         }
         frame.push_hit(rr, UiAction::SetLyricsSourcePref(pref), true);
+        cy += row_h;
+    }
+}
+
+fn render_translation_source_menu(
+    gpu: &mut GpuEngine,
+    state: &AppState,
+    pal: Palette,
+    w: f32,
+    h: f32,
+    frame: &mut UiFrame,
+) {
+    let Some((ax, ay, open_up)) = state.translation_source_menu else {
+        return;
+    };
+    let mx = state.mouse_x;
+    let my = state.mouse_y;
+    frame.push_hit(
+        RectF::new(0.0, 0.0, w, h),
+        UiAction::CloseTranslationSourceMenu,
+        false,
+    );
+
+    let items = TranslationSourcePref::ALL;
+    let menu_w = 228.0f32;
+    let header_h = 36.0f32;
+    let row_h = 33.0f32;
+    let menu_h = header_h + (items.len() as f32) * row_h + 12.0;
+
+    let px = if open_up {
+        (ax - menu_w).clamp(16.0, (w - menu_w - 16.0).max(16.0))
+    } else {
+        ax.clamp(16.0, (w - menu_w - 16.0).max(16.0))
+    };
+    let py = if open_up {
+        (ay - menu_h).clamp(48.0, (h - menu_h - 16.0).max(48.0))
+    } else if ay + menu_h > h - 18.0 {
+        (ay - menu_h - 36.0).clamp(48.0, (h - menu_h - 16.0).max(48.0))
+    } else {
+        ay.clamp(48.0, (h - menu_h - 16.0).max(48.0))
+    };
+    let mr = RectF::new(px, py, menu_w, menu_h);
+
+    gpu.draw_directional_shadow(mr, 16.0, 0.90, pal.is_light, None, 1.0);
+    gpu.draw_liquid_glass(GlassParams {
+        rect: mr,
+        radius: 16.0,
+        is_light: pal.is_light,
+        tint_rgb: pal.glass_tint_rgb,
+        tint_strength: if pal.is_light { 0.44 } else { 0.38 },
+        refraction_px: 13.0,
+        dispersion_px: 1.6,
+        accent_rgb: pal.accent_solid_rgb,
+        accent_mix: 0.22,
+        extra_glow: 0.18,
+    });
+    gpu.fill_squircle(
+        mr,
+        16.0,
+        color_rgba(
+            if pal.is_light { 0xffffff } else { 0x10121b },
+            if pal.is_light { 0.22 } else { 0.18 },
+        ),
+    );
+    gpu.stroke_squircle(
+        mr,
+        16.0,
+        color_rgba(0xffffff, if pal.is_light { 0.72 } else { 0.22 }),
+        1.0,
+    );
+    frame.push_hit(mr, UiAction::Occlude, false);
+
+    gpu.draw_text(
+        "選擇翻譯來源",
+        RectF::new(mr.x + 14.0, mr.y + 8.0, menu_w - 28.0, 22.0),
+        12.0,
+        700,
+        pal.text_secondary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    gpu.fill_squircle(
+        RectF::new(mr.x + 12.0, mr.y + header_h - 1.0, menu_w - 24.0, 1.0),
+        0.5,
+        pal.border_subtle,
+    );
+
+    let effective_pref = if !state.settings.lyrics_translation {
+        TranslationSourcePref::Off
+    } else {
+        state.translation_source_pref
+    };
+    let mut cy = mr.y + header_h + 5.0;
+    for pref in items {
+        let rr = RectF::new(mr.x + 7.0, cy, menu_w - 14.0, row_h);
+        let active = effective_pref == pref;
+        let hov = rr.contains(mx, my);
+        if active {
+            gpu.fill_squircle(rr, 9.0, pal.accent_soft);
+        } else if hov {
+            gpu.fill_squircle(rr, 9.0, pal.hover_wash);
+        }
+        let dot_c = if active { pal.accent_ink } else { pal.text_muted };
+        gpu.fill_squircle(
+            RectF::new(rr.x + 11.0, rr.y + (rr.h - 6.0) * 0.5, 6.0, 6.0),
+            3.0,
+            if active {
+                dot_c
+            } else {
+                color_rgba(if pal.is_light { 0x0f172a } else { 0xffffff }, 0.22)
+            },
+        );
+        gpu.draw_text(
+            pref.label(),
+            RectF::new(rr.x + 24.0, rr.y, rr.w - 48.0, rr.h),
+            12.5,
+            if active { 700 } else { 500 },
+            if active { pal.text_primary } else { pal.text_secondary },
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        if active {
+            gpu.draw_text(
+                "✓",
+                RectF::new(rr.right() - 24.0, rr.y, 16.0, rr.h),
+                12.0,
+                700,
+                pal.accent_ink,
+                false,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                false,
+            );
+        }
+        frame.push_hit(rr, UiAction::SetTranslationSourcePref(pref), true);
         cy += row_h;
     }
 }
@@ -7241,11 +7505,15 @@ pub fn handle_action(
         IsZoomed, PostMessageW, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
     };
 
+    // Any click that is not focusing a text input releases keyboard
+    // focus, so playback shortcuts (Space etc.) work after clicking
+    // play/buttons instead of typing into a stale search box.
+    if !matches!(action, UiAction::FocusInput(_)) {
+        state.focused_input = InputField::None;
+        state.input_all_selected = false;
+    }
     match action {
-        UiAction::None | UiAction::Occlude => {
-            state.focused_input = InputField::None;
-            state.input_all_selected = false;
-        }
+        UiAction::None | UiAction::Occlude => {}
         UiAction::Nav(v) => state.navigate_to(v),
         UiAction::Back => state.navigate_back(),
         UiAction::FocusInput(f) => {
@@ -7400,6 +7668,13 @@ pub fn handle_action(
         }
         UiAction::ToggleLyricsTranslation => {
             state.settings.lyrics_translation = !state.settings.lyrics_translation;
+            if state.settings.lyrics_translation
+                && state.translation_source_pref == TranslationSourcePref::Off
+            {
+                state.translation_source_pref = TranslationSourcePref::Auto;
+            } else if !state.settings.lyrics_translation {
+                state.translation_source_pref = TranslationSourcePref::Off;
+            }
             state.save_settings();
             state.clear_blur_lyrics_flag = true;
             if state.settings.lyrics_translation
@@ -7508,6 +7783,7 @@ pub fn handle_action(
             state.refresh_spotify_devices();
         }
         UiAction::ToggleLyricsSourceMenu(ax, ay, open_up) => {
+            state.translation_source_menu = None;
             if state.lyrics_source_menu.is_some() {
                 state.lyrics_source_menu = None;
             } else {
@@ -7521,12 +7797,38 @@ pub fn handle_action(
             state.clear_blur_lyrics_flag = true;
             let now = Instant::now();
             state.toast = Some((
-                format!("已切換詞源：{}", pref.label()),
+                format!("已切換歌詞來源：{}", pref.label()),
                 false,
                 now,
                 now + std::time::Duration::from_secs(3),
             ));
             state.refetch_current_lyrics();
+        }
+        UiAction::ToggleTranslationSourceMenu(ax, ay, open_up) => {
+            state.lyrics_source_menu = None;
+            if state.translation_source_menu.is_some() {
+                state.translation_source_menu = None;
+            } else {
+                state.translation_source_menu = Some((ax, ay, open_up));
+            }
+        }
+        UiAction::CloseTranslationSourceMenu => state.translation_source_menu = None,
+        UiAction::SetTranslationSourcePref(pref) => {
+            state.translation_source_menu = None;
+            state.translation_source_pref = pref;
+            state.settings.lyrics_translation = pref != TranslationSourcePref::Off;
+            state.save_settings();
+            state.clear_blur_lyrics_flag = true;
+            let now = Instant::now();
+            state.toast = Some((
+                format!("已切換翻譯來源：{}", pref.label()),
+                false,
+                now,
+                now + std::time::Duration::from_secs(3),
+            ));
+            if pref != TranslationSourcePref::Off {
+                state.refetch_current_lyrics();
+            }
         }
     }
 }

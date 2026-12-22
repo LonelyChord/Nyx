@@ -9,6 +9,7 @@ use crate::am_agent::AgentTrack;
 use crate::spotify_player;
 use crate::spotify_soloist;
 use crate::state::{ArtistDetail, CollectionCard, CollectionDetail, ShelfData};
+use futures_util::StreamExt;
 use librespot_core::session::Session;
 use librespot_core::SpotifyUri;
 use librespot_metadata::album::Album;
@@ -696,37 +697,106 @@ pub async fn fetch_library() -> Result<
     let session = require_session().await?;
     let user = session.username();
 
-    let (root_res, col_res, recent_raw, profile_res) = tokio::join!(
-        session.spclient().get_rootlist(0, Some(80)),
-        spclient_json_post(
-            &session,
-            "/collection/v2/paging",
-            json!({ "username": user, "set": "collection", "limit": 60 }),
-        ),
-        fetch_recently_played_raw(&session),
-        session.spclient().get_user_profile(&user, Some(20), Some(10)),
-    );
-
-    // 1. Playlists from rootlist + public profile playlists
+    // Page through the rootlist and the collection instead of truncating at
+    // 80 playlists / 60 collection items. Caps guard against runaway loops;
+    // a failed later page keeps what was already fetched (logged, not silent).
+    const MAX_LIBRARY_ITEMS: usize = 10_000;
     let mut playlist_ids: Vec<String> = Vec::new();
     let mut seen_pl = HashSet::new();
-
-    if let Ok(bytes) = root_res {
-        if let Ok(msg) = ProtoSelectedListContent::parse_from_bytes(&bytes) {
-            if let Ok(list) = SelectedListContent::try_from(&msg) {
-                for item in list.contents.items.iter() {
-                    if let SpotifyUri::Playlist { id, .. } = item.id {
-                        if let Ok(b62) = id.to_base62() {
-                            if seen_pl.insert(b62.clone()) {
-                                playlist_ids.push(b62);
+    {
+        let mut offset: usize = 0;
+        loop {
+            match session.spclient().get_rootlist(offset, Some(80)).await {
+                Ok(bytes) => {
+                    let mut page_items = 0usize;
+                    if let Ok(msg) = ProtoSelectedListContent::parse_from_bytes(&bytes) {
+                        if let Ok(list) = SelectedListContent::try_from(&msg) {
+                            page_items = list.contents.items.len();
+                            for item in list.contents.items.iter() {
+                                if let SpotifyUri::Playlist { id, .. } = item.id {
+                                    if let Ok(b62) = id.to_base62() {
+                                        if seen_pl.insert(b62.clone()) {
+                                            playlist_ids.push(b62);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
+                    if page_items < 80 || playlist_ids.len() >= MAX_LIBRARY_ITEMS {
+                        break;
+                    }
+                    offset += 80;
+                }
+                Err(e) => {
+                    eprintln!("[spotify] rootlist page at offset {offset} failed: {e}");
+                    break;
                 }
             }
         }
     }
 
+    let mut liked_track_uris: Vec<String> = Vec::new();
+    let mut saved_album_uris: Vec<String> = Vec::new();
+    {
+        let mut offset: u64 = 0;
+        let mut prev_first_uri = String::new();
+        loop {
+            let page = spclient_json_post(
+                &session,
+                "/collection/v2/paging",
+                json!({ "username": user, "set": "collection", "limit": 60, "offset": offset }),
+            )
+            .await;
+            match page {
+                Ok(cv) => {
+                    let items = cv
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    // If the endpoint ignores offset it would return the same
+                    // first page forever; detect that and stop.
+                    let first_uri = items
+                        .first()
+                        .and_then(|it| it.get("uri"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if offset > 0 && !first_uri.is_empty() && first_uri == prev_first_uri {
+                        break;
+                    }
+                    prev_first_uri = first_uri;
+                    for it in &items {
+                        if let Some(u) = it.get("uri").and_then(Value::as_str) {
+                            if u.starts_with("spotify:track:") {
+                                liked_track_uris.push(u.to_string());
+                            } else if u.starts_with("spotify:album:") {
+                                saved_album_uris.push(u.to_string());
+                            }
+                        }
+                    }
+                    if items.len() < 60
+                        || liked_track_uris.len() + saved_album_uris.len() >= MAX_LIBRARY_ITEMS
+                    {
+                        break;
+                    }
+                    offset += items.len() as u64;
+                }
+                Err(e) => {
+                    eprintln!("[spotify] collection page at offset {offset} failed: {e}");
+                    break;
+                }
+            }
+        }
+    }
+
+    let (recent_raw, profile_res) = tokio::join!(
+        fetch_recently_played_raw(&session),
+        session.spclient().get_user_profile(&user, Some(20), Some(10)),
+    );
+
+    // 1. Playlists from rootlist + public profile playlists
     let mut playlists: Vec<CollectionCard> = Vec::new();
     if let Ok(pbytes) = profile_res {
         if let Ok(pv) = serde_json::from_slice::<Value>(&pbytes) {
@@ -752,39 +822,32 @@ pub async fn fetch_library() -> Result<
         }
     }
 
-    // Resolve rootlist playlist details (up to 24 playlists)
-    for pid in playlist_ids.into_iter().take(24) {
-        if let Ok(uri) = SpotifyUri::from_uri(&format!("spotify:playlist:{pid}")) {
-            if let Ok(pl) = Playlist::get(&session, &uri).await {
-                if !pl.name().is_empty() {
-                    playlists.push(CollectionCard {
-                        id: pid,
-                        col_type: "spotify-playlist".to_string(),
-                        name: pl.name().to_string(),
-                        subtitle: format!("{} 首歌曲", pl.length.max(0)),
-                        artwork: image_url_from_playlist(&pl),
-                    });
+    let fetched_playlists: Vec<CollectionCard> = futures_util::stream::iter(
+        playlist_ids.into_iter().map(|pid| {
+            let sess = session.clone();
+            async move {
+                let uri = SpotifyUri::from_uri(&format!("spotify:playlist:{pid}")).ok()?;
+                let pl = Playlist::get(&sess, &uri).await.ok()?;
+                if pl.name().is_empty() {
+                    return None;
                 }
+                Some(CollectionCard {
+                    id: pid,
+                    col_type: "spotify-playlist".to_string(),
+                    name: pl.name().to_string(),
+                    subtitle: format!("{} 首歌曲", pl.length.max(0)),
+                    artwork: image_url_from_playlist(&pl),
+                })
             }
-        }
-    }
+        }),
+    )
+    .buffer_unordered(6)
+    .filter_map(|x| async move { x })
+    .collect()
+    .await;
+    playlists.extend(fetched_playlists);
 
-    // 2. Liked songs + saved albums from collection/v2/paging (with context-resolve fallback)
-    let mut liked_track_uris: Vec<String> = Vec::new();
-    let mut saved_album_uris: Vec<String> = Vec::new();
-    if let Ok(cv) = col_res {
-        if let Some(items) = cv.get("items").and_then(Value::as_array) {
-            for it in items {
-                if let Some(u) = it.get("uri").and_then(Value::as_str) {
-                    if u.starts_with("spotify:track:") {
-                        liked_track_uris.push(u.to_string());
-                    } else if u.starts_with("spotify:album:") {
-                        saved_album_uris.push(u.to_string());
-                    }
-                }
-            }
-        }
-    }
+    // 2. Liked songs + saved albums (context-resolve fallback if paging was empty)
     if liked_track_uris.is_empty() {
         let col_uri = format!("spotify:user:{user}:collection");
         if let Ok(ctx) = session.spclient().get_context(&col_uri).await {
@@ -795,13 +858,13 @@ pub async fn fetch_library() -> Result<
                             && !liked_track_uris.iter().any(|x| x == u)
                         {
                             liked_track_uris.push(u.to_string());
-                            if liked_track_uris.len() >= 60 {
+                            if liked_track_uris.len() >= 10_000 {
                                 break;
                             }
                         }
                     }
                 }
-                if liked_track_uris.len() >= 60 {
+                if liked_track_uris.len() >= 10_000 {
                     break;
                 }
             }
@@ -948,7 +1011,7 @@ pub async fn fetch_collection_detail(
             if let Ok(pl) = Playlist::get(&session, &uri).await {
                 let track_uris: Vec<String> = pl
                     .tracks()
-                    .take(100)
+                    .take(10_000)
                     .filter_map(|u| u.to_uri().ok())
                     .collect();
                 let resolved = batch_fetch_tracks(&session, &track_uris).await;
@@ -982,7 +1045,7 @@ pub async fn fetch_collection_detail(
             .flat_map(|p| p.tracks.iter())
             .filter_map(|t| t.uri.as_ref())
             .filter(|u| u.starts_with("spotify:track:"))
-            .take(80)
+            .take(10_000)
             .cloned()
             .collect();
         let resolved = batch_fetch_tracks(&session, &track_uris).await;
@@ -1173,14 +1236,36 @@ pub async fn get_playback_state() -> Result<SpotifyPlaybackState, String> {
 
     let is_paused = ps.get("is_paused").and_then(Value::as_bool).unwrap_or(true);
     let is_playing = ps.get("is_playing").and_then(Value::as_bool).unwrap_or(false) && !is_paused;
-    let pos_ms = ps
+    let raw_pos_ms = ps
         .get("position_as_of_timestamp")
         .and_then(|p| p.as_u64().or_else(|| p.as_str().and_then(|s| s.parse().ok())))
-        .unwrap_or(0);
+        .unwrap_or(0) as f64;
+    let ts_ms = ps
+        .get("timestamp")
+        .and_then(|t| t.as_u64().or_else(|| t.as_str().and_then(|s| s.parse().ok())))
+        .unwrap_or(0) as f64;
+    let speed = ps
+        .get("playback_speed")
+        .and_then(Value::as_f64)
+        .unwrap_or(if is_playing { 1.0 } else { 0.0 });
     let dur_ms = ps
         .get("duration")
         .and_then(|d| d.as_u64().or_else(|| d.as_str().and_then(|s| s.parse().ok())))
         .unwrap_or(0);
+    let mut pos_ms = raw_pos_ms;
+    if is_playing && ts_ms > 1_000_000_000_000.0 && speed > 0.0 {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(ts_ms);
+        let delta = now_ms - ts_ms;
+        if (-5_000.0..=3_600_000.0).contains(&delta) {
+            pos_ms = (raw_pos_ms + delta * speed).max(0.0);
+        }
+    }
+    if dur_ms > 0 {
+        pos_ms = pos_ms.min(dur_ms as f64);
+    }
     let opts = ps.get("options");
     let shuffle = opts
         .and_then(|o| o.get("shuffling_context"))
@@ -1237,12 +1322,22 @@ pub async fn get_devices() -> Result<Vec<SpotifyDevice>, String> {
                         .and_then(Value::as_str)
                         .unwrap_or("Spotify 裝置")
                         .to_string();
-                    if id == &self_id
-                        || (soloist_on && name == spotify_soloist::SOLOIST_DEVICE_NAME)
-                    {
+                    // Soloist ("Nyx Soloist") and librespot ("Nyx (PC)") are
+                    // distinct devices. Never merge the librespot cluster
+                    // entry into the Soloist entry (that rewrote Soloist's id
+                    // and broke transfer back to it); keep "soloist-local" so
+                    // transfer_playback routes to the Soloist engine.
+                    if soloist_on && name == spotify_soloist::SOLOIST_DEVICE_NAME {
                         if let Some(first) = devs.first_mut() {
-                            first.id = id.clone();
                             first.is_active = active_id.is_empty() || active_id == id;
+                        }
+                        continue;
+                    }
+                    if id == &self_id {
+                        if !soloist_on {
+                            if let Some(first) = devs.first_mut() {
+                                first.is_active = active_id.is_empty() || active_id == id;
+                            }
                         }
                         continue;
                     }
@@ -1293,14 +1388,36 @@ pub async fn play_tracks(
     shuffle: bool,
     _preferred_device: Option<&str>,
 ) -> Result<(), String> {
-    let uris: Vec<String> = tracks
-        .iter()
-        .filter(|t| !t.id.is_empty())
-        .take(100)
-        .map(|t| format!("spotify:track:{}", t.id))
-        .collect();
-    if spotify_soloist::is_running() || spotify_soloist::has_api_key() {
-        return spotify_soloist::play_tracks(&uris, start_idx, shuffle);
+    // Map start_idx through the empty-id filter so filtering cannot shift
+    // playback to the wrong song; no 100-track truncation (Soloist queues in
+    // windows, librespot loads the full list). Cap only as a runaway guard,
+    // keeping a window around the start track if it is ever hit.
+    const MAX_PLAY_TRACKS: usize = 10_000;
+    let mut uris: Vec<String> = Vec::new();
+    let mut mapped_start: Option<usize> = None;
+    for (i, t) in tracks.iter().enumerate() {
+        if t.id.is_empty() {
+            continue;
+        }
+        if mapped_start.is_none() && i >= start_idx {
+            mapped_start = Some(uris.len());
+        }
+        uris.push(format!("spotify:track:{}", t.id));
+    }
+    let mut start_idx = mapped_start.unwrap_or_else(|| uris.len().saturating_sub(1));
+    if uris.len() > MAX_PLAY_TRACKS {
+        let lo = start_idx.saturating_sub(100).min(uris.len() - MAX_PLAY_TRACKS);
+        uris = uris[lo..lo + MAX_PLAY_TRACKS].to_vec();
+        start_idx -= lo;
+    }
+    if spotify_soloist::is_ready() {
+        let kept: Vec<_> = tracks.iter().filter(|t| !t.id.is_empty()).cloned().collect();
+        let kept = if kept.len() > MAX_PLAY_TRACKS {
+            let lo = start_idx.saturating_sub(100).min(kept.len() - MAX_PLAY_TRACKS);
+            kept[lo..lo + MAX_PLAY_TRACKS].to_vec()
+        } else { kept };
+        let idx = start_idx.min(kept.len().saturating_sub(1));
+        return spotify_soloist::play_tracks(&kept, idx, shuffle);
     }
     spotify_player::play_tracks_direct(uris, start_idx, shuffle)
 }
@@ -1317,14 +1434,17 @@ pub async fn play_collection(
     } else {
         format!("spotify:playlist:{id}")
     };
-    if spotify_soloist::is_running() || spotify_soloist::has_api_key() {
+    // Spotify's own logic: load the context on the device; the queue
+    // (context tracks + manual queue) then lives in Spotify and syncs
+    // to the phone. Own-queue play_tracks is only for track clicks.
+    if spotify_soloist::is_ready() {
         return spotify_soloist::play_context(&uri, false);
     }
     spotify_player::play_context_direct(uri, 0, false)
 }
 
 pub async fn control(action: &str, value: Option<f64>) -> Result<(), String> {
-    if spotify_soloist::is_running() || spotify_soloist::has_api_key() {
+    if spotify_soloist::is_ready() {
         return spotify_soloist::control(action, value);
     }
     spotify_player::control_local(action, value)
@@ -1332,10 +1452,10 @@ pub async fn control(action: &str, value: Option<f64>) -> Result<(), String> {
 
 pub async fn queue_track(track_id: &str) -> Result<(), String> {
     let uri = format!("spotify:track:{track_id}");
-    if spotify_soloist::is_running() || spotify_soloist::has_api_key() {
+    if spotify_soloist::is_ready() {
         return spotify_soloist::queue_track(&uri);
     }
-    spotify_player::play_tracks_direct(vec![uri], 0, false)
+    Err("純 librespot 模式暫不支援插入待播清單，請於設定頁啟用 Soloist 引擎".to_string())
 }
 
 pub async fn check_saved_track(track_id: &str) -> bool {
