@@ -15,9 +15,9 @@ fn find_profile_dir(out_dir: &Path) -> Option<PathBuf> {
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let src_tauri = manifest_dir.join("..").join("src-tauri");
-    let src_dll = src_tauri.join("c_proxy").join("amp_proxy.dll");
-    let app_manifest = src_tauri.join("app.manifest");
+    let assets_dir = manifest_dir.join("assets");
+    let src_dll = assets_dir.join("amp_proxy.dll");
+    let app_manifest = assets_dir.join("app.manifest");
 
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=src/shaders.hlsl");

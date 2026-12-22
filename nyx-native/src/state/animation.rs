@@ -1,0 +1,700 @@
+use super::*;
+
+impl AppState {
+    pub fn smooth_position_sec(&self) -> f64 {
+        if let Some(preview) = self.scrub_preview_sec {
+            return if self.snap.duration_sec > 0.0 {
+                preview.clamp(0.0, self.snap.duration_sec)
+            } else {
+                preview.max(0.0)
+            };
+        }
+        let base = self.snap.position_sec;
+        let est = if self.snap.playing {
+            let elapsed = self.snap_synced_at.elapsed().as_secs_f64();
+            if self.active_platform == ActivePlatform::Spotify && spotify_soloist::is_ready() {
+                base + elapsed
+            } else if self.active_platform == ActivePlatform::Spotify {
+                base + elapsed.min(3.5)
+            } else {
+                base + elapsed.min(1.5)
+            }
+        } else {
+            base
+        };
+        if self.snap.duration_sec > 0.0 {
+            est.clamp(0.0, self.snap.duration_sec)
+        } else {
+            est.max(0.0)
+        }
+    }
+
+    pub fn current_art_url(&self) -> String {
+        self.snap
+            .now_playing
+            .as_ref()
+            .map(|tr| {
+                if !tr.artwork.is_empty() {
+                    tr.artwork.clone()
+                } else {
+                    tr.artwork_small.clone()
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    /// Requests async background download + RGBA decode of an artwork URL or local path.
+    /// Main thread NEVER blocks on disk I/O or JPEG/PNG decoding!
+    pub fn ensure_art_loaded(&mut self, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() || self.art_decode_requested.contains(trimmed) {
+            return;
+        }
+        // Negative cache with TTL: a failed URL may be retried after 60s
+        // (e.g. transient network failure) instead of staying blank forever.
+        if let Some(failed_at) = self.art_failed_at.get(trimmed) {
+            if failed_at.elapsed() < Duration::from_secs(60) {
+                return;
+            }
+        }
+        self.art_failed_at.remove(trimmed);
+        if self.art_failed_at.len() > 512 {
+            self.art_failed_at
+                .retain(|_, t| t.elapsed() < Duration::from_secs(60));
+        }
+        self.art_decode_requested.insert(trimmed.to_string());
+        let key = trimmed.to_string();
+        let tx = self.tx.clone();
+        let rt = self.rt.clone();
+        let semaphore = Arc::clone(&self.art_semaphore);
+        rt.spawn(async move {
+            // Bound concurrent artwork download/decode work; extra requests
+            // wait here instead of all hitting disk/network at once.
+            let _permit = semaphore.acquire_owned().await;
+            let raw_bytes: Option<Vec<u8>> = if key.starts_with("data:image/") {
+                key.find("base64,").and_then(|pos| {
+                    use base64::Engine as _;
+                    let b64 = key[pos + 7..].trim();
+                    base64::engine::general_purpose::STANDARD.decode(b64).ok()
+                })
+            } else if key.starts_with("http://") || key.starts_with("https://") {
+                // Use existing disk cache via art_cache::get_or_fetch
+                let mut found = None;
+                for _ in 0..45 {
+                    if let Some(p) = art_cache::get_or_fetch(&key, &tokio::runtime::Handle::current()) {
+                        found = Some(p);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                found.and_then(|p| fs::read(&p).ok())
+            } else {
+                let clean = key.trim().trim_matches('"').trim_matches('\'');
+                let p = PathBuf::from(clean);
+                if p.exists() { fs::read(&p).ok() } else { None }
+            };
+
+            if let Some(bytes) = raw_bytes {
+                let key_c = key.clone();
+                let decoded = tokio::task::spawn_blocking(move || {
+                    let img = image::load_from_memory(&bytes).ok()?;
+                    // Cap decoded texture at 512x512 for razor-sharp covers with tiny VRAM!
+                    let img = if img.width() > 512 || img.height() > 512 {
+                        img.thumbnail(512, 512)
+                    } else {
+                        img
+                    };
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    Some(DecodedArt {
+                        url: key_c,
+                        width: w,
+                        height: h,
+                        rgba: rgba.into_raw(),
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(d) = decoded {
+                    let _ = tx.send(UiMsg::ArtDecoded(d));
+                    return;
+                }
+            }
+            let _ = tx.send(UiMsg::ArtDecodeFailed(key));
+        });
+    }
+
+    pub fn target_palette(&self) -> (u32, u32, u32) {
+        if self.active_platform == ActivePlatform::Spotify {
+            let def_ink = if self.settings.light_theme { 0x15803d } else { 0x1db954 };
+            let def_solid = 0x1db954;
+            let def_orb2 = 0x16a34a;
+            if !self.settings.dynamic_accent || self.snap.now_playing.is_none() {
+                return (def_ink, def_solid, def_orb2);
+            }
+        }
+        let def_ink = if self.settings.light_theme {
+            0x4338ca
+        } else {
+            0x818cf8
+        };
+        let def_solid = 0x4f46e5;
+        let def_orb2 = 0x5c80ff;
+
+        if !self.settings.dynamic_accent {
+            return (def_ink, def_solid, def_orb2);
+        }
+        let Some(ref tr) = self.snap.now_playing else {
+            return (def_ink, def_solid, def_orb2);
+        };
+        let is_light = self.settings.light_theme;
+        let u_small = if !tr.artwork_small.is_empty() {
+            tr.artwork_small.as_str()
+        } else {
+            tr.artwork.as_str()
+        };
+        let pal = art_cache::get_palette(u_small).or_else(|| art_cache::get_palette(&tr.artwork));
+        let primary = art_cache::parse_hex_rgb(&tr.bg_color)
+            .and_then(|rgb| art_cache::boost_and_tune_accent(rgb, is_light))
+            .or_else(|| pal.and_then(|(p1, _)| art_cache::boost_and_tune_accent(p1, is_light)));
+        let orb2 = pal
+            .and_then(|(_, p2)| art_cache::boost_and_tune_accent(p2, is_light))
+            .map(|(ink, _)| ink)
+            .unwrap_or(def_orb2);
+        if let Some((ink, solid)) = primary {
+            (ink, solid, orb2)
+        } else {
+            (def_ink, def_solid, orb2)
+        }
+    }
+
+    pub fn current_active_lyric_idx(&self) -> Option<usize> {
+        if self.lyrics_lines.is_empty() {
+            return None;
+        }
+        let pos_ms = (self.smooth_position_sec() * 1000.0) as i64 + 140;
+        let mut active = None;
+        for (i, line) in self.lyrics_lines.iter().enumerate() {
+            if let Some(st) = line.start {
+                if pos_ms >= st {
+                    active = Some(i);
+                } else {
+                    break;
+                }
+            }
+        }
+        active
+    }
+
+    /// Advances all 240Hz springs, Continuity FLIP tracks, dynamic colors, and scroll physics.
+    /// Returns `true` if another VSync frame should be rendered immediately (0% idle CPU when false!).
+    pub fn step_animations(&mut self) -> bool {
+        let now = Instant::now();
+        let raw_dt = now.duration_since(self.last_frame_at).as_secs_f32();
+        let dt = if raw_dt < 0.0005 {
+            0.0
+        } else {
+            self.last_frame_at = now;
+            raw_dt.min(0.033)
+        };
+
+        let mut active = false;
+
+        self.imm_anim = self.imm_track.sample(now);
+        if self.imm_track.is_active(now) {
+            active = true;
+        }
+        self.cinema_anim = self.cinema_track.sample(now);
+        if self.cinema_track.is_active(now) {
+            active = true;
+        }
+        self.cinema_collapse_anim = self.cinema_collapse_track.sample(now);
+        if self.cinema_collapse_track.is_active(now) {
+            active = true;
+        }
+        self.imm_tab_pill_anim = self.imm_tab_pill_track.sample(now);
+        if self.imm_tab_pill_track.is_active(now) {
+            active = true;
+        }
+        self.page_trans_anim = self.page_trans_track.sample(now);
+        if self.page_trans_track.is_active(now) {
+            active = true;
+        }
+        if let Some(ref f) = self.artwork_flight {
+            if f.track.is_active(now) {
+                active = true;
+            } else {
+                self.artwork_flight = None;
+            }
+        }
+
+        // Smooth dynamic jewel accent lerp
+        let (ink_u32, solid_u32, orb2_u32) = self.target_palette();
+        let ink_t = rgb_u32_to_f32(ink_u32);
+        let solid_t = rgb_u32_to_f32(solid_u32);
+        let orb2_t = rgb_u32_to_f32(orb2_u32);
+        let c_step = 1.0 - (-6.5 * dt).exp();
+        for i in 0..3 {
+            if (self.accent_ink_cur[i] - ink_t[i]).abs() > 0.002 {
+                self.accent_ink_cur[i] += (ink_t[i] - self.accent_ink_cur[i]) * c_step;
+                active = true;
+            } else {
+                self.accent_ink_cur[i] = ink_t[i];
+            }
+            if (self.accent_solid_cur[i] - solid_t[i]).abs() > 0.002 {
+                self.accent_solid_cur[i] += (solid_t[i] - self.accent_solid_cur[i]) * c_step;
+                active = true;
+            } else {
+                self.accent_solid_cur[i] = solid_t[i];
+            }
+            if (self.orb2_cur[i] - orb2_t[i]).abs() > 0.002 {
+                self.orb2_cur[i] += (orb2_t[i] - self.orb2_cur[i]) * c_step;
+                active = true;
+            } else {
+                self.orb2_cur[i] = orb2_t[i];
+            }
+        }
+
+        // Living FP16 aurora phase + smooth 240Hz playback clock
+        if self.snap.playing {
+            if self.settings.ambient_glow && self.settings.fluid_motion {
+                self.fluid_phase = (self.fluid_phase + dt * 0.42) % (std::f32::consts::TAU * 8.0);
+            }
+            active = true;
+        }
+
+        let speed = self.settings.anim_speed;
+        let dt_spring = if speed <= 0.01 {
+            1.0
+        } else {
+            (dt * speed.clamp(0.4, 2.5)).min(0.08)
+        };
+        let dt_scroll = if speed <= 0.01 {
+            1.0
+        } else {
+            (dt * speed.clamp(0.65, 2.2)).min(0.08)
+        };
+
+        // Smooth 240Hz wheel scroll springs
+        if self.page_scroll.step(dt_scroll, SPRING_PAGE_SCROLL, 0.25, 1.0) {
+            active = true;
+        }
+        if self.sidebar_scroll.step(dt_scroll, SPRING_PAGE_SCROLL, 0.25, 1.0) {
+            active = true;
+        }
+        if self.queue_scroll.step(dt_scroll, SPRING_PAGE_SCROLL, 0.25, 1.0) {
+            active = true;
+        }
+
+        // Tactile Play/Pause press spring
+        self.play_press_spring
+            .set_target(if self.play_pressed { 0.92 } else { 1.0 });
+        let pp = if self.play_pressed {
+            SPRING_PRESS_IN
+        } else {
+            SPRING_PRESS_OUT
+        };
+        if self.play_press_spring.step(dt_spring, pp, 0.001, 0.005) {
+            active = true;
+        }
+
+        // AM-Light second-order Spring1D per-line lyrics focus & true Gaussian blur springs
+        if (self.imm_anim > 0.05 || self.cinema_anim > 0.05) && !self.lyrics_lines.is_empty() {
+            let n = self.lyrics_lines.len();
+            if self.lyric_focus_springs.len() != n {
+                self.lyric_focus_springs = vec![Spring1D::settled(0.0); n];
+                self.lyric_blur_springs = vec![Spring1D::settled(2.2); n];
+            }
+            let active_idx = self.current_active_lyric_idx();
+            let hov = self.hovered_lyric_idx;
+            for i in 0..n {
+                let is_act = active_idx == Some(i);
+                let is_hov = hov == Some(i);
+                let dist = active_idx.map(|a| a.abs_diff(i)).unwrap_or(99);
+                self.lyric_focus_springs[i].set_target(if is_act { 1.0 } else { 0.0 });
+                let t_blur = if is_act || is_hov {
+                    0.0
+                } else {
+                    match dist {
+                        1 => 1.5,
+                        2 => 2.5,
+                        3 => 3.5,
+                        _ => 4.5,
+                    }
+                };
+                self.lyric_blur_springs[i].set_target(t_blur);
+                if self.lyric_focus_springs[i].step(dt_spring, SPRING_LYRIC_FOCUS, 0.002, 0.01) {
+                    active = true;
+                }
+                if self.lyric_blur_springs[i].step(dt_spring, SPRING_LYRIC_BLUR, 0.02, 0.05) {
+                    active = true;
+                }
+            }
+            if self.lyrics_scroll_spring.step(dt_scroll, SPRING_LYRIC_SCROLL, 0.25, 1.0) {
+                active = true;
+            }
+        }
+
+        if let Some((_, _, started, until)) = self.toast {
+            if now.duration_since(started).as_secs_f32() < 0.35
+                || until.saturating_duration_since(now).as_secs_f32() < 0.35
+            {
+                active = true;
+            }
+        }
+        if let Some(ref m) = self.track_menu {
+            if now.duration_since(m.opened_at).as_secs_f32() < 0.24 {
+                active = true;
+            }
+        }
+        if let Some(ref m) = self.create_playlist_modal {
+            if now.duration_since(m.opened_at).as_secs_f32() < 0.24 {
+                active = true;
+            }
+        }
+
+        active
+    }
+
+    // ---- Navigation & Continuity Transitions ----
+
+    #[inline]
+    pub fn anim_dur(&self, base_s: f32) -> f32 {
+        let spd = self.settings.anim_speed;
+        if spd <= 0.01 {
+            0.001
+        } else {
+            (base_s / spd.clamp(0.4, 2.5)).max(0.02)
+        }
+    }
+
+    /// Returns the currently highlighted text slice (UTF-16 accurate) or active input text when selected.
+    pub fn selected_text_string(&self) -> Option<String> {
+        if let Some(ref sel) = self.text_selection {
+            let lo = sel.anchor.min(sel.caret);
+            let hi = sel.anchor.max(sel.caret);
+            if hi > lo {
+                let u16s: Vec<u16> = sel.text.encode_utf16().collect();
+                let hi_c = hi.min(u16s.len());
+                let lo_c = lo.min(hi_c);
+                if hi_c > lo_c {
+                    return Some(String::from_utf16_lossy(&u16s[lo_c..hi_c]));
+                }
+            }
+        }
+        if self.input_all_selected {
+            let s = match self.focused_input {
+                InputField::Search => self.search_query.as_str(),
+                InputField::DisplayName => self.display_name_input.as_str(),
+                InputField::AvatarUrl => self.avatar_url_input.as_str(),
+                InputField::NewPlaylistName => self.new_playlist_input.as_str(),
+                InputField::SpotifyClientId => self.spotify_client_id_input.as_str(),
+                InputField::AppleToken => self.apple_token_input.as_str(),
+                InputField::None => "",
+            };
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+        None
+    }
+
+    pub fn trigger_page_transition(&mut self, dir: PageTransitionDir, dur_s: f32) {
+        let now = Instant::now();
+        self.need_stage_snapshot = true;
+        self.page_trans_dir = dir;
+        self.page_trans_track = AnimTrack::settled(0.0, now);
+        self.page_trans_track
+            .set_target(1.0, self.anim_dur(dur_s), EaseKind::NyxSpring, now);
+        self.page_trans_anim = 0.0;
+    }
+
+    pub fn navigate_to(&mut self, view: ActiveView) {
+        self.text_selection = None;
+        let dir = if matches!(view, ActiveView::Detail | ActiveView::Artist) {
+            PageTransitionDir::Forward
+        } else {
+            PageTransitionDir::Tab
+        };
+        if self.active_view != view {
+            if !self.immersive_open && !self.cinema_mode {
+                self.trigger_page_transition(dir, if dir == PageTransitionDir::Forward { 0.40 } else { 0.30 });
+            }
+            self.nav_history.push(self.active_view);
+            self.nav_scroll_history.push(self.page_scroll.pos);
+            if self.nav_history.len() > 24 {
+                self.nav_history.remove(0);
+                self.nav_scroll_history.remove(0);
+            }
+            self.active_view = view;
+            self.page_scroll.snap(0.0);
+        }
+        if self.immersive_open || self.cinema_mode {
+            self.set_immersive(false);
+        }
+        self.focused_input = InputField::None;
+        self.input_all_selected = false;
+    }
+
+    pub fn navigate_back(&mut self) {
+        let Some(prev) = self.nav_history.pop() else {
+            return;
+        };
+        self.text_selection = None;
+        let prev_scroll = self.nav_scroll_history.pop().unwrap_or(0.0);
+        let leaving_detail = self.active_view == ActiveView::Detail;
+
+        // Launch reverse 1:1 Shared-Element FLIP from Detail Hero -> Origin Card!
+        if leaving_detail && self.settings.anim_speed > 0.01 {
+            if let (Some(from_rect), Some(ref detail)) = (self.rect_detail_hero, &self.detail) {
+                let target_key = self.detail_source_card_key.clone().filter(|k| self.card_rects.contains_key(k));
+                if let Some(key) = target_key {
+                    let now = Instant::now();
+                    let to_r = if key.starts_with("sb:") { 6.0 } else { 10.0 };
+                    let dur = self.anim_dur(0.40);
+                    self.artwork_flight = Some(ArtworkFlight {
+                        from_rect,
+                        from_radius: 16.0,
+                        to_radius: to_r,
+                        artwork_url: detail.artwork.clone(),
+                        target: FlightTarget::Card(key),
+                        track: {
+                            let mut t = AnimTrack::settled(0.0, now);
+                            t.set_target(1.0, dur, EaseKind::NyxSpring, now);
+                            t
+                        },
+                    });
+                }
+            }
+        }
+
+        self.trigger_page_transition(PageTransitionDir::Back, 0.38);
+        self.active_view = prev;
+        self.page_scroll.snap(prev_scroll);
+        self.focused_input = InputField::None;
+        self.input_all_selected = false;
+    }
+
+    pub fn set_immersive(&mut self, open: bool) {
+        let now = Instant::now();
+        if open == self.immersive_open && !self.cinema_mode {
+            return;
+        }
+        self.text_selection = None;
+        let art_url = self.current_art_url();
+        let d_imm = self.anim_dur(0.42);
+        let d_cin = self.anim_dur(0.38);
+        if open {
+            if !art_url.is_empty() && self.settings.anim_speed > 0.01 {
+                if let Some(from) = self.rect_dock_cover {
+                    let df = self.anim_dur(0.44);
+                    self.artwork_flight = Some(ArtworkFlight {
+                        from_rect: from,
+                        from_radius: 9.0,
+                        to_radius: 18.0,
+                        artwork_url: art_url,
+                        target: FlightTarget::ImmersiveCover,
+                        track: {
+                            let mut t = AnimTrack::settled(0.0, now);
+                            t.set_target(1.0, df, EaseKind::NyxSpring, now);
+                            t
+                        },
+                    });
+                }
+            }
+            self.immersive_open = true;
+            self.cinema_mode = false;
+            self.imm_track.set_target(1.0, d_imm, EaseKind::NyxSpring, now);
+            self.cinema_track.set_target(0.0, d_cin, EaseKind::NyxSpring, now);
+        } else {
+            let from = if self.cinema_mode {
+                self.rect_cin_cover.or(self.rect_imm_cover)
+            } else {
+                self.rect_imm_cover
+            };
+            if !art_url.is_empty() && self.settings.anim_speed > 0.01 {
+                if let Some(fr) = from {
+                    let df = self.anim_dur(0.42);
+                    self.artwork_flight = Some(ArtworkFlight {
+                        from_rect: fr,
+                        from_radius: if self.cinema_mode { 16.0 } else { 18.0 },
+                        to_radius: 9.0,
+                        artwork_url: art_url,
+                        target: FlightTarget::DockCover,
+                        track: {
+                            let mut t = AnimTrack::settled(0.0, now);
+                            t.set_target(1.0, df, EaseKind::NyxSpring, now);
+                            t
+                        },
+                    });
+                }
+            }
+            self.immersive_open = false;
+            self.cinema_mode = false;
+            self.imm_track.set_target(0.0, d_cin, EaseKind::NyxSpring, now);
+            self.cinema_track.set_target(0.0, d_cin, EaseKind::NyxSpring, now);
+        }
+    }
+
+    pub fn set_cinema(&mut self, open: bool) {
+        let now = Instant::now();
+        if open == self.cinema_mode {
+            return;
+        }
+        self.text_selection = None;
+        let art_url = self.current_art_url();
+        if open {
+            if !art_url.is_empty() && self.settings.anim_speed > 0.01 {
+                let from = self.rect_imm_cover.or(self.rect_dock_cover);
+                if let Some(fr) = from {
+                    let df = self.anim_dur(0.48);
+                    self.artwork_flight = Some(ArtworkFlight {
+                        from_rect: fr,
+                        from_radius: if self.immersive_open { 18.0 } else { 9.0 },
+                        to_radius: 16.0,
+                        artwork_url: art_url,
+                        target: FlightTarget::CinemaCover,
+                        track: {
+                            let mut t = AnimTrack::settled(0.0, now);
+                            t.set_target(1.0, df, EaseKind::NyxSpring, now);
+                            t
+                        },
+                    });
+                }
+            }
+            self.immersive_open = true;
+            self.cinema_mode = true;
+            let d1 = self.anim_dur(0.36);
+            let d2 = self.anim_dur(0.46);
+            self.imm_track.set_target(1.0, d1, EaseKind::NyxSpring, now);
+            self.cinema_track.set_target(1.0, d2, EaseKind::NyxSpring, now);
+            self.audio_device = win_audio::get_default_output_device();
+        } else {
+            if !art_url.is_empty() && self.settings.anim_speed > 0.01 {
+                if let Some(fr) = self.rect_cin_cover {
+                    let df = self.anim_dur(0.44);
+                    self.artwork_flight = Some(ArtworkFlight {
+                        from_rect: fr,
+                        from_radius: 16.0,
+                        to_radius: 18.0,
+                        artwork_url: art_url,
+                        target: FlightTarget::ImmersiveCover,
+                        track: {
+                            let mut t = AnimTrack::settled(0.0, now);
+                            t.set_target(1.0, df, EaseKind::NyxSpring, now);
+                            t
+                        },
+                    });
+                }
+            }
+            self.cinema_mode = false;
+            let d2 = self.anim_dur(0.42);
+            self.cinema_track.set_target(0.0, d2, EaseKind::NyxSpring, now);
+        }
+    }
+
+    pub fn set_immersive_tab(&mut self, tab: ImmersiveTab) {
+        let now = Instant::now();
+        self.immersive_tab = tab;
+        let target = if tab == ImmersiveTab::Queue { 1.0 } else { 0.0 };
+        let dur = self.anim_dur(0.36);
+        self.imm_tab_pill_track
+            .set_target(target, dur, EaseKind::PillSpring, now);
+    }
+
+    pub fn toggle_cinema_panel(&mut self, tab: ImmersiveTab) {
+        let now = Instant::now();
+        if !self.cinema_right_collapsed && self.immersive_tab == tab {
+            self.cinema_right_collapsed = true;
+            let dur = self.anim_dur(0.44);
+            self.cinema_collapse_track
+                .set_target(1.0, dur, EaseKind::NyxSpring, now);
+        } else {
+            self.set_immersive_tab(tab);
+            if self.cinema_right_collapsed {
+                self.cinema_right_collapsed = false;
+                let dur = self.anim_dur(0.44);
+                self.cinema_collapse_track
+                    .set_target(0.0, dur, EaseKind::NyxSpring, now);
+            }
+        }
+    }
+
+    // ---- Sliders & Lyrics Scrollbar (SetCapture 240Hz Dragging) ----
+
+    pub fn apply_slider(&mut self, target: DragTarget, mouse_x: f32, mouse_y: f32) {
+        if target == DragTarget::LyricsScroll {
+            let Some(r) = self.rect_lyrics_track else {
+                return;
+            };
+            if r.h <= 1.0 || self.lyrics_scroll_max <= 0.0 {
+                return;
+            }
+            let frac = ((mouse_y - r.y) / r.h).clamp(0.0, 1.0);
+            let next = frac * self.lyrics_scroll_max;
+            self.lyrics_scroll_spring.snap(next);
+            self.lyrics_scroll_initialized = true;
+            self.manual_lyrics_scroll_until = Some(Instant::now() + Duration::from_secs(5));
+            return;
+        }
+        let rect = match target {
+            DragTarget::DockSeek => self.rect_dock_seek,
+            DragTarget::DockVol => self.rect_dock_vol,
+            DragTarget::CinemaSeek => self.rect_cin_seek,
+            DragTarget::CinemaVol => self.rect_cin_vol,
+            DragTarget::LyricsScroll | DragTarget::None => None,
+        };
+        let Some(r) = rect else { return; };
+        if r.w <= 1.0 {
+            return;
+        }
+        let frac = ((mouse_x - r.x) / r.w).clamp(0.0, 1.0) as f64;
+        match target {
+            DragTarget::DockSeek | DragTarget::CinemaSeek => {
+                if self.snap.duration_sec > 0.0 {
+                    self.scrub_preview_sec = Some(self.snap.duration_sec * frac);
+                    self.manual_lyrics_scroll_until = None;
+                }
+            }
+            DragTarget::DockVol | DragTarget::CinemaVol => {
+                self.snap.volume = frac;
+                self.settings.volume = frac;
+                let now = Instant::now();
+                if now.duration_since(self.last_vol_ipc_at) >= Duration::from_millis(35) {
+                    self.last_vol_ipc_at = now;
+                    self.send_control("volume", Some(frac));
+                }
+            }
+            DragTarget::LyricsScroll | DragTarget::None => {}
+        }
+    }
+
+    pub fn finish_drag(&mut self) {
+        let target = self.drag_target;
+        self.drag_target = DragTarget::None;
+        match target {
+            DragTarget::DockSeek | DragTarget::CinemaSeek => {
+                if let Some(sec) = self.scrub_preview_sec.take() {
+                    let now = Instant::now();
+                    self.manual_lyrics_scroll_until = None;
+                    self.snap.position_sec = sec;
+                    self.snap_synced_at = now;
+                    self.last_agent_pos_sec = sec;
+                    self.seek_hold_until = Some(now + Duration::from_millis(450));
+                    self.send_control("seek", Some(sec));
+                }
+            }
+            DragTarget::DockVol | DragTarget::CinemaVol => {
+                self.last_vol_ipc_at = Instant::now();
+                self.settings.volume = self.snap.volume.clamp(0.0, 1.0);
+                self.save_settings();
+                self.send_control("volume", Some(self.snap.volume));
+            }
+            DragTarget::LyricsScroll => {
+                self.manual_lyrics_scroll_until = Some(Instant::now() + Duration::from_secs(4));
+            }
+            DragTarget::None => {}
+        }
+    }
+}

@@ -1,22 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(dead_code)]
 
-#[path = "../../src-tauri/src/bplist.rs"]
-mod bplist;
-#[path = "../../src-tauri/src/amp_compat.rs"]
-mod amp_compat;
-#[path = "../../src-tauri/src/am_agent.rs"]
-mod am_agent;
-#[path = "../../src-tauri/src/am_api.rs"]
-mod am_api;
-#[path = "../../src-tauri/src/discord_rpc.rs"]
-mod discord_rpc;
-#[path = "../../nyx-gpui/src/art_cache.rs"]
-mod art_cache;
-#[path = "../../nyx-gpui/src/settings.rs"]
-mod settings;
-#[path = "../../nyx-gpui/src/win_audio.rs"]
-mod win_audio;
+mod shared;
+pub(crate) use shared::{
+    am_agent, am_api, amp_compat, art_cache, bplist, discord_rpc, settings, win_audio,
+};
 
 mod apple_login;
 mod gpu;
