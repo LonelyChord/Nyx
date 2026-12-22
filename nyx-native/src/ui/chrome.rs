@@ -649,12 +649,19 @@ pub(super) fn render_sidebar_user_pill(
     let (label, avatar_src, plat_dot) = if state.active_platform == ActivePlatform::Spotify {
         let sp = spotify_api::get_auth_snapshot();
         if spotify_api::is_authorized() {
-            let nm = if !sp.user_name.is_empty() {
+            let nm = if !state.settings.display_name.trim().is_empty() {
+                state.settings.display_name.trim().to_string()
+            } else if !sp.user_name.is_empty() {
                 sp.user_name
             } else {
                 "Spotify".to_string()
             };
-            (nm, sp.user_avatar, SPOTIFY_GREEN)
+            let av = if !state.settings.avatar_url.trim().is_empty() {
+                state.settings.avatar_url.trim().to_string()
+            } else {
+                sp.user_avatar
+            };
+            (nm, av, SPOTIFY_GREEN)
         } else {
             ("連結 Spotify".to_string(), String::new(), SPOTIFY_GREEN)
         }

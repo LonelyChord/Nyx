@@ -218,6 +218,14 @@ static LAST_NOTIFY_MS: AtomicU64 = AtomicU64::new(0);
 static BOOT_INSTANT: Lazy<Instant> = Lazy::new(Instant::now);
 static AUDIO_QUALITY: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new("hi-res".to_string()));
 
+/// Maps UI slider [0.0, 1.0] to a perceptual amplitude curve for AMPLibraryAgent
+/// so volume matches Spotify Soloist's logarithmic taper (50% -> 0.25 = -12 dB,
+/// 75% -> ~0.56 = -5 dB, 100% -> 1.0 = 0 dB).
+pub fn ui_volume_to_amp_gain(ui_vol: f64) -> f64 {
+    let v = ui_vol.clamp(0.0, 1.0);
+    v * v
+}
+
 pub fn set_initial_volume(vol: f64) {
     let clamped = vol.clamp(0.0, 1.0);
     if let Ok(mut s) = SHARED.write() {
@@ -1641,7 +1649,7 @@ mod win_com {
                 }
             }
 
-            let initial_vol = SHARED.read().map(|s| s.volume).unwrap_or(1.0);
+            let initial_vol = ui_volume_to_amp_gain(SHARED.read().map(|s| s.volume).unwrap_or(1.0));
             let _ = sess.exec_playback_cmd(
                 sess.cmds.set_volume,
                 Some(PlistValue::dict([("volume", PlistValue::Real(initial_vol))])),
@@ -2108,7 +2116,10 @@ mod win_com {
                     }
                     let _ = self.exec_playback_cmd(
                         self.cmds.set_volume,
-                        Some(PlistValue::dict([("volume", PlistValue::Real(vol))])),
+                        Some(PlistValue::dict([(
+                            "volume",
+                            PlistValue::Real(ui_volume_to_amp_gain(vol)),
+                        )])),
                     )?;
                     notify_ui_state_changed(false);
                     Ok(())
@@ -2441,5 +2452,17 @@ mod tests {
         assert!(song_count > 0, "expected search songs > 0");
 
         disconnect();
+    }
+
+    #[test]
+    fn ui_volume_taper_is_clamped_and_perceptual() {
+        assert_eq!(ui_volume_to_amp_gain(-0.5), 0.0);
+        assert_eq!(ui_volume_to_amp_gain(0.0), 0.0);
+        assert!((ui_volume_to_amp_gain(0.5) - 0.25).abs() < 1e-12);
+        assert!((ui_volume_to_amp_gain(0.75) - 0.5625).abs() < 1e-12);
+        assert_eq!(ui_volume_to_amp_gain(1.0), 1.0);
+        assert_eq!(ui_volume_to_amp_gain(2.0), 1.0);
+        assert!(ui_volume_to_amp_gain(0.3) < ui_volume_to_amp_gain(0.6));
+        assert!(ui_volume_to_amp_gain(0.6) < ui_volume_to_amp_gain(0.9));
     }
 }

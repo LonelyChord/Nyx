@@ -366,6 +366,24 @@ impl AppState {
                             }
                         }
                         self.sync_discord_rpc(false);
+                    } else if gen == self.sp_playback_applied_seq
+                        && spotify_api::is_authorized()
+                        && spotify_soloist::is_ready()
+                    {
+                        let sc_id = sp
+                            .now_playing
+                            .as_ref()
+                            .map(|t| t.effective_id().to_string())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| format!("sp:{s}"))
+                            .unwrap_or_default();
+                        crate::sound_check::update_state(
+                            &sc_id,
+                            sp.playing,
+                            sp.volume,
+                            spotify_soloist::child_pid(),
+                            crate::sound_check::SoundCheckTarget::Spotify,
+                        );
                     }
                 }
                 UiMsg::SpotifyDevicesLoaded(devs) => {

@@ -169,6 +169,19 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::SeqCst);
 }
 
+fn should_apply_update(
+    cur: &TrackInput,
+    next_playing: bool,
+    next_target: SoundCheckTarget,
+) -> bool {
+    // Never let an idle browsed UI tab steal Sound Check from the platform
+    // that is currently playing audio.
+    if next_target != cur.target && !next_playing && cur.playing {
+        return false;
+    }
+    true
+}
+
 pub fn update_state(
     track_id: &str,
     playing: bool,
@@ -177,6 +190,9 @@ pub fn update_state(
     target: SoundCheckTarget,
 ) {
     if let Ok(mut g) = input_lock().lock() {
+        if !should_apply_update(&g, playing, target) {
+            return;
+        }
         if g.track_id != track_id {
             g.track_id = track_id.to_string();
         }
@@ -270,6 +286,10 @@ fn worker_loop() {
             .unwrap_or_default();
 
         if snap.target != last_target {
+            if !snap.playing {
+                std::thread::sleep(Duration::from_millis(180));
+                continue;
+            }
             if (applied_gain - 1.0).abs() > 0.005 {
                 unsafe {
                     if let Some((_, vol)) = find_agent_session(None, last_target) {
@@ -355,7 +375,8 @@ fn worker_loop() {
         unsafe {
             if let Some((meter, vol)) = find_agent_session(snap.agent_pid, snap.target) {
                 if let Ok(raw_peak) = meter.GetPeakValue() {
-                    let denom = (snap.user_vol * applied_gain).max(0.05);
+                    let eff_user_vol = (snap.user_vol * snap.user_vol).clamp(0.02, 1.0);
+                    let denom = (eff_user_vol * applied_gain).max(0.03);
                     let true_peak = (raw_peak / denom).clamp(0.0, 2.5);
                     // Gate out silence / ultra-quiet intros so quiet passages aren't artificially boosted
                     if true_peak >= 0.045 {
@@ -467,5 +488,40 @@ mod tests {
         let legacy = r#"{"legacy1":0.55}"#;
         let g2 = parse_gains_json(legacy);
         assert_eq!(g2.get("legacy1"), Some(0.55));
+    }
+
+    #[test]
+    fn idle_tab_switch_does_not_clobber_playing_target() {
+        let sp_playing = TrackInput {
+            track_id: "sp:abc".to_string(),
+            playing: true,
+            user_vol: 0.75,
+            agent_pid: Some(1234),
+            target: SoundCheckTarget::Spotify,
+        };
+        assert!(!should_apply_update(
+            &sp_playing,
+            false,
+            SoundCheckTarget::AppleMusic
+        ));
+        assert!(should_apply_update(
+            &sp_playing,
+            true,
+            SoundCheckTarget::AppleMusic
+        ));
+        assert!(should_apply_update(
+            &sp_playing,
+            false,
+            SoundCheckTarget::Spotify
+        ));
+        let sp_paused = TrackInput {
+            playing: false,
+            ..sp_playing
+        };
+        assert!(should_apply_update(
+            &sp_paused,
+            false,
+            SoundCheckTarget::AppleMusic
+        ));
     }
 }
