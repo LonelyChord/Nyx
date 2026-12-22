@@ -1157,7 +1157,6 @@ pub(super) fn render_settings_view(
 
     // Appearance & Motion toggles card (Nyx App General Settings)
     let toggles = [
-        ("音量平衡（Sound Check）", "自動偵測並均衡不同曲目的響度落差，學習後下次開播即時生效", state.settings.sound_check, UiAction::ToggleSoundCheck),
         ("依專輯封面動態取色", "自動強化封面主色並柔和平滑過渡", state.settings.dynamic_accent, UiAction::ToggleDynamicAccent),
         ("FP16 旋轉極光背景", "384×384 浮點多層旋轉流光＋TPDF 零斷層抖動", state.settings.ambient_glow, UiAction::ToggleAmbientGlow),
         ("動態極光緩慢漂浮", "播放時 30Hz GPU 極光流動（暫停零耗能）", state.settings.fluid_motion, UiAction::ToggleFluidMotion),

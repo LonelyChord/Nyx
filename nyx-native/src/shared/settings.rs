@@ -41,8 +41,6 @@ pub struct GpuiSettings {
     pub audio_quality: String,
     #[serde(default = "default_spotify_audio_quality")]
     pub spotify_audio_quality: String,
-    #[serde(default)]
-    pub sound_check: bool,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
     #[serde(default = "default_platform")]
@@ -107,7 +105,6 @@ impl Default for GpuiSettings {
             volume: default_volume(),
             audio_quality: default_audio_quality(),
             spotify_audio_quality: default_spotify_audio_quality(),
-            sound_check: false,
             close_to_tray: true,
             active_platform: default_platform(),
             spotify_client_id: String::new(),

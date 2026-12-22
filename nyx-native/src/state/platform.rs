@@ -167,15 +167,6 @@ impl AppState {
                     if let Some(t) = np_clone {
                         let tid = t.effective_id().to_string();
                         if !tid.is_empty() {
-                            if spotify_soloist::is_ready() {
-                                crate::sound_check::update_state(
-                                    &format!("sp:{tid}"),
-                                    self.snap.playing,
-                                    self.snap.volume,
-                                    spotify_soloist::child_pid(),
-                                    crate::sound_check::SoundCheckTarget::Spotify,
-                                );
-                            }
                             self.fetch_lyrics(
                                 tid.clone(),
                                 tid.clone(),
@@ -360,7 +351,7 @@ impl AppState {
         let tx_st = self.tx.clone();
         let tx_pb = self.tx.clone();
         let seq_pb = Arc::clone(&self.sp_playback_seq);
-        let norm = self.settings.sound_check;
+        let norm = true;
         spotify_player::start_with_cached_credentials(
             self.rt.clone(),
             norm,
@@ -378,7 +369,7 @@ impl AppState {
         let tx_st = self.tx.clone();
         let tx_pb = self.tx.clone();
         let seq_pb = Arc::clone(&self.sp_playback_seq);
-        let norm = self.settings.sound_check;
+        let norm = true;
         spotify_player::authorize_and_start(
             self.rt.clone(),
             norm,

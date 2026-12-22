@@ -1152,23 +1152,6 @@ impl AppState {
         ));
     }
 
-    pub fn toggle_sound_check(&mut self) {
-        self.settings.sound_check = !self.settings.sound_check;
-        crate::sound_check::set_enabled(self.settings.sound_check);
-        self.save_settings();
-        let now = Instant::now();
-        self.toast = Some((
-            if self.settings.sound_check {
-                "已開啟音量平衡（自動均衡曲目響度）".to_string()
-            } else {
-                "已關閉音量平衡（還原原始輸出電平）".to_string()
-            },
-            false,
-            now,
-            now + Duration::from_secs(3),
-        ));
-    }
-
     pub fn sync_discord_rpc(&mut self, force: bool) {
         if !self.settings.discord_rpc {
             if !self.last_rpc_key.is_empty() {

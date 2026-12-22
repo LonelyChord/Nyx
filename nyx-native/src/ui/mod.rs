@@ -135,7 +135,6 @@ pub enum UiAction {
     SetSpotifyAudioQuality(String),
     ToggleSettingsApple,
     ToggleSettingsSpotify,
-    ToggleSoundCheck,
     ToggleCloseToTray,
     ApplyProfile,
     SwitchPlatform(ActivePlatform),
@@ -462,7 +461,10 @@ pub fn render_frame(
     if !state.pending_gpu_art.is_empty() {
         let items: Vec<_> = state.pending_gpu_art.drain(..).collect();
         for item in items {
-            gpu.upload_art_rgba(item.url, item.width, item.height, &item.rgba);
+            let evicted = gpu.upload_art_rgba(item.url, item.width, item.height, &item.rgba);
+            for key in evicted {
+                state.art_decode_requested.remove(&key);
+            }
         }
     }
     if state.reload_fonts_flag {

@@ -552,7 +552,6 @@ impl AppState {
         am_agent::set_initial_volume(saved_vol);
         am_agent::set_audio_quality(&loaded_settings.audio_quality);
         spotify_soloist::set_preferred_quality(&loaded_settings.spotify_audio_quality);
-        crate::sound_check::set_enabled(loaded_settings.sound_check);
         let mut snap = am_agent::get_snapshot();
         snap.volume = saved_vol;
         let init_pos = snap.position_sec;

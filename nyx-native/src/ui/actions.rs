@@ -234,7 +234,6 @@ pub fn handle_action(
         UiAction::ToggleSettingsSpotify => {
             state.settings_sp_expanded = !state.settings_sp_expanded;
         }
-        UiAction::ToggleSoundCheck => state.toggle_sound_check(),
         UiAction::ToggleCloseToTray => {
             state.settings.close_to_tray = !state.settings.close_to_tray;
             state.save_settings();

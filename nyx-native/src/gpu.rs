@@ -268,6 +268,8 @@ pub struct GpuEngine {
     pub art_bitmaps: HashMap<String, ID2D1Bitmap1>,
     pub art_brushes: HashMap<String, ID2D1BitmapBrush1>,
     pub art_srvs: HashMap<String, ID3D11ShaderResourceView>,
+    art_lru: HashMap<String, u64>,
+    art_clock: u64,
     text_formats: HashMap<(u32, u32, bool, u8), IDWriteTextFormat>,
     text_layouts: HashMap<u64, (IDWriteTextLayout, f32, f32)>,
     squircle_cache: HashMap<(i32, i32, i32), ID2D1PathGeometry>,
@@ -693,6 +695,8 @@ impl GpuEngine {
             art_bitmaps: HashMap::new(),
             art_brushes: HashMap::new(),
             art_srvs: HashMap::new(),
+            art_lru: HashMap::new(),
+            art_clock: 0,
             text_formats: HashMap::new(),
             text_layouts: HashMap::with_capacity(256),
             squircle_cache: HashMap::new(),
@@ -1074,16 +1078,26 @@ impl GpuEngine {
     }
 
     /// Uploads a decoded RGBA8 image (converted to premultiplied BGRA8) to BOTH Direct2D and D3D11 SRV.
-    pub fn upload_art_rgba(&mut self, key: String, w: u32, h: u32, rgba: &[u8]) {
+    /// Uses LRU eviction and returns evicted keys so the caller can drop them from `art_decode_requested`.
+    pub fn upload_art_rgba(&mut self, key: String, w: u32, h: u32, rgba: &[u8]) -> Vec<String> {
+        const MAX_GPU_ART: usize = 260;
+        const EVICT_GPU_ART_BATCH: usize = 48;
+
         if w == 0 || h == 0 || rgba.len() < (w * h * 4) as usize {
-            return;
+            return Vec::new();
         }
-        // Prevent unbounded GPU cache growth
-        if self.art_bitmaps.len() > 140 {
-            self.art_bitmaps.clear();
-            self.art_brushes.clear();
-            self.art_srvs.clear();
+        let mut evicted = Vec::new();
+        if !self.art_bitmaps.contains_key(&key) && self.art_bitmaps.len() >= MAX_GPU_ART {
+            evicted = select_lru_evictions(&self.art_lru, MAX_GPU_ART, EVICT_GPU_ART_BATCH);
+            for old in &evicted {
+                self.art_bitmaps.remove(old);
+                self.art_brushes.remove(old);
+                self.art_srvs.remove(old);
+                self.art_lru.remove(old);
+            }
         }
+        self.art_clock = self.art_clock.wrapping_add(1);
+        self.art_lru.insert(key.clone(), self.art_clock);
         let mut bgra = vec![0u8; (w * h * 4) as usize];
         for (src, dst) in rgba.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
             let a = src[3] as u32;
@@ -1153,6 +1167,7 @@ impl GpuEngine {
                 }
             }
         }
+        evicted
     }
 
     /// Updates the 384x384 FP16 living rotating aurora at 30 Hz (AM-Light architecture)
@@ -1539,6 +1554,12 @@ impl GpuEngine {
             .get(art_url)
             .cloned()
             .zip(self.art_bitmaps.get(art_url).cloned());
+        if brush_and_bmp.is_some() {
+            self.art_clock = self.art_clock.wrapping_add(1);
+            if let Some(slot) = self.art_lru.get_mut(art_url) {
+                *slot = self.art_clock;
+            }
+        }
         let Some(geom) = self.get_squircle(rect.w, rect.h, radius) else {
             return;
         };
@@ -2309,5 +2330,41 @@ impl Drop for GpuEngine {
                 let _ = CloseHandle(h);
             }
         }
+    }
+}
+
+fn select_lru_evictions(
+    lru: &HashMap<String, u64>,
+    max_entries: usize,
+    batch: usize,
+) -> Vec<String> {
+    if lru.len() < max_entries || batch == 0 {
+        return Vec::new();
+    }
+    let mut pairs: Vec<(&String, u64)> = lru.iter().map(|(k, &ts)| (k, ts)).collect();
+    pairs.sort_by_key(|&(_, ts)| ts);
+    pairs
+        .into_iter()
+        .take(batch.min(lru.len()))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lru_eviction_picks_oldest_keys_only_at_capacity() {
+        let mut lru = HashMap::new();
+        lru.insert("a".to_string(), 10);
+        lru.insert("b".to_string(), 2);
+        lru.insert("c".to_string(), 5);
+        assert!(select_lru_evictions(&lru, 4, 2).is_empty());
+        assert_eq!(
+            select_lru_evictions(&lru, 3, 2),
+            vec!["b".to_string(), "c".to_string()]
+        );
+        assert!(select_lru_evictions(&lru, 3, 0).is_empty());
     }
 }

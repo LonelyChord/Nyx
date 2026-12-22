@@ -12,7 +12,6 @@ mod icons;
 mod lyrics_ext;
 mod physics;
 mod smtc;
-mod sound_check;
 mod spotify_api;
 mod spotify_player;
 mod spotify_soloist;
@@ -1795,6 +1794,8 @@ fn main() {
                 let rh = (cr.bottom - cr.top).max(1) as u32;
                 if let Ok(rebuilt) = GpuEngine::new(hwnd, rw, rh, ctx.dpr) {
                     ctx.gpu = rebuilt;
+                    ctx.state.art_decode_requested.clear();
+                    ctx.state.pending_gpu_art.clear();
                     ctx.dirty = true;
                 }
             }
@@ -1811,7 +1812,6 @@ fn main() {
     ctx.state.shutdown_smtc();
     spotify_soloist::shutdown();
     spotify_player::shutdown();
-    sound_check::shutdown();
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = timeEndPeriod(1);

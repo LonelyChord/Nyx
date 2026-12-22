@@ -339,20 +339,6 @@ impl AppState {
                         }
                         self.snap.now_playing = sp.now_playing;
                         self.spotify_active_device = sp.device;
-                        if spotify_soloist::is_ready() {
-                            let sc_id = if next_id.is_empty() {
-                                String::new()
-                            } else {
-                                format!("sp:{next_id}")
-                            };
-                            crate::sound_check::update_state(
-                                &sc_id,
-                                self.snap.playing,
-                                self.snap.volume,
-                                spotify_soloist::child_pid(),
-                                crate::sound_check::SoundCheckTarget::Spotify,
-                            );
-                        }
                         if !next_id.is_empty() && next_id != self.lyrics_song_id {
                             if let Some(ref t) = self.snap.now_playing.clone() {
                                 self.fetch_lyrics(
@@ -371,20 +357,6 @@ impl AppState {
                         && spotify_api::is_authorized()
                         && spotify_soloist::is_ready()
                     {
-                        let sc_id = sp
-                            .now_playing
-                            .as_ref()
-                            .map(|t| t.effective_id().to_string())
-                            .filter(|s| !s.is_empty())
-                            .map(|s| format!("sp:{s}"))
-                            .unwrap_or_default();
-                        crate::sound_check::update_state(
-                            &sc_id,
-                            sp.playing,
-                            sp.volume,
-                            spotify_soloist::child_pid(),
-                            crate::sound_check::SoundCheckTarget::Spotify,
-                        );
                         self.sync_smtc(false);
                     }
                 }
@@ -892,13 +864,6 @@ impl AppState {
                 dirty = true;
             }
 
-            crate::sound_check::update_state(
-                &next_id,
-                self.snap.playing,
-                self.snap.volume,
-                self.snap.agent_pid,
-                crate::sound_check::SoundCheckTarget::AppleMusic,
-            );
             self.sync_discord_rpc(false);
             self.sync_smtc(false);
         } else if self.active_platform == ActivePlatform::Spotify
