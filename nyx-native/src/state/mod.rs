@@ -7,7 +7,7 @@ use crate::am_agent::{self, AgentTrack, NativePlaybackSnapshot};
 use crate::am_api::{self, LyricLine};
 use crate::art_cache;
 use crate::discord_rpc::{DiscordActivityPayload, DiscordRpcState, DEFAULT_DISCORD_APP_ID};
-use crate::lyrics_ext::{LyricsSourcePref, TranslationSourcePref};
+use crate::lyrics_ext::LyricsSourcePref;
 use crate::physics::{AnimTrack, EaseKind, RectF, Spring1D, SPRING_LYRIC_BLUR, SPRING_LYRIC_FOCUS, SPRING_LYRIC_SCROLL, SPRING_PAGE_SCROLL, SPRING_PRESS_IN, SPRING_PRESS_OUT};
 use crate::settings::{self, GpuiSettings};
 use crate::spotify_api::{self, SpotifyAuth, SpotifyDevice, SpotifyPlaybackState};
@@ -419,8 +419,7 @@ pub struct AppState {
     pub lyrics_source_pref: LyricsSourcePref,
     pub lyrics_source_menu: Option<(f32, f32, bool)>,
     pub translation_source: String,
-    pub translation_source_pref: TranslationSourcePref,
-    pub translation_source_menu: Option<(f32, f32, bool)>,
+    pub lyrics_fetched_with_translation: bool,
     pub lyrics_lines: Vec<LyricLine>,
     pub lyrics_loading: bool,
     pub lyric_focus_springs: Vec<Spring1D>,
@@ -658,8 +657,7 @@ impl AppState {
             lyrics_source_pref: LyricsSourcePref::Auto,
             lyrics_source_menu: None,
             translation_source: String::new(),
-            translation_source_pref: TranslationSourcePref::Auto,
-            translation_source_menu: None,
+            lyrics_fetched_with_translation: false,
             lyrics_lines: Vec::new(),
             lyrics_loading: false,
             lyric_focus_springs: Vec::new(),

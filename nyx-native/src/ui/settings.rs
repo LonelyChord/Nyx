@@ -1161,7 +1161,7 @@ pub(super) fn render_settings_view(
         ("FP16 旋轉極光背景", "384×384 浮點多層旋轉流光＋TPDF 零斷層抖動", state.settings.ambient_glow, UiAction::ToggleAmbientGlow),
         ("動態極光緩慢漂浮", "播放時 30Hz GPU 極光流動（暫停零耗能）", state.settings.fluid_motion, UiAction::ToggleFluidMotion),
         ("流動逐字歌詞動效", "240Hz 羽化掃光、漢字防過曝微光與二階彈簧", state.settings.karaoke_words, UiAction::ToggleKaraoke),
-        ("歌詞中文翻譯", "優先取官方／AMLL／網易雲人工翻譯，缺漏自動補全繁中並快取", state.settings.lyrics_translation, UiAction::ToggleLyricsTranslation),
+        ("歌詞中文翻譯", "自動匹配官方／AMLL／網易雲人工翻譯並轉繁體中文快取（不使用機翻）", state.settings.lyrics_translation, UiAction::ToggleLyricsTranslation),
         ("第三方逐字歌詞補全", "Apple Music 缺少逐字時，自動從 AMLL 與網易雲補齊逐字", state.settings.third_party_lyrics, UiAction::ToggleThirdPartyLyrics),
         ("關閉視窗後背景播放", "點擊關閉按鈕縮至系統匣繼續播放（系統匣右鍵可完全結束）", state.settings.close_to_tray, UiAction::ToggleCloseToTray),
         ("Discord 狀態同步", "即時顯示播放曲目與剩餘時間", state.settings.discord_rpc, UiAction::ToggleDiscordRpc),

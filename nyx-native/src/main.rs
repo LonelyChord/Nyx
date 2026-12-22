@@ -755,8 +755,6 @@ unsafe extern "system" fn wnd_proc(
                     ctx.state.spotify_device_menu_open = false;
                 } else if ctx.state.lyrics_source_menu.is_some() {
                     ctx.state.lyrics_source_menu = None;
-                } else if ctx.state.translation_source_menu.is_some() {
-                    ctx.state.translation_source_menu = None;
                 } else if ctx.state.track_menu.is_some() {
                     ctx.state.track_menu = None;
                 } else if ctx.state.cinema_mode {
@@ -1070,8 +1068,6 @@ unsafe extern "system" fn wnd_proc(
                     ctx.state.spotify_device_menu_open = false;
                 } else if ctx.state.lyrics_source_menu.is_some() {
                     ctx.state.lyrics_source_menu = None;
-                } else if ctx.state.translation_source_menu.is_some() {
-                    ctx.state.translation_source_menu = None;
                 } else if ctx.state.track_menu.is_some() {
                     ctx.state.track_menu = None;
                 } else if ctx.state.cinema_mode {

@@ -640,9 +640,9 @@ impl AppState {
         let gen = self.lyrics_gen;
         self.clear_blur_lyrics_flag = true;
         let want_translation = self.settings.lyrics_translation;
+        self.lyrics_fetched_with_translation = want_translation;
         let want_third_party = self.settings.third_party_lyrics;
         let source_pref = self.lyrics_source_pref;
-        let tr_pref = self.translation_source_pref;
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let tx_prog = tx.clone();
@@ -655,7 +655,6 @@ impl AppState {
                 want_translation,
                 want_third_party,
                 source_pref,
-                tr_pref,
                 move |partial| {
                     let _ = tx_prog.send(UiMsg::LyricsLoaded {
                         gen,

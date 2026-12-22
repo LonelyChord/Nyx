@@ -175,7 +175,7 @@ pub(super) fn render_immersive_overlay(
         );
     }
 
-    // Separate Lyrics Source & Translation Source Pills (Immersive Mode)
+    // Separate Lyrics Source Pill & Direct Translation Toggle Button (Immersive Mode)
     if has_np {
         let pill_y = cover_r.bottom() + if album.is_empty() { 78.0 } else { 102.0 } + slide_y;
         let src_disp = if state.lyrics_source_pref == LyricsSourcePref::Auto {
@@ -187,23 +187,18 @@ pub(super) fn render_immersive_overlay(
         } else {
             format!("歌詞：{} ▾", state.lyrics_source_pref.label())
         };
-        let tr_on = state.settings.lyrics_translation
-            && state.translation_source_pref != TranslationSourcePref::Off;
+        let tr_on = state.settings.lyrics_translation;
         let tr_disp = if !tr_on {
-            "翻譯：關閉 ▾".to_string()
-        } else if state.translation_source_pref == TranslationSourcePref::Auto {
-            if state.translation_source.is_empty() {
-                "翻譯：自動最佳 ▾".to_string()
-            } else {
-                format!("翻譯：{} ▾", state.translation_source)
-            }
+            "翻譯：關".to_string()
+        } else if !state.translation_source.is_empty() {
+            format!("翻譯：{}", state.translation_source)
         } else {
-            format!("翻譯：{} ▾", state.translation_source_pref.label())
+            "翻譯：開".to_string()
         };
         let gap = 8.0f32;
         let total_avail = cover_sz.max(250.0);
         let pw = (src_disp.chars().count() as f32 * 10.2 + 34.0).clamp(112.0, (total_avail * 0.56).max(132.0));
-        let tr_w = (tr_disp.chars().count() as f32 * 10.2 + 24.0).clamp(100.0, (total_avail - pw - gap).max(122.0));
+        let tr_w = (tr_disp.chars().count() as f32 * 11.4 + 26.0).clamp(80.0, (total_avail - pw - gap).max(120.0));
         let pr = RectF::new(left_x, pill_y, pw, 26.0);
         let hov = pr.contains(state.mouse_x, state.mouse_y) || state.lyrics_source_menu.is_some();
         gpu.fill_squircle(
@@ -251,7 +246,7 @@ pub(super) fn render_immersive_overlay(
         );
 
         let tr_r = RectF::new(pr.right() + gap, pill_y, tr_w, 26.0);
-        let tr_hov = tr_r.contains(state.mouse_x, state.mouse_y) || state.translation_source_menu.is_some();
+        let tr_hov = tr_r.contains(state.mouse_x, state.mouse_y);
         let [ar, ag, ab] = pal.accent_solid_rgb;
         let tr_bg = if tr_on {
             D2D1_COLOR_F { r: ar, g: ag, b: ab, a: (if tr_hov { 0.30 } else { 0.18 }) * imm_content_a }
@@ -273,7 +268,7 @@ pub(super) fn render_immersive_overlay(
         gpu.stroke_squircle(tr_r, 13.0, tr_bd, 1.0);
         gpu.draw_text(
             &tr_disp,
-            RectF::new(tr_r.x + 10.0, tr_r.y, tr_r.w - 18.0, tr_r.h),
+            RectF::new(tr_r.x + 8.0, tr_r.y, tr_r.w - 16.0, tr_r.h),
             11.5,
             if tr_on { 600 } else { 500 },
             if tr_on || tr_hov { tp } else { ts },
@@ -281,11 +276,7 @@ pub(super) fn render_immersive_overlay(
             DWRITE_TEXT_ALIGNMENT_CENTER,
             false,
         );
-        frame.push_hit(
-            tr_r,
-            UiAction::ToggleTranslationSourceMenu(tr_r.x, tr_r.bottom() + 6.0, false),
-            true,
-        );
+        frame.push_hit(tr_r, UiAction::ToggleLyricsTranslation, true);
     }
 
     // Right column: Hardware-Blurred Spring1D Flowing Lyrics / Queue
@@ -779,24 +770,19 @@ pub(super) fn render_cinema_overlay(
         render_lyrics_or_queue(gpu, state, pal, right_r, true, right_op, frame);
     }
 
-    // Bottom-right corner Separate Lyrics Source Pill & Translation Source Pill (Full-Screen Cinema Mode)
+    // Bottom-right corner Lyrics Source Pill & Direct Translation Toggle Button (Full-Screen Cinema Mode)
     if state.snap.now_playing.is_some() && cin_t > 0.15 {
-        let tr_on = state.settings.lyrics_translation
-            && state.translation_source_pref != TranslationSourcePref::Off;
+        let tr_on = state.settings.lyrics_translation;
         let tr_disp = if !tr_on {
-            "翻譯：關閉 ▾".to_string()
-        } else if state.translation_source_pref == TranslationSourcePref::Auto {
-            if state.translation_source.is_empty() {
-                "翻譯：自動最佳 ▾".to_string()
-            } else {
-                format!("翻譯：{} ▾", state.translation_source)
-            }
+            "翻譯：關".to_string()
+        } else if !state.translation_source.is_empty() {
+            format!("翻譯：{}", state.translation_source)
         } else {
-            format!("翻譯：{} ▾", state.translation_source_pref.label())
+            "翻譯：開".to_string()
         };
-        let tr_w = (tr_disp.chars().count() as f32 * 10.6 + 28.0).clamp(108.0, 240.0);
+        let tr_w = (tr_disp.chars().count() as f32 * 10.6 + 24.0).clamp(80.0, 200.0);
         let tr_r = RectF::new(w - tr_w - 26.0, h - 44.0, tr_w, 28.0);
-        let tr_hov = tr_r.contains(mx, my) || state.translation_source_menu.is_some();
+        let tr_hov = tr_r.contains(mx, my);
         let [ar, ag, ab] = pal.accent_solid_rgb;
         let tr_bg = if tr_on {
             D2D1_COLOR_F { r: ar, g: ag, b: ab, a: (if tr_hov { 0.36 } else { 0.24 }) * cin_t }
@@ -818,7 +804,7 @@ pub(super) fn render_cinema_overlay(
         gpu.stroke_squircle(tr_r, 14.0, tr_bd, 1.0);
         gpu.draw_text(
             &tr_disp,
-            RectF::new(tr_r.x + 10.0, tr_r.y, tr_r.w - 18.0, tr_r.h),
+            RectF::new(tr_r.x + 8.0, tr_r.y, tr_r.w - 16.0, tr_r.h),
             11.5,
             if tr_on { 600 } else { 500 },
             if tr_on || tr_hov { tp } else { ts },
@@ -826,11 +812,7 @@ pub(super) fn render_cinema_overlay(
             DWRITE_TEXT_ALIGNMENT_CENTER,
             false,
         );
-        frame.push_hit(
-            tr_r,
-            UiAction::ToggleTranslationSourceMenu(tr_r.right(), tr_r.y - 6.0, true),
-            true,
-        );
+        frame.push_hit(tr_r, UiAction::ToggleLyricsTranslation, true);
 
         let src_disp = if state.lyrics_source_pref == LyricsSourcePref::Auto {
             if state.lyrics_source.is_empty() {

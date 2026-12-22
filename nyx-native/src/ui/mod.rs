@@ -8,7 +8,7 @@ use crate::am_agent::AgentTrack;
 use crate::am_api::{self, TimedWord};
 use crate::gpu::{color_rgba, GlassParams, GpuEngine};
 use crate::icons::{draw_icon, Icon};
-use crate::lyrics_ext::{LyricsSourcePref, TranslationSourcePref};
+use crate::lyrics_ext::LyricsSourcePref;
 use crate::physics::{cjk_stroke_attenuation, lerp, lerp_clamped, RectF};
 use crate::state::{
     format_ms, format_time, rgb_f32_to_u32, ActivePlatform, ActiveView, AppState, CollectionCard,
@@ -46,7 +46,7 @@ use immersive::{
 };
 use overlays::{
     render_create_playlist_modal, render_lyrics_source_menu, render_spotify_device_menu,
-    render_track_context_menu, render_translation_source_menu,
+    render_track_context_menu,
 };
 use pages::render_main_stage;
 
@@ -160,9 +160,6 @@ pub enum UiAction {
     ToggleLyricsSourceMenu(f32, f32, bool),
     CloseLyricsSourceMenu,
     SetLyricsSourcePref(LyricsSourcePref),
-    ToggleTranslationSourceMenu(f32, f32, bool),
-    CloseTranslationSourceMenu,
-    SetTranslationSourcePref(TranslationSourcePref),
 }
 
 #[derive(Clone, Debug)]
@@ -680,7 +677,6 @@ pub fn render_frame(
         || state.create_playlist_modal.is_some()
         || state.spotify_device_menu_open
         || state.lyrics_source_menu.is_some()
-        || state.translation_source_menu.is_some()
     {
         gpu.capture_and_blur_backdrop();
     }
@@ -695,9 +691,6 @@ pub fn render_frame(
     }
     if state.lyrics_source_menu.is_some() {
         render_lyrics_source_menu(gpu, state, pal, w, h, &mut frame);
-    }
-    if state.translation_source_menu.is_some() {
-        render_translation_source_menu(gpu, state, pal, w, h, &mut frame);
     }
 
     // ---- LAYER 4: Toast Notification ----

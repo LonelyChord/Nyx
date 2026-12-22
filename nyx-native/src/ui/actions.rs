@@ -177,18 +177,11 @@ pub fn handle_action(
         }
         UiAction::ToggleLyricsTranslation => {
             state.settings.lyrics_translation = !state.settings.lyrics_translation;
-            if state.settings.lyrics_translation
-                && state.translation_source_pref == TranslationSourcePref::Off
-            {
-                state.translation_source_pref = TranslationSourcePref::Auto;
-            } else if !state.settings.lyrics_translation {
-                state.translation_source_pref = TranslationSourcePref::Off;
-            }
             state.save_settings();
             state.clear_blur_lyrics_flag = true;
             if state.settings.lyrics_translation
-                && !state.lyrics_lines.is_empty()
-                && !crate::lyrics_ext::has_translations(&state.lyrics_lines)
+                && !state.lyrics_fetched_with_translation
+                && state.snap.now_playing.is_some()
             {
                 state.refetch_current_lyrics();
             }
@@ -291,7 +284,6 @@ pub fn handle_action(
             state.refresh_spotify_devices();
         }
         UiAction::ToggleLyricsSourceMenu(ax, ay, open_up) => {
-            state.translation_source_menu = None;
             if state.lyrics_source_menu.is_some() {
                 state.lyrics_source_menu = None;
             } else {
@@ -311,32 +303,6 @@ pub fn handle_action(
                 now + std::time::Duration::from_secs(3),
             ));
             state.refetch_current_lyrics();
-        }
-        UiAction::ToggleTranslationSourceMenu(ax, ay, open_up) => {
-            state.lyrics_source_menu = None;
-            if state.translation_source_menu.is_some() {
-                state.translation_source_menu = None;
-            } else {
-                state.translation_source_menu = Some((ax, ay, open_up));
-            }
-        }
-        UiAction::CloseTranslationSourceMenu => state.translation_source_menu = None,
-        UiAction::SetTranslationSourcePref(pref) => {
-            state.translation_source_menu = None;
-            state.translation_source_pref = pref;
-            state.settings.lyrics_translation = pref != TranslationSourcePref::Off;
-            state.save_settings();
-            state.clear_blur_lyrics_flag = true;
-            let now = Instant::now();
-            state.toast = Some((
-                format!("已切換翻譯來源：{}", pref.label()),
-                false,
-                now,
-                now + std::time::Duration::from_secs(3),
-            ));
-            if pref != TranslationSourcePref::Off {
-                state.refetch_current_lyrics();
-            }
         }
     }
 }
