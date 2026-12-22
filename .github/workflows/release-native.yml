@@ -32,7 +32,7 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          if (-not $tag -or $tag -eq "feat/native-d2d-hlsl") { $tag = "native-v0.6.0" }
+          if (-not $tag -or $tag -eq "feat/native-d2d-hlsl") { $tag = "native-v0.6.1" }
           $stage = "dist-native"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "nyx-native/target/release/nyx-native.exe" "$stage/nyx-native.exe"
@@ -53,11 +53,11 @@ jobs:
             純原生 Rust + Win32 + DirectComposition + Direct2D 1.1 + D3D11 HLSL + DirectWrite 打造的超輕量雙平台音樂 Windows 客戶端（免安裝可攜版、待機 0% CPU、0 常駐 WebView2）。
 
             ### 本版更新重點
-            - **官方 Spotify Soloist v2 無頭無損音訊引擎整合**：免開官方 Spotify 桌面程式、0 常駐 WebView2、極低記憶體占用（約 65 MB），直接以原生 WASAPI 輸出最高 **24-bit/44.1kHz FLAC 無損**（支援 CDN 自動下載與 90 天到期自動續更）。
-            - **完全移除 Spotify Web API / Developer Client ID 設定**：改用純 Rust `librespot SpClient` + Protobuf 原生串接個人化首頁、搜尋、專輯、動態電台／合輯（Daily Mix / Radio）、藝人專頁與個人頭像，登入零門檻。
-            - **設定頁重構為可展開雙平台折疊卡片與獨立串流音質**：將 **Apple Music 設定**（帳戶＋ALAC／高解析無損／空間音訊／AAC）與 **Spotify 設定**（帳戶＋Soloist 引擎＋無損 24-bit／極高 320k／高 160k／標準 96k，真實寫入 Soloist 偏好並自動重啟套用）分區收納，並維持原本的 Nyx 軟體外觀與動效設定。
-            - **Spotify 即時待播清單與 0ms 單調歌詞同步**：全面對齊 Soloist v2 WebSocket 指令集（`skip_next` / `skip_prev` / `get_queue` / `set_repeat_*`），修復播放 1.5 秒後進度與歌詞停滯及待播清單點擊切歌問題，搭配每 4 秒輕量本機校時心跳確保逐字歌詞精準貼合人聲。
-            - **Apple Music ↔ Spotify 雙平台 0ms 瞬切、真毛玻璃彈窗、Win11 壓克力系統匣選單與內建一鍵自動更新**。
+            - **雙來源獨立切換與歌詞快取 v8**：沉浸模式與全螢幕劇院模式拆分「歌詞來源」與「翻譯來源」兩個獨立膠囊（移除失效的 QQ 音樂選項），加入 30 天正常 TTL / 24 小時降級自動重試 TTL、600 筆上限淘汰與跨版本曲長防誤配驗證。
+            - **Spotify Soloist 安全性與穩定性全面加固**：API Key 改用 Windows DPAPI 加密儲存並透過 `setup-api-key` stdin 寫入（命令列零明文暴露），`soloist.exe` 綁定 Job Object 確保主程式結束自動回收子程序；裝置獨立命名為 **`Nyx Soloist`** 避免與 `Nyx (PC)` 互蓋，並補上長歌單滑動視窗餵入待播清單與完整分頁曲庫載入。
+            - **切回 Spotify 播放列 0ms 瞬時還原 ＋ 雙平台音量平衡（Sound Check）**：切回 Spotify 立即同步還原目前曲目與進度（不再閃回「尚未播放」）；音量平衡引擎現同時支援 Apple Music 與 Spotify Soloist。
+            - **原生 Windows 體驗與可靠性升級**：完整中文／日文 **IME 輸入法候選窗跟隨**（支援 UTF-16 surrogate pair）、Explorer 重啟自動重建系統匣圖示、序列化播放指令佇列與非同步世代序號防競態、DXGI 1 幀低延遲＋**WARP 軟體回退**與啟動失敗原生對話框、Apple 登入網域白名單與更新檔 SHA-256／Zip Slip／`.bak` 回滾防護。
+            - **隱藏 Spotify 不支援的歌單寫入按鈕**：在 Spotify 模式下隱藏側邊欄「＋」建立歌單與右鍵「加入播放列表」，避免點擊跳出不支援提示。
 
             ### 使用方式
             解壓縮後直接執行 `nyx-native.exe` 即可（請保持 `amp_proxy.dll` 與執行檔在同一資料夾；播放 Apple Music 需安裝並登入 Microsoft Store 版 Apple Music；播放 Spotify 需為 Premium 帳戶並於設定頁貼上 Soloist API Key）。

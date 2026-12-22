@@ -733,3 +733,31 @@ fn run_login_window_inner(clear_cookies: bool) -> Result<AppleLoginPayload, Stri
         .unwrap_or_else(|| Err("已取消 Apple Music 登入".to_string()));
     final_res
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apple_domain_whitelist_blocks_tricks() {
+        assert!(is_allowed_apple_url("about:blank"));
+        assert!(is_allowed_apple_url("https://music.apple.com/tw/home"));
+        assert!(is_allowed_apple_url("https://idmsa.apple.com/appleauth/auth/signin"));
+        assert!(is_allowed_apple_url("https://appleid.apple.com/"));
+        assert!(is_allowed_apple_url("https://www.icloud.com/"));
+
+        assert!(!is_allowed_apple_url("http://music.apple.com/tw/home"));
+        assert!(!is_allowed_apple_url("https://evil.com/"));
+        assert!(!is_allowed_apple_url("https://music.apple.com.evil.com/"));
+        assert!(!is_allowed_apple_url("https://music.apple.com@evil.com/"));
+        assert!(!is_allowed_apple_url("https://music.apple.com:8443/"));
+        assert!(!is_allowed_apple_url("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn music_apple_origin_is_exact() {
+        assert!(is_music_apple_url("https://music.apple.com/tw/listen-now"));
+        assert!(!is_music_apple_url("https://idmsa.apple.com/"));
+        assert!(!is_music_apple_url("https://music.apple.com.evil.com/"));
+    }
+}

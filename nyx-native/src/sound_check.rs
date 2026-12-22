@@ -24,12 +24,20 @@ const TARGET_PEAK: f32 = 0.34;
 const MIN_GAIN: f32 = 0.42;
 const MAX_GAIN: f32 = 1.00;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SoundCheckTarget {
+    #[default]
+    AppleMusic,
+    Spotify,
+}
+
 #[derive(Clone, Debug, Default)]
 struct TrackInput {
     track_id: String,
     playing: bool,
     user_vol: f32,
     agent_pid: Option<u32>,
+    target: SoundCheckTarget,
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -161,7 +169,13 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::SeqCst);
 }
 
-pub fn update_state(track_id: &str, playing: bool, user_vol: f64, agent_pid: Option<u32>) {
+pub fn update_state(
+    track_id: &str,
+    playing: bool,
+    user_vol: f64,
+    agent_pid: Option<u32>,
+    target: SoundCheckTarget,
+) {
     if let Ok(mut g) = input_lock().lock() {
         if g.track_id != track_id {
             g.track_id = track_id.to_string();
@@ -169,6 +183,7 @@ pub fn update_state(track_id: &str, playing: bool, user_vol: f64, agent_pid: Opt
         g.playing = playing;
         g.user_vol = (user_vol as f32).clamp(0.0, 1.0);
         g.agent_pid = agent_pid;
+        g.target = target;
     }
 }
 
@@ -179,6 +194,7 @@ pub fn shutdown() {
 
 unsafe fn find_agent_session(
     agent_pid: Option<u32>,
+    target: SoundCheckTarget,
 ) -> Option<(IAudioMeterInformation, ISimpleAudioVolume)> {
     let enumerator: IMMDeviceEnumerator =
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
@@ -188,6 +204,10 @@ unsafe fn find_agent_session(
     let mgr: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).ok()?;
     let ses_enum = mgr.GetSessionEnumerator().ok()?;
     let count = ses_enum.GetCount().ok()?;
+    let needle = match target {
+        SoundCheckTarget::AppleMusic => "amplibraryagent",
+        SoundCheckTarget::Spotify => "soloist",
+    };
 
     let mut fallback: Option<(IAudioMeterInformation, ISimpleAudioVolume)> = None;
     for i in 0..count {
@@ -206,7 +226,7 @@ unsafe fn find_agent_session(
             .GetSessionInstanceIdentifier()
             .ok()
             .and_then(|p| p.to_string().ok())
-            .is_some_and(|s| s.to_ascii_lowercase().contains("amplibraryagent"));
+            .is_some_and(|s| s.to_ascii_lowercase().contains(needle));
 
         if pid_match || id_match {
             if let (Ok(meter), Ok(vol)) = (
@@ -232,6 +252,7 @@ fn worker_loop() {
 
     let mut gains = load_gains();
     let mut last_track = String::new();
+    let mut last_target = SoundCheckTarget::AppleMusic;
     // Gain that still needs to be pushed to the session (session may not exist
     // yet at track change); applied_gain only ever reflects a successful set.
     let mut pending_gain: Option<f32> = None;
@@ -248,11 +269,28 @@ fn worker_loop() {
             .map(|g| g.clone())
             .unwrap_or_default();
 
+        if snap.target != last_target {
+            if (applied_gain - 1.0).abs() > 0.005 {
+                unsafe {
+                    if let Some((_, vol)) = find_agent_session(None, last_target) {
+                        let _ = vol.SetMasterVolume(1.0, std::ptr::null());
+                    }
+                }
+            }
+            last_target = snap.target;
+            last_track.clear();
+            pending_gain = None;
+            applied_gain = 1.0;
+            gated_sum = 0.0;
+            gated_cnt = 0;
+            saved_for_track = false;
+        }
+
         if !enabled {
             pending_gain = None;
             if (applied_gain - 1.0).abs() > 0.005 {
                 unsafe {
-                    if let Some((_, vol)) = find_agent_session(snap.agent_pid) {
+                    if let Some((_, vol)) = find_agent_session(snap.agent_pid, snap.target) {
                         if vol.SetMasterVolume(1.0, std::ptr::null()).is_ok() {
                             applied_gain = 1.0;
                         }
@@ -304,7 +342,7 @@ fn worker_loop() {
 
         if let Some(target) = pending_gain {
             unsafe {
-                if let Some((_, vol)) = find_agent_session(snap.agent_pid) {
+                if let Some((_, vol)) = find_agent_session(snap.agent_pid, snap.target) {
                     if vol.SetMasterVolume(target, std::ptr::null()).is_ok() {
                         applied_gain = target;
                         pending_gain = None;
@@ -313,9 +351,9 @@ fn worker_loop() {
             }
         }
 
-        // Sample active AMPLibraryAgent audio meter and adjust gently
+        // Sample active audio session meter and adjust gently
         unsafe {
-            if let Some((meter, vol)) = find_agent_session(snap.agent_pid) {
+            if let Some((meter, vol)) = find_agent_session(snap.agent_pid, snap.target) {
                 if let Ok(raw_peak) = meter.GetPeakValue() {
                     let denom = (snap.user_vol * applied_gain).max(0.05);
                     let true_peak = (raw_peak / denom).clamp(0.0, 2.5);
@@ -364,12 +402,70 @@ fn worker_loop() {
         .unwrap_or_default();
     if (applied_gain - 1.0).abs() > 0.005 {
         unsafe {
-            if let Some((_, vol)) = find_agent_session(snap.agent_pid) {
+            if let Some((_, vol)) = find_agent_session(snap.agent_pid, snap.target) {
                 let _ = vol.SetMasterVolume(1.0, std::ptr::null());
             }
         }
     }
     unsafe {
         CoUninitialize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_gains_json(raw: &str) -> Gains {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+            if let Some(obj) = v.get("gains").and_then(|g| g.as_object()) {
+                let mut gains = Gains::default();
+                if let Some(order) = v.get("order").and_then(|o| o.as_array()) {
+                    for id in order.iter().filter_map(|x| x.as_str()) {
+                        if let Some(g) = obj.get(id).and_then(|x| x.as_f64()) {
+                            gains.insert(id.to_string(), g as f32);
+                        }
+                    }
+                }
+                for (id, g) in obj {
+                    if let Some(g) = g.as_f64() {
+                        gains.insert(id.clone(), g as f32);
+                    }
+                }
+                return gains;
+            }
+        }
+        let mut gains = Gains::default();
+        if let Ok(map) = serde_json::from_str::<HashMap<String, f32>>(raw) {
+            for (id, g) in map {
+                gains.insert(id, g);
+            }
+        }
+        gains
+    }
+
+    #[test]
+    fn gains_evicts_oldest_fifo_beyond_cap() {
+        let mut g = Gains::default();
+        for i in 0..(MAX_GAINS + 15) {
+            g.insert(format!("t{i}"), 0.75);
+        }
+        assert_eq!(g.map.len(), MAX_GAINS);
+        assert!(g.get("t0").is_none());
+        assert!(g.get("t14").is_none());
+        assert_eq!(g.get("t15"), Some(0.75));
+        assert_eq!(g.get(&format!("t{}", MAX_GAINS + 14)), Some(0.75));
+    }
+
+    #[test]
+    fn gains_parses_current_and_legacy_formats() {
+        let cur = r#"{"gains":{"a":0.6,"b":0.8},"order":["a","b"]}"#;
+        let g1 = parse_gains_json(cur);
+        assert_eq!(g1.get("a"), Some(0.6));
+        assert_eq!(g1.get("b"), Some(0.8));
+
+        let legacy = r#"{"legacy1":0.55}"#;
+        let g2 = parse_gains_json(legacy);
+        assert_eq!(g2.get("legacy1"), Some(0.55));
     }
 }

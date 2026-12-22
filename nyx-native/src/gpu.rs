@@ -34,8 +34,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
-    ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
-    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+    ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
@@ -289,7 +289,7 @@ impl GpuEngine {
         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device = None;
         let mut ctx = None;
-        unsafe {
+        let mut create_res = unsafe {
             D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
@@ -301,10 +301,28 @@ impl GpuEngine {
                 None,
                 Some(&mut ctx),
             )
-            .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
+        };
+        if create_res.is_err() {
+            device = None;
+            ctx = None;
+            create_res = unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    windows::Win32::Foundation::HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut ctx),
+                )
+            };
         }
-        let device = device.unwrap();
-        let ctx = ctx.unwrap();
+        create_res.map_err(|e| format!("D3D11CreateDevice failed (Hardware & WARP): {e}"))?;
+        let device =
+            device.ok_or_else(|| "D3D11CreateDevice returned null device".to_string())?;
+        let ctx = ctx.ok_or_else(|| "D3D11CreateDevice returned null context".to_string())?;
 
         let dxgi_device: IDXGIDevice = device.cast().map_err(|e| e.to_string())?;
         let adapter = unsafe { dxgi_device.GetAdapter().map_err(|e| e.to_string())? };

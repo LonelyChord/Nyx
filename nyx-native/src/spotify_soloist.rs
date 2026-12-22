@@ -12,10 +12,10 @@ use futures_util::{SinkExt, StreamExt};
 use once_cell::sync::Lazy;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -496,6 +496,13 @@ pub fn is_ready() -> bool {
     matches!(get_status(), SoloistStatus::Ready)
 }
 
+pub fn child_pid() -> Option<u32> {
+    STATE
+        .lock()
+        .ok()
+        .and_then(|g| g.child.as_ref().map(|c| c.id()))
+}
+
 pub fn is_running() -> bool {
     matches!(
         get_status(),
@@ -824,12 +831,17 @@ async fn run_soloist_lifecycle(
         // registration and fight the new instance for pairing.
         kill_orphan_soloist(&exe, &ddir);
 
+        // Provision API key via stdin so it is never exposed in the daemon's
+        // command-line arguments (visible via WMI / Process Explorer).
+        if let Err(e) = provision_api_key(&exe, &ddir, &api_key) {
+            set_status(gen, SoloistStatus::Error(e), &on_change);
+            return;
+        }
+
         let spawn_res = Command::new(&exe)
             .args([
                 "--device-name",
                 SOLOIST_DEVICE_NAME,
-                "--api-key",
-                &api_key,
                 "--data-dir",
                 &ddir.to_string_lossy(),
                 "--cache-dir",
@@ -1979,6 +1991,41 @@ pub fn shutdown() {
     }
 }
 
+fn provision_api_key(exe: &Path, ddir: &Path, api_key: &str) -> Result<(), String> {
+    let mut child = Command::new(exe)
+        .args([
+            "setup-api-key",
+            "--data-dir",
+            &ddir.to_string_lossy(),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("啟動 soloist setup-api-key 失敗：{e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(format!("{api_key}\n").as_bytes())
+            .map_err(|e| format!("寫入 Soloist API Key 失敗：{e}"))?;
+        let _ = stdin.flush();
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("等待 soloist setup-api-key 失敗：{e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("請確認 API Key 格式正確");
+        return Err(format!("設定 Soloist API Key 失敗：{detail}"));
+    }
+    Ok(())
+}
+
 pub fn clear_user_session() {
     shutdown();
     if let Ok(mut st) = LIVE_PLAYBACK.lock() {
@@ -2018,5 +2065,26 @@ mod tests {
         a.set_anchor(0.0, Some(now_ms - 45_000.0), 1.0);
         let pos = a.current_pos_sec();
         assert!((pos - 45.0).abs() < 1.0, "expected ~45.0s, got {pos}");
+    }
+
+    #[test]
+    fn loopback_addr_check_accepts_only_local() {
+        assert!(is_loopback_addr("127.0.0.1"));
+        assert!(is_loopback_addr("localhost"));
+        assert!(is_loopback_addr("::1"));
+        assert!(is_loopback_addr(" [::1] "));
+        assert!(!is_loopback_addr("0.0.0.0"));
+        assert!(!is_loopback_addr("192.168.1.10"));
+        assert!(!is_loopback_addr("example.com"));
+        assert!(!is_loopback_addr(""));
+    }
+
+    #[test]
+    fn quality_enum_code_mapping() {
+        assert_eq!(quality_enum_code("lossless"), 5);
+        assert_eq!(quality_enum_code("very-high"), 4);
+        assert_eq!(quality_enum_code("high"), 3);
+        assert_eq!(quality_enum_code("normal"), 2);
+        assert_eq!(quality_enum_code("unknown"), 5);
     }
 }

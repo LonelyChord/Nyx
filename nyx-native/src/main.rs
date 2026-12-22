@@ -79,14 +79,13 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
     GetWindowLongPtrW, GetWindowRect, HICON, IsIconic, IsWindowVisible, IsZoomed, LoadCursorW,
-    LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow,
-    TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW,
-    IDC_HAND, IDC_IBEAM, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_ALLINPUT,
-    MINMAXINFO, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
-    SW_RESTORE, SW_SHOW,
+    LoadIconW, MessageBoxW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, MB_ICONERROR, MB_OK,
+    MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_ALLINPUT, SIZE_MINIMIZED,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
     WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE,
@@ -204,6 +203,19 @@ fn fps_log_path() -> PathBuf {
     let dir = base.join("Nyx");
     let _ = fs::create_dir_all(&dir);
     dir.join("native_fps_diag.log")
+}
+
+fn show_fatal_error(msg: &str) {
+    let title: Vec<u16> = "Nyx 啟動失敗\0".encode_utf16().collect();
+    let body: Vec<u16> = format!("{msg}\0").encode_utf16().collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(body.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 fn read_clipboard_text(hwnd: HWND) -> Option<String> {
@@ -1450,15 +1462,27 @@ fn main() {
     am_api::init_storage_dir(app_data_dir());
 
     // 3. Background tokio runtime + Discord RPC
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()
-        .expect("Failed to create tokio runtime");
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            show_fatal_error(&format!("建立非同步執行環境失敗：\n{e}"));
+            std::process::exit(1);
+        }
+    };
     let rpc = Arc::new(DiscordRpcState::spawn());
 
     // 4. Create Borderless DirectComposition Win32 Window
-    let hinstance = unsafe { GetModuleHandleW(None).unwrap() };
+    let hinstance = match unsafe { GetModuleHandleW(None) } {
+        Ok(h) => h,
+        Err(e) => {
+            show_fatal_error(&format!("取得程式模組控制代碼失敗：\n{e}"));
+            std::process::exit(1);
+        }
+    };
     let class_name = w!("NyxNativeWindowClass");
     let icon = unsafe { LoadIconW(Some(hinstance.into()), PCWSTR(1 as *const u16)).ok() };
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW).ok() };
@@ -1506,7 +1530,7 @@ fn main() {
     let init_y = work.top + ((work.bottom - work.top - init_h) / 2);
 
     let style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
-    let hwnd = unsafe {
+    let hwnd = match unsafe {
         CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP,
             class_name,
@@ -1521,7 +1545,12 @@ fn main() {
             Some(hinstance.into()),
             None,
         )
-        .expect("Failed to create Win32 window")
+    } {
+        Ok(h) => h,
+        Err(e) => {
+            show_fatal_error(&format!("建立主視窗失敗：\n{e}"));
+            std::process::exit(1);
+        }
     };
 
     // Disable Windows 11 circular corner clipping so our Apple Continuous-Curvature Squircle owns the silhouette!
@@ -1544,7 +1573,15 @@ fn main() {
     let cw = (cr.right - cr.left).max(1) as u32;
     let ch = (cr.bottom - cr.top).max(1) as u32;
 
-    let gpu = GpuEngine::new(hwnd, cw, ch, dpr).expect("Failed to initialize GPU engine");
+    let gpu = match GpuEngine::new(hwnd, cw, ch, dpr) {
+        Ok(g) => g,
+        Err(e) => {
+            show_fatal_error(&format!(
+                "初始化 GPU 渲染引擎失敗（Direct3D 11 硬體與 WARP 軟體回退皆無法建立）：\n{e}"
+            ));
+            std::process::exit(1);
+        }
+    };
     let mut app_state = AppState::new(rt.handle().clone(), rpc);
     app_state.load_home();
     app_state.load_library();

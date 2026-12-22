@@ -1271,24 +1271,26 @@ fn render_sidebar_content(
         DWRITE_TEXT_ALIGNMENT_LEADING,
         false,
     );
-    let add_pl_r = RectF::new(sb.w - 34.0, y - 1.0, 22.0, 22.0);
-    if add_pl_r.bottom() >= list_r.y && add_pl_r.y <= list_r.bottom() {
-        let add_hov = list_r.contains(mx, my) && add_pl_r.contains(mx, my);
-        if add_hov {
-            gpu.fill_squircle(add_pl_r, 6.0, pal.hover_wash);
+    if state.active_platform != ActivePlatform::Spotify {
+        let add_pl_r = RectF::new(sb.w - 34.0, y - 1.0, 22.0, 22.0);
+        if add_pl_r.bottom() >= list_r.y && add_pl_r.y <= list_r.bottom() {
+            let add_hov = list_r.contains(mx, my) && add_pl_r.contains(mx, my);
+            if add_hov {
+                gpu.fill_squircle(add_pl_r, 6.0, pal.hover_wash);
+            }
+            gpu.set_brush(if add_hov { pal.text_primary } else { pal.text_muted });
+            draw_icon(
+                &gpu.dc,
+                &gpu.d2d_factory,
+                &gpu.round_stroke,
+                Icon::Plus,
+                add_pl_r.x + 11.0,
+                add_pl_r.y + 11.0,
+                13.0,
+                &gpu.brush.clone().into(),
+            );
+            frame.push_hit(add_pl_r, UiAction::OpenCreatePlaylistModal(None), true);
         }
-        gpu.set_brush(if add_hov { pal.text_primary } else { pal.text_muted });
-        draw_icon(
-            &gpu.dc,
-            &gpu.d2d_factory,
-            &gpu.round_stroke,
-            Icon::Plus,
-            add_pl_r.x + 11.0,
-            add_pl_r.y + 11.0,
-            13.0,
-            &gpu.brush.clone().into(),
-        );
-        frame.push_hit(add_pl_r, UiAction::OpenCreatePlaylistModal(None), true);
     }
     y += 22.0;
 
@@ -6348,15 +6350,22 @@ fn render_track_context_menu(
     let tr = &menu.track;
     let is_loved = state.is_track_loved(tr);
     let has_artist = !tr.artist.trim().is_empty();
+    let can_edit_playlists =
+        state.active_platform != ActivePlatform::Spotify && tr.kind != "spotify-track";
     let playlists = state.playlists.clone();
     let shown_pls = playlists.len().min(12);
-    let pl_extra_h = if menu.show_playlists {
+    let pl_extra_h = if can_edit_playlists && menu.show_playlists {
         (shown_pls as f32) * 30.0 + 36.0
     } else {
         0.0
     };
 
-    let item_count = if has_artist { 7 } else { 6 };
+    let base_items = if has_artist { 7 } else { 6 };
+    let item_count = if can_edit_playlists {
+        base_items
+    } else {
+        base_items - 1
+    };
     let menu_w = 248.0f32;
     let header_h = 48.0f32;
     let row_h = 34.0f32;
@@ -6510,19 +6519,20 @@ fn render_track_context_menu(
         UiAction::ToggleLoveTrack(tr.clone()),
     );
 
-    // 2. Add to Playlist (expandable inline list!)
-    draw_item(
-        gpu,
-        frame,
-        &mut cy,
-        Icon::Plus,
-        pal.accent_ink,
-        "加入播放列表",
-        Some(if menu.show_playlists { "▾" } else { "▸" }),
-        UiAction::ToggleMenuPlaylists,
-    );
+    // 2. Add to Playlist (expandable inline list; Apple Music only until Spotify playlist write exists)
+    if can_edit_playlists {
+        draw_item(
+            gpu,
+            frame,
+            &mut cy,
+            Icon::Plus,
+            pal.accent_ink,
+            "加入播放列表",
+            Some(if menu.show_playlists { "▾" } else { "▸" }),
+            UiAction::ToggleMenuPlaylists,
+        );
 
-    if menu.show_playlists {
+        if menu.show_playlists {
         let box_h = (shown_pls as f32) * 30.0 + 30.0;
         let sub_r = RectF::new(mr.x + 10.0, cy, menu_w - 20.0, box_h);
         gpu.fill_squircle(
@@ -6575,12 +6585,13 @@ fn render_track_context_menu(
             DWRITE_TEXT_ALIGNMENT_LEADING,
             false,
         );
-        frame.push_hit(
-            new_r,
-            UiAction::OpenCreatePlaylistModal(Some(tr.clone())),
-            true,
-        );
-        cy += box_h + 6.0;
+            frame.push_hit(
+                new_r,
+                UiAction::OpenCreatePlaylistModal(Some(tr.clone())),
+                true,
+            );
+            cy += box_h + 6.0;
+        }
     }
 
     // 3. Add to Library

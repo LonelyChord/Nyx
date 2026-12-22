@@ -75,6 +75,23 @@ fn is_native_release_tag(tag: &str) -> bool {
     tag.starts_with("native-v") || tag.starts_with("nyx-native-v")
 }
 
+fn is_valid_release_url(url: &str) -> bool {
+    let expected_prefix =
+        format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/");
+    url.starts_with(&expected_prefix)
+}
+
+fn sanitize_asset_name(raw: &str) -> String {
+    Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| {
+            !s.is_empty() && *s != "." && *s != ".." && s.to_ascii_lowercase().ends_with(".zip")
+        })
+        .unwrap_or("nyx-native-update.zip")
+        .to_string()
+}
+
 /// Checks GitHub Releases for the latest `native-v*` release with a Windows zip asset.
 pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     let url = format!(
@@ -152,23 +169,14 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
             .unwrap_or("")
             .to_string();
         // Only ever download from this repo's own release assets over HTTPS.
-        let expected_prefix =
-            format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/");
-        if !download_url.starts_with(&expected_prefix) {
+        if !is_valid_release_url(&download_url) {
             continue;
         }
         let raw_asset_name = asset
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or("nyx-native-update.zip");
-        let asset_name = Path::new(raw_asset_name)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| {
-                !s.is_empty() && *s != "." && *s != ".." && s.to_ascii_lowercase().ends_with(".zip")
-            })
-            .unwrap_or("nyx-native-update.zip")
-            .to_string();
+        let asset_name = sanitize_asset_name(raw_asset_name);
         let size_bytes = asset.get("size").and_then(Value::as_u64).unwrap_or(0);
         let sha256 = asset
             .get("digest")
@@ -248,9 +256,7 @@ where
 {
     // Re-validate here too: UpdateInfo fields are pub and could be
     // constructed elsewhere with an arbitrary URL.
-    let expected_prefix =
-        format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/");
-    if !info.download_url.starts_with(&expected_prefix) {
+    if !is_valid_release_url(&info.download_url) {
         return Err("更新下載網址驗證失敗，已取消更新".to_string());
     }
     let cur_exe = std::env::current_exe()
@@ -261,13 +267,7 @@ where
         .to_path_buf();
 
     let dir = updates_dir();
-    let safe_name = Path::new(&info.asset_name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| {
-            !s.is_empty() && *s != "." && *s != ".." && s.to_ascii_lowercase().ends_with(".zip")
-        })
-        .unwrap_or("nyx-native-update.zip");
+    let safe_name = sanitize_asset_name(&info.asset_name);
     let zip_path = dir.join(safe_name);
     let stage_dir = dir.join("staging");
     let _ = fs::remove_dir_all(&stage_dir);
@@ -495,5 +495,22 @@ mod tests {
         assert!(!is_newer_version("native-v0.3.9", "0.4.0"));
         assert!(is_native_release_tag("native-v0.4.0"));
         assert!(!is_native_release_tag("v0.3.12"));
+    }
+
+    #[test]
+    fn validates_release_urls_and_sanitizes_asset_names() {
+        assert!(is_valid_release_url(
+            "https://github.com/LonelyChord/Nyx/releases/download/native-v0.6.1/Nyx-Native.zip"
+        ));
+        assert!(!is_valid_release_url(
+            "http://github.com/LonelyChord/Nyx/releases/download/native-v0.6.1/Nyx-Native.zip"
+        ));
+        assert!(!is_valid_release_url(
+            "https://github.com/other/Nyx/releases/download/native-v0.6.1/Nyx-Native.zip"
+        ));
+        assert_eq!(sanitize_asset_name("Nyx-Native-v0.6.1.zip"), "Nyx-Native-v0.6.1.zip");
+        assert_eq!(sanitize_asset_name("..\\..\\evil.zip"), "evil.zip");
+        assert_eq!(sanitize_asset_name("malware.exe"), "nyx-native-update.zip");
+        assert_eq!(sanitize_asset_name(".."), "nyx-native-update.zip");
     }
 }

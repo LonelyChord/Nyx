@@ -1537,6 +1537,20 @@ impl AppState {
                         }
                         self.snap.now_playing = sp.now_playing;
                         self.spotify_active_device = sp.device;
+                        if spotify_soloist::is_ready() {
+                            let sc_id = if next_id.is_empty() {
+                                String::new()
+                            } else {
+                                format!("sp:{next_id}")
+                            };
+                            crate::sound_check::update_state(
+                                &sc_id,
+                                self.snap.playing,
+                                self.snap.volume,
+                                spotify_soloist::child_pid(),
+                                crate::sound_check::SoundCheckTarget::Spotify,
+                            );
+                        }
                         if !next_id.is_empty() && next_id != self.lyrics_song_id {
                             if let Some(ref t) = self.snap.now_playing.clone() {
                                 self.fetch_lyrics(
@@ -2042,6 +2056,7 @@ impl AppState {
                 self.snap.playing,
                 self.snap.volume,
                 self.snap.agent_pid,
+                crate::sound_check::SoundCheckTarget::AppleMusic,
             );
             self.sync_discord_rpc(false);
         } else if self.active_platform == ActivePlatform::Spotify
@@ -2673,12 +2688,93 @@ impl AppState {
                 }
             }
             ActivePlatform::Spotify => {
-                self.snap = empty_playback_snap(self.settings.volume.clamp(0.0, 1.0));
-                self.snap_synced_at = Instant::now();
+                let hydrated = if spotify_soloist::is_ready() {
+                    Some(spotify_soloist::get_live_playback())
+                } else if spotify_player::is_connected() {
+                    Some(spotify_player::get_live_playback())
+                } else {
+                    None
+                };
                 self.lyrics_song_id.clear();
                 self.lyrics_lines.clear();
                 self.lyrics_source.clear();
                 self.translation_source.clear();
+                if let Some(sp) = hydrated.filter(|p| p.now_playing.is_some() || p.active) {
+                    let now = Instant::now();
+                    let sp_q = self.settings.spotify_audio_quality.as_str();
+                    let sp_lossless = spotify_soloist::is_ready() && sp_q == "lossless";
+                    self.snap = empty_playback_snap(sp.volume.clamp(0.0, 1.0));
+                    self.snap.connected = sp.active;
+                    self.snap.playing = sp.playing;
+                    self.snap.position_sec = sp.position_sec;
+                    self.snap.duration_sec = sp.duration_sec;
+                    self.snap.shuffle_mode = if sp.shuffle { 1 } else { 0 };
+                    self.snap.repeat_mode = sp.repeat_mode;
+                    self.snap.audio_format = if sp.active {
+                        Some(if spotify_soloist::is_ready() {
+                            match sp_q {
+                                "very-high" => "Ogg 320k".to_string(),
+                                "high" => "Ogg 160k".to_string(),
+                                "normal" => "Ogg 96k".to_string(),
+                                _ => "Lossless".to_string(),
+                            }
+                        } else {
+                            "Spotify".to_string()
+                        })
+                    } else {
+                        None
+                    };
+                    self.snap.bit_depth = if sp.active && sp_lossless {
+                        Some(24)
+                    } else {
+                        None
+                    };
+                    self.snap.sample_rate = if sp.active && sp_lossless {
+                        Some(44100)
+                    } else {
+                        None
+                    };
+                    self.snap.queue = sp
+                        .queue
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, tr)| crate::am_agent::QueueTrackItem {
+                            track: tr,
+                            queue_index: i,
+                            is_current: i == 0,
+                        })
+                        .collect();
+                    let np_clone = sp.now_playing.clone();
+                    self.snap.now_playing = sp.now_playing;
+                    self.spotify_active_device = sp.device;
+                    self.snap_synced_at = now;
+                    self.last_agent_pos_sec = sp.position_sec;
+                    if let Some(t) = np_clone {
+                        let tid = t.effective_id().to_string();
+                        if !tid.is_empty() {
+                            if spotify_soloist::is_ready() {
+                                crate::sound_check::update_state(
+                                    &format!("sp:{tid}"),
+                                    self.snap.playing,
+                                    self.snap.volume,
+                                    spotify_soloist::child_pid(),
+                                    crate::sound_check::SoundCheckTarget::Spotify,
+                                );
+                            }
+                            self.fetch_lyrics(
+                                tid.clone(),
+                                tid.clone(),
+                                t.title,
+                                t.artist,
+                                t.duration_ms,
+                            );
+                            self.fetch_song_rating(tid, t.id);
+                        }
+                    }
+                } else {
+                    self.snap = empty_playback_snap(self.settings.volume.clamp(0.0, 1.0));
+                    self.snap_synced_at = Instant::now();
+                }
                 if spotify_api::is_authorized() {
                     if !was_loaded {
                         self.loading_text = Some("正在從 Spotify 同步曲庫…".to_string());

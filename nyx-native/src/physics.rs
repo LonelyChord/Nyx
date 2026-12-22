@@ -448,3 +448,43 @@ pub fn cjk_stroke_attenuation(ch: char) -> f32 {
         1.0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anim_track_sanitizes_nan_and_inf() {
+        let now = Instant::now();
+        let mut tr = AnimTrack::settled(0.5, now);
+        tr.set_target(f32::NAN, 0.3, EaseKind::EaseOut, now);
+        assert!(tr.sample(now).is_finite());
+        assert!(!tr.is_active(now));
+
+        tr.set_target(f32::INFINITY, 0.3, EaseKind::EaseOut, now);
+        assert!(tr.sample(now).is_finite());
+        assert!(!tr.is_active(now));
+    }
+
+    #[test]
+    fn anim_track_retarget_stays_continuous() {
+        let t0 = Instant::now();
+        let mut tr = AnimTrack::settled(0.0, t0);
+        tr.set_target(100.0, 0.4, EaseKind::EaseOut, t0);
+        let t1 = t0 + std::time::Duration::from_millis(120);
+        let mid_before = tr.sample(t1);
+        tr.set_target(20.0, 0.35, EaseKind::EaseOut, t1);
+        let mid_after = tr.sample(t1);
+        assert!((mid_before - mid_after).abs() < 0.5);
+    }
+
+    #[test]
+    fn spring1d_sanitizes_nan_target() {
+        let mut sp = Spring1D::settled(10.0);
+        sp.set_target(f32::NAN);
+        assert_eq!(sp.target, 10.0);
+        sp.pos = f32::NAN;
+        assert!(!sp.step(0.016, SPRING_PAGE_SCROLL, 0.01, 0.01));
+        assert!(sp.pos.is_finite());
+    }
+}
