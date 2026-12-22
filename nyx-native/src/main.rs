@@ -58,8 +58,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
-    VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+    VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F11, VK_LEFT, VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MENU, VK_RETURN, VK_RIGHT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -78,8 +79,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -741,6 +742,35 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
 
+        WM_XBUTTONDOWN => {
+            let xbtn = ((wparam.0 >> 16) & 0xffff) as u16;
+            if xbtn == 1 {
+                if ctx.state.create_playlist_modal.is_some() {
+                    ctx.state.create_playlist_modal = None;
+                    if ctx.state.focused_input == InputField::NewPlaylistName {
+                        ctx.state.focused_input = InputField::None;
+                    }
+                } else if ctx.state.spotify_device_menu_open {
+                    ctx.state.spotify_device_menu_open = false;
+                } else if ctx.state.lyrics_source_menu.is_some() {
+                    ctx.state.lyrics_source_menu = None;
+                } else if ctx.state.translation_source_menu.is_some() {
+                    ctx.state.translation_source_menu = None;
+                } else if ctx.state.track_menu.is_some() {
+                    ctx.state.track_menu = None;
+                } else if ctx.state.cinema_mode {
+                    ctx.state.set_cinema(false);
+                } else if ctx.state.immersive_open {
+                    ctx.state.set_immersive(false);
+                } else {
+                    ctx.state.navigate_back();
+                }
+                ctx.dirty = true;
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
         WM_RBUTTONDOWN => {
             let _ = SetFocus(Some(hwnd));
             let x = signed_x(lparam) as f32 / ctx.dpr;
@@ -1039,6 +1069,8 @@ unsafe extern "system" fn wnd_proc(
                     ctx.state.spotify_device_menu_open = false;
                 } else if ctx.state.lyrics_source_menu.is_some() {
                     ctx.state.lyrics_source_menu = None;
+                } else if ctx.state.translation_source_menu.is_some() {
+                    ctx.state.translation_source_menu = None;
                 } else if ctx.state.track_menu.is_some() {
                     ctx.state.track_menu = None;
                 } else if ctx.state.cinema_mode {
@@ -1133,10 +1165,35 @@ unsafe extern "system" fn wnd_proc(
                 }
             } else {
                 // Playback shortcuts (no text input focused).
+                let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
                 let repeat = (lparam.0 >> 30) & 1 != 0;
                 let handled = match vk {
                     v if v == VK_SPACE.0 || v == VK_MEDIA_PLAY_PAUSE.0 => {
                         if !repeat { ctx.state.send_control("toggle", None); }
+                        true
+                    }
+                    v if v == VK_F11.0 => {
+                        if !repeat {
+                            let open = !ctx.state.cinema_mode;
+                            ctx.state.set_cinema(open);
+                        }
+                        true
+                    }
+                    v if ctrl && v == VK_TAB.0 => {
+                        if !repeat {
+                            let next = if ctx.state.active_platform == ActivePlatform::AppleMusic {
+                                ActivePlatform::Spotify
+                            } else {
+                                ActivePlatform::AppleMusic
+                            };
+                            ctx.state.switch_platform(next);
+                        }
+                        true
+                    }
+                    v if alt && v == VK_LEFT.0 => {
+                        if !repeat {
+                            ctx.state.navigate_back();
+                        }
                         true
                     }
                     v if v == VK_MEDIA_NEXT_TRACK.0 || (ctrl && v == VK_RIGHT.0) => {
@@ -1173,7 +1230,7 @@ unsafe extern "system" fn wnd_proc(
                         ctx.state.send_control("volume", Some(vol));
                         true
                     }
-                    v if ctrl && v == b'F' as u16 => {
+                    v if ctrl && (v == b'F' as u16 || v == b'K' as u16) => {
                         ctx.state.focused_input = InputField::Search;
                         true
                     }
@@ -1181,6 +1238,19 @@ unsafe extern "system" fn wnd_proc(
                         if !repeat {
                             let open = !ctx.state.immersive_open;
                             ctx.state.set_immersive(open);
+                        }
+                        true
+                    }
+                    v if !ctrl && !alt && v == b'Q' as u16 => {
+                        if !repeat {
+                            if ctx.state.immersive_open
+                                && ctx.state.immersive_tab == ImmersiveTab::Queue
+                            {
+                                ctx.state.set_immersive(false);
+                            } else {
+                                ctx.state.set_immersive_tab(ImmersiveTab::Queue);
+                                ctx.state.set_immersive(true);
+                            }
                         }
                         true
                     }
@@ -1211,6 +1281,22 @@ unsafe extern "system" fn wnd_proc(
             }
 
 
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_SYSKEYDOWN => {
+            // Windows routes Alt+<key> through WM_SYSKEYDOWN; handle Alt+Left
+            // for back navigation while forwarding Alt+F4 etc. to DefWindowProcW.
+            let vk = wparam.0 as u16;
+            let alt = (lparam.0 & (1 << 29)) != 0;
+            let repeat = (lparam.0 >> 30) & 1 != 0;
+            if alt && vk == VK_LEFT.0 && ctx.state.focused_input == InputField::None {
+                if !repeat {
+                    ctx.state.navigate_back();
+                    ctx.dirty = true;
+                }
+                return LRESULT(0);
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
 

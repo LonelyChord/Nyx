@@ -266,6 +266,11 @@ pub enum UiMsg {
         platform: ActivePlatform,
         card: CollectionCard,
     },
+    RadioTracksReady {
+        platform: ActivePlatform,
+        name: String,
+        tracks: Vec<AgentTrack>,
+    },
     // Home/library load failure: keep previously loaded content instead of
     // overwriting it with empty lists, and clear the loading flag.
     ContentLoadFailed {

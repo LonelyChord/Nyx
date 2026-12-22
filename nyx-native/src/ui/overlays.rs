@@ -23,22 +23,17 @@ pub(super) fn render_track_context_menu(
     let tr = &menu.track;
     let is_loved = state.is_track_loved(tr);
     let has_artist = !tr.artist.trim().is_empty();
-    let can_edit_playlists =
-        state.active_platform != ActivePlatform::Spotify && tr.kind != "spotify-track";
     let playlists = state.playlists.clone();
     let shown_pls = playlists.len().min(12);
-    let pl_extra_h = if can_edit_playlists && menu.show_playlists {
+    let pl_extra_h = if menu.show_playlists {
         (shown_pls as f32) * 30.0 + 36.0
     } else {
         0.0
     };
 
-    let base_items = if has_artist { 7 } else { 6 };
-    let item_count = if can_edit_playlists {
-        base_items
-    } else {
-        base_items - 1
-    };
+    // 1: Love, 2: Add to Playlist, 3: Add to Library, 4: Play Next,
+    // 5: Play Later, 6: Start Track Radio, 7: Go to Artist (optional), 8: Copy
+    let item_count = if has_artist { 8 } else { 7 };
     let menu_w = 248.0f32;
     let header_h = 48.0f32;
     let row_h = 34.0f32;
@@ -192,20 +187,19 @@ pub(super) fn render_track_context_menu(
         UiAction::ToggleLoveTrack(tr.clone()),
     );
 
-    // 2. Add to Playlist (expandable inline list; Apple Music only until Spotify playlist write exists)
-    if can_edit_playlists {
-        draw_item(
-            gpu,
-            frame,
-            &mut cy,
-            Icon::Plus,
-            pal.accent_ink,
-            "加入播放列表",
-            Some(if menu.show_playlists { "▾" } else { "▸" }),
-            UiAction::ToggleMenuPlaylists,
-        );
+    // 2. Add to Playlist (expandable inline list for both Apple Music & Spotify)
+    draw_item(
+        gpu,
+        frame,
+        &mut cy,
+        Icon::Plus,
+        pal.accent_ink,
+        "加入播放列表",
+        Some(if menu.show_playlists { "▾" } else { "▸" }),
+        UiAction::ToggleMenuPlaylists,
+    );
 
-        if menu.show_playlists {
+    if menu.show_playlists {
         let box_h = (shown_pls as f32) * 30.0 + 30.0;
         let sub_r = RectF::new(mr.x + 10.0, cy, menu_w - 20.0, box_h);
         gpu.fill_squircle(
@@ -258,13 +252,12 @@ pub(super) fn render_track_context_menu(
             DWRITE_TEXT_ALIGNMENT_LEADING,
             false,
         );
-            frame.push_hit(
-                new_r,
-                UiAction::OpenCreatePlaylistModal(Some(tr.clone())),
-                true,
-            );
-            cy += box_h + 6.0;
-        }
+        frame.push_hit(
+            new_r,
+            UiAction::OpenCreatePlaylistModal(Some(tr.clone())),
+            true,
+        );
+        cy += box_h + 6.0;
     }
 
     // 3. Add to Library
@@ -314,13 +307,25 @@ pub(super) fn render_track_context_menu(
         },
     );
 
-    // 6. Go to Artist
+    // 6. Start Track Radio (similar songs station)
+    draw_item(
+        gpu,
+        frame,
+        &mut cy,
+        Icon::Radio,
+        pal.accent_ink,
+        "開啟相似歌曲電台",
+        None,
+        UiAction::StartTrackRadio(tr.clone()),
+    );
+
+    // 7. Go to Artist
     if has_artist {
         draw_item(
             gpu,
             frame,
             &mut cy,
-            Icon::Radio,
+            Icon::Search,
             ts,
             "前往藝人頁面",
             None,

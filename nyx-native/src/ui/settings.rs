@@ -1156,7 +1156,19 @@ pub(super) fn render_settings_view(
     y += up_card_h + 18.0;
 
     // Appearance & Motion toggles card (Nyx App General Settings)
-    let card_r = RectF::new(x0, y, cw, 810.0);
+    let toggles = [
+        ("音量平衡（Sound Check）", "自動偵測並均衡不同曲目的響度落差，學習後下次開播即時生效", state.settings.sound_check, UiAction::ToggleSoundCheck),
+        ("依專輯封面動態取色", "自動強化封面主色並柔和平滑過渡", state.settings.dynamic_accent, UiAction::ToggleDynamicAccent),
+        ("FP16 旋轉極光背景", "384×384 浮點多層旋轉流光＋TPDF 零斷層抖動", state.settings.ambient_glow, UiAction::ToggleAmbientGlow),
+        ("動態極光緩慢漂浮", "播放時 30Hz GPU 極光流動（暫停零耗能）", state.settings.fluid_motion, UiAction::ToggleFluidMotion),
+        ("流動逐字歌詞動效", "240Hz 羽化掃光、漢字防過曝微光與二階彈簧", state.settings.karaoke_words, UiAction::ToggleKaraoke),
+        ("歌詞中文翻譯", "優先取官方／AMLL／網易雲人工翻譯，缺漏自動補全繁中並快取", state.settings.lyrics_translation, UiAction::ToggleLyricsTranslation),
+        ("第三方逐字歌詞補全", "Apple Music 缺少逐字時，自動從 AMLL 與網易雲補齊逐字", state.settings.third_party_lyrics, UiAction::ToggleThirdPartyLyrics),
+        ("關閉視窗後背景播放", "點擊關閉按鈕縮至系統匣繼續播放（系統匣右鍵可完全結束）", state.settings.close_to_tray, UiAction::ToggleCloseToTray),
+        ("Discord 狀態同步", "即時顯示播放曲目與剩餘時間", state.settings.discord_rpc, UiAction::ToggleDiscordRpc),
+    ];
+    let card_h = 18.0 + 4.0 * 58.0 + (toggles.len() as f32) * 56.0 + 34.0 + 18.0;
+    let card_r = RectF::new(x0, y, cw, card_h);
     gpu.fill_squircle(card_r, 16.0, pal.card_bg);
     gpu.stroke_squircle(card_r, 16.0, pal.border_subtle, 1.0);
     let mut ry = card_r.y + 18.0;
@@ -1352,17 +1364,6 @@ pub(super) fn render_settings_view(
     }
     ry += 58.0;
 
-    let toggles = [
-        ("音量平衡（Sound Check）", "自動偵測並均衡不同曲目的響度落差，學習後下次開播即時生效", state.settings.sound_check, UiAction::ToggleSoundCheck),
-        ("依專輯封面動態取色", "自動強化封面主色並柔和平滑過渡", state.settings.dynamic_accent, UiAction::ToggleDynamicAccent),
-        ("FP16 旋轉極光背景", "384×384 浮點多層旋轉流光＋TPDF 零斷層抖動", state.settings.ambient_glow, UiAction::ToggleAmbientGlow),
-        ("動態極光緩慢漂浮", "播放時 30Hz GPU 極光流動（暫停零耗能）", state.settings.fluid_motion, UiAction::ToggleFluidMotion),
-        ("流動逐字歌詞動效", "240Hz 羽化掃光、漢字防過曝微光與二階彈簧", state.settings.karaoke_words, UiAction::ToggleKaraoke),
-        ("歌詞中文翻譯", "優先取官方／AMLL／網易雲人工翻譯，缺漏自動補全繁中並快取", state.settings.lyrics_translation, UiAction::ToggleLyricsTranslation),
-        ("第三方逐字歌詞補全", "Apple Music 缺少逐字時，自動從 AMLL 與網易雲補齊逐字", state.settings.third_party_lyrics, UiAction::ToggleThirdPartyLyrics),
-        ("關閉視窗後背景播放", "點擊關閉按鈕縮至系統匣繼續播放（系統匣右鍵可完全結束）", state.settings.close_to_tray, UiAction::ToggleCloseToTray),
-        ("Discord 狀態同步", "即時顯示播放曲目與剩餘時間", state.settings.discord_rpc, UiAction::ToggleDiscordRpc),
-    ];
     for (title, desc, on, act) in toggles {
         gpu.draw_text(
             title,
@@ -1422,5 +1423,5 @@ pub(super) fn render_settings_view(
     frame.push_hit(b_dec, UiAction::AdjustLyricsSize(-2.0), true);
     frame.push_hit(b_inc, UiAction::AdjustLyricsSize(2.0), true);
 
-    y + 830.0
+    y + card_h + 20.0
 }

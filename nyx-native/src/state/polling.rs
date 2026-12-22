@@ -594,6 +594,22 @@ impl AppState {
                         list.insert(0, card);
                     }
                 }
+                UiMsg::RadioTracksReady {
+                    platform,
+                    name,
+                    tracks,
+                } => {
+                    if self.active_platform == platform && !tracks.is_empty() {
+                        let msg = if name.trim().is_empty() {
+                            "已開啟相似歌曲電台".to_string()
+                        } else {
+                            format!("已開始播放電台「{}」", name.trim())
+                        };
+                        self.play_tracks(tracks, 0, false);
+                        let now = Instant::now();
+                        self.toast = Some((msg, false, now, now + Duration::from_secs(3)));
+                    }
+                }
                 UiMsg::ContentLoadFailed { platform, message } => {
                     // Keep whatever content is already shown; only surface
                     // the failure and clear the loading flag.

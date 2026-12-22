@@ -552,26 +552,24 @@ pub(super) fn render_sidebar_content(
         DWRITE_TEXT_ALIGNMENT_LEADING,
         false,
     );
-    if state.active_platform != ActivePlatform::Spotify {
-        let add_pl_r = RectF::new(sb.w - 34.0, y - 1.0, 22.0, 22.0);
-        if add_pl_r.bottom() >= list_r.y && add_pl_r.y <= list_r.bottom() {
-            let add_hov = list_r.contains(mx, my) && add_pl_r.contains(mx, my);
-            if add_hov {
-                gpu.fill_squircle(add_pl_r, 6.0, pal.hover_wash);
-            }
-            gpu.set_brush(if add_hov { pal.text_primary } else { pal.text_muted });
-            draw_icon(
-                &gpu.dc,
-                &gpu.d2d_factory,
-                &gpu.round_stroke,
-                Icon::Plus,
-                add_pl_r.x + 11.0,
-                add_pl_r.y + 11.0,
-                13.0,
-                &gpu.brush.clone().into(),
-            );
-            frame.push_hit(add_pl_r, UiAction::OpenCreatePlaylistModal(None), true);
+    let add_pl_r = RectF::new(sb.w - 34.0, y - 1.0, 22.0, 22.0);
+    if add_pl_r.bottom() >= list_r.y && add_pl_r.y <= list_r.bottom() {
+        let add_hov = list_r.contains(mx, my) && add_pl_r.contains(mx, my);
+        if add_hov {
+            gpu.fill_squircle(add_pl_r, 6.0, pal.hover_wash);
         }
+        gpu.set_brush(if add_hov { pal.text_primary } else { pal.text_muted });
+        draw_icon(
+            &gpu.dc,
+            &gpu.d2d_factory,
+            &gpu.round_stroke,
+            Icon::Plus,
+            add_pl_r.x + 11.0,
+            add_pl_r.y + 11.0,
+            13.0,
+            &gpu.brush.clone().into(),
+        );
+        frame.push_hit(add_pl_r, UiAction::OpenCreatePlaylistModal(None), true);
     }
     y += 22.0;
 

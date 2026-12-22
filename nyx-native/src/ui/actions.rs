@@ -101,6 +101,7 @@ pub fn handle_action(
             label,
         } => state.add_to_library(col_type, id, catalog_id, label),
         UiAction::QueueTrack { track, play_next } => state.queue_track_action(track, play_next),
+        UiAction::StartTrackRadio(track) => state.start_track_radio(track),
         UiAction::CopyText(s) => {
             state.track_menu = None;
             if crate::write_clipboard_text(hwnd, &s) {

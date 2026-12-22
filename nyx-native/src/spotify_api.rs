@@ -22,10 +22,12 @@ use librespot_metadata::Metadata;
 use librespot_protocol::extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery};
 use librespot_protocol::extension_kind::ExtensionKind;
 use librespot_protocol::metadata as proto_meta;
-use librespot_protocol::playlist4_external::SelectedListContent as ProtoSelectedListContent;
+use librespot_protocol::playlist4_external::{
+    self as proto_pl4, SelectedListContent as ProtoSelectedListContent,
+};
 use once_cell::sync::Lazy;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use protobuf::{EnumOrUnknown, Message};
+use protobuf::{EnumOrUnknown, Message, MessageField};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -227,6 +229,154 @@ async fn spclient_json_post(session: &Session, path: &str, body: Value) -> Resul
         return Ok(json!({}));
     }
     serde_json::from_str(&txt).map_err(|e| format!("解析 Spotify 回應失敗：{e}"))
+}
+
+async fn spclient_proto_post<M: Message>(
+    session: &Session,
+    path: &str,
+    msg: &M,
+) -> Result<Vec<u8>, String> {
+    let sp = session.spclient();
+    let base = sp
+        .base_url()
+        .await
+        .map_err(|e| format!("解析 Spotify 伺服器失敗：{e}"))?;
+    let tok = session
+        .login5()
+        .auth_token()
+        .await
+        .map_err(|e| format!("取得 Spotify 驗證憑證失敗：{e}"))?;
+    let ctok = sp.client_token().await.unwrap_or_default();
+    let body = msg
+        .write_to_bytes()
+        .map_err(|e| format!("序列化歌單請求失敗：{e}"))?;
+
+    let url = format!("{base}{path}");
+    let mut req = HTTP
+        .post(&url)
+        .bearer_auth(&tok.access_token)
+        .header("content-type", "application/x-protobuf")
+        .header("accept", "application/x-protobuf")
+        .body(body);
+    if !ctok.is_empty() {
+        req = req.header("client-token", ctok);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Spotify 連線失敗：{e}"))?;
+    let st = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("讀取 Spotify 回應失敗：{e}"))?;
+    if !st.is_success() {
+        return Err(format!("Spotify 歌單服務回應 {} ({})", st.as_u16(), path));
+    }
+    Ok(bytes.to_vec())
+}
+
+fn build_add_items_changes(
+    uris: &[String],
+    base_revision: Option<Vec<u8>>,
+    username: &str,
+    now_ms: i64,
+    add_first: bool,
+) -> proto_pl4::ListChanges {
+    let items: Vec<proto_pl4::Item> = uris
+        .iter()
+        .map(|u| proto_pl4::Item {
+            uri: Some(u.clone()),
+            attributes: MessageField::some(proto_pl4::ItemAttributes {
+                timestamp: Some(now_ms),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .collect();
+    let add = proto_pl4::Add {
+        items,
+        add_first: if add_first { Some(true) } else { None },
+        add_last: if !add_first { Some(true) } else { None },
+        ..Default::default()
+    };
+    let op = proto_pl4::Op {
+        kind: Some(EnumOrUnknown::new(proto_pl4::op::Kind::ADD)),
+        add: MessageField::some(add),
+        ..Default::default()
+    };
+    let delta = proto_pl4::Delta {
+        base_version: base_revision.clone(),
+        ops: vec![op],
+        info: MessageField::some(proto_pl4::ChangeInfo {
+            user: Some(username.to_string()),
+            timestamp: Some(now_ms),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    proto_pl4::ListChanges {
+        base_revision,
+        deltas: vec![delta],
+        want_resulting_revisions: Some(true),
+        ..Default::default()
+    }
+}
+
+fn build_create_playlist_changes(
+    name: &str,
+    first_track_uri: Option<&str>,
+    username: &str,
+    now_ms: i64,
+) -> proto_pl4::ListChanges {
+    let mut ops = vec![proto_pl4::Op {
+        kind: Some(EnumOrUnknown::new(
+            proto_pl4::op::Kind::UPDATE_LIST_ATTRIBUTES,
+        )),
+        update_list_attributes: MessageField::some(proto_pl4::UpdateListAttributes {
+            new_attributes: MessageField::some(proto_pl4::ListAttributesPartialState {
+                values: MessageField::some(proto_pl4::ListAttributes {
+                    name: Some(name.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }];
+    if let Some(u) = first_track_uri.map(str::trim).filter(|s| !s.is_empty()) {
+        ops.push(proto_pl4::Op {
+            kind: Some(EnumOrUnknown::new(proto_pl4::op::Kind::ADD)),
+            add: MessageField::some(proto_pl4::Add {
+                items: vec![proto_pl4::Item {
+                    uri: Some(u.to_string()),
+                    attributes: MessageField::some(proto_pl4::ItemAttributes {
+                        timestamp: Some(now_ms),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                add_last: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+    let delta = proto_pl4::Delta {
+        ops,
+        info: MessageField::some(proto_pl4::ChangeInfo {
+            user: Some(username.to_string()),
+            timestamp: Some(now_ms),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    proto_pl4::ListChanges {
+        deltas: vec![delta],
+        want_resulting_revisions: Some(true),
+        ..Default::default()
+    }
 }
 
 fn country_code(session: &Session) -> String {
@@ -1502,15 +1652,148 @@ pub async fn set_saved_track(track_id: &str, saved: bool) -> Result<(), String> 
     Ok(())
 }
 
-pub async fn add_track_to_playlist(_playlist_id: &str, _track_id: &str) -> Result<(), String> {
-    Err("純 librespot 模式暫不支援遠端寫入歌單，請用愛心收藏歌曲".to_string())
+pub async fn add_track_to_playlist(playlist_id: &str, track_id: &str) -> Result<(), String> {
+    let session = require_session().await?;
+    let user = session.username();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let base_rev = match SpotifyUri::from_uri(&format!("spotify:playlist:{playlist_id}")) {
+        Ok(SpotifyUri::Playlist { id, .. }) => session
+            .spclient()
+            .get_playlist(&id)
+            .await
+            .ok()
+            .and_then(|b| ProtoSelectedListContent::parse_from_bytes(&b).ok())
+            .and_then(|m| m.revision),
+        _ => None,
+    };
+    let changes = build_add_items_changes(
+        &[format!("spotify:track:{track_id}")],
+        base_rev,
+        &user,
+        now_ms,
+        false,
+    );
+    spclient_proto_post(
+        &session,
+        &format!("/playlist/v2/playlist/{playlist_id}/changes"),
+        &changes,
+    )
+    .await?;
+    Ok(())
 }
 
 pub async fn create_playlist(
-    _name: &str,
-    _first_track_id: Option<&str>,
+    name: &str,
+    first_track_id: Option<&str>,
 ) -> Result<Option<CollectionCard>, String> {
-    Err("純 librespot 模式暫不支援遠端建立新歌單".to_string())
+    let session = require_session().await?;
+    let user = session.username();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let first_uri = first_track_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("spotify:track:{s}"));
+    let create_req =
+        build_create_playlist_changes(name, first_uri.as_deref(), &user, now_ms);
+    let resp = spclient_proto_post(&session, "/playlist/v2/playlist", &create_req).await?;
+    let reply = proto_pl4::CreateListReply::parse_from_bytes(&resp)
+        .map_err(|e| format!("解析新建歌單回應失敗：{e}"))?;
+    let uri = reply.uri.unwrap_or_default();
+    if uri.is_empty() {
+        return Err("Spotify 未回傳新歌單識別碼".to_string());
+    }
+    let pl_id = uri_base62_id(&uri);
+    let root_rev = session
+        .spclient()
+        .get_rootlist(0, Some(1))
+        .await
+        .ok()
+        .and_then(|b| ProtoSelectedListContent::parse_from_bytes(&b).ok())
+        .and_then(|m| m.revision);
+    let enc_user = utf8_percent_encode(&user, NON_ALPHANUMERIC).to_string();
+    let root_changes = build_add_items_changes(&[uri], root_rev, &user, now_ms, true);
+    spclient_proto_post(
+        &session,
+        &format!("/playlist/v2/user/{enc_user}/rootlist/changes"),
+        &root_changes,
+    )
+    .await?;
+    Ok(Some(CollectionCard {
+        id: pl_id,
+        col_type: "playlists".to_string(),
+        name: name.to_string(),
+        subtitle: get_auth_snapshot().user_name,
+        artwork: String::new(),
+    }))
+}
+
+pub async fn fetch_track_radio(track_id: &str) -> Result<(String, Vec<AgentTrack>), String> {
+    let session = require_session().await?;
+    let track_uri_str = format!("spotify:track:{track_id}");
+    let track_uri = SpotifyUri::from_uri(&track_uri_str)
+        .map_err(|e| format!("無效的 Spotify 曲目 ID：{e}"))?;
+
+    // Primary path: Spotify's inspiredby-mix seed-to-playlist endpoint
+    if let Ok(bytes) = session.spclient().get_radio_for_track(&track_uri).await {
+        if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+            let pl_uri = v
+                .pointer("/mediaItems/0/uri")
+                .or_else(|| v.get("uri"))
+                .or_else(|| v.get("playlistUri"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !pl_uri.is_empty() {
+                let pl_id = uri_base62_id(pl_uri);
+                if !pl_id.is_empty() {
+                    if let Ok(detail) = fetch_collection_detail("playlists", &pl_id).await {
+                        if !detail.tracks.is_empty() {
+                            return Ok((detail.name, detail.tracks));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback path: radio-apollo v3 station
+    if let Ok(bytes) = session
+        .spclient()
+        .get_apollo_station("tracks", &track_uri_str, Some(30), vec![], true)
+        .await
+    {
+        if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+            let mut uris = Vec::new();
+            for key in ["tracks", "next_tracks"] {
+                if let Some(arr) = v.get(key).and_then(Value::as_array) {
+                    for it in arr {
+                        if let Some(u) = it.get("uri").and_then(Value::as_str) {
+                            if u.starts_with("spotify:track:") {
+                                uris.push(u.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if !uris.is_empty() {
+                let tracks: Vec<AgentTrack> = batch_fetch_tracks(&session, &uris)
+                    .await
+                    .iter()
+                    .map(track_to_agent)
+                    .collect();
+                if !tracks.is_empty() {
+                    return Ok((String::new(), tracks));
+                }
+            }
+        }
+    }
+
+    Err("此歌曲暫時無法建立電台".to_string())
 }
 
 pub async fn add_to_library(col_type: &str, id: &str) -> Result<(), String> {
@@ -1542,4 +1825,67 @@ pub async fn add_to_library(col_type: &str, id: &str) -> Result<(), String> {
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playlist_add_changes_protobuf_roundtrip() {
+        let uris = vec!["spotify:track:4uLU6hMCjMI75M1A2tKUQC".to_string()];
+        let rev = vec![0x01, 0x02, 0x03, 0x04];
+        let msg = build_add_items_changes(&uris, Some(rev.clone()), "testuser", 1_700_000_000_000, false);
+        let bytes = msg.write_to_bytes().expect("serialize ListChanges");
+        let parsed = proto_pl4::ListChanges::parse_from_bytes(&bytes).expect("parse ListChanges");
+        assert_eq!(parsed.base_revision.as_deref(), Some(rev.as_slice()));
+        assert_eq!(parsed.want_resulting_revisions, Some(true));
+        assert_eq!(parsed.deltas.len(), 1);
+        let d = &parsed.deltas[0];
+        assert_eq!(d.base_version.as_deref(), Some(rev.as_slice()));
+        assert_eq!(d.info.user.as_deref(), Some("testuser"));
+        assert_eq!(d.info.timestamp, Some(1_700_000_000_000));
+        assert_eq!(d.ops.len(), 1);
+        let op = &d.ops[0];
+        assert_eq!(op.kind.and_then(|k| k.enum_value().ok()), Some(proto_pl4::op::Kind::ADD));
+        assert_eq!(op.add.add_last, Some(true));
+        assert_eq!(op.add.add_first, None);
+        assert_eq!(op.add.items.len(), 1);
+        assert_eq!(op.add.items[0].uri.as_deref(), Some("spotify:track:4uLU6hMCjMI75M1A2tKUQC"));
+
+        let first_msg = build_add_items_changes(&uris, None, "testuser", 42, true);
+        let first_parsed = proto_pl4::ListChanges::parse_from_bytes(&first_msg.write_to_bytes().unwrap()).unwrap();
+        assert_eq!(first_parsed.deltas[0].ops[0].add.add_first, Some(true));
+        assert_eq!(first_parsed.deltas[0].ops[0].add.add_last, None);
+    }
+
+    #[test]
+    fn playlist_create_changes_protobuf_roundtrip() {
+        let empty = build_create_playlist_changes("Nyx Mix", None, "alice", 12345);
+        let parsed_empty = proto_pl4::ListChanges::parse_from_bytes(&empty.write_to_bytes().unwrap()).unwrap();
+        assert_eq!(parsed_empty.deltas.len(), 1);
+        assert_eq!(parsed_empty.deltas[0].ops.len(), 1);
+        let upd = &parsed_empty.deltas[0].ops[0];
+        assert_eq!(
+            upd.kind.and_then(|k| k.enum_value().ok()),
+            Some(proto_pl4::op::Kind::UPDATE_LIST_ATTRIBUTES)
+        );
+        assert_eq!(
+            upd.update_list_attributes.new_attributes.values.name.as_deref(),
+            Some("Nyx Mix")
+        );
+
+        let with_track = build_create_playlist_changes(
+            "Seeded",
+            Some("spotify:track:abc123"),
+            "alice",
+            99999,
+        );
+        let parsed_wt = proto_pl4::ListChanges::parse_from_bytes(&with_track.write_to_bytes().unwrap()).unwrap();
+        assert_eq!(parsed_wt.deltas[0].ops.len(), 2);
+        let add_op = &parsed_wt.deltas[0].ops[1];
+        assert_eq!(add_op.kind.and_then(|k| k.enum_value().ok()), Some(proto_pl4::op::Kind::ADD));
+        assert_eq!(add_op.add.add_last, Some(true));
+        assert_eq!(add_op.add.items[0].uri.as_deref(), Some("spotify:track:abc123"));
+    }
 }

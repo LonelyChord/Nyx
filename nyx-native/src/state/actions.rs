@@ -1034,6 +1034,56 @@ impl AppState {
         });
     }
 
+    pub fn start_track_radio(&mut self, track: AgentTrack) {
+        self.track_menu = None;
+        let now = Instant::now();
+        self.toast = Some((
+            format!("正在建立「{}」相似歌曲電台…", track.title),
+            false,
+            now,
+            now + Duration::from_secs(3),
+        ));
+        let tx = self.tx.clone();
+        let is_sp = self.active_platform == ActivePlatform::Spotify || track.kind == "spotify-track";
+        let platform = if is_sp {
+            ActivePlatform::Spotify
+        } else {
+            ActivePlatform::AppleMusic
+        };
+        let tid = track.id.clone();
+        let cid = track.catalog_id.clone();
+        self.rt.spawn(async move {
+            let res: Result<(String, Vec<AgentTrack>), String> = if is_sp {
+                spotify_api::fetch_track_radio(&tid).await
+            } else {
+                am_api::resolve_track_station(&cid, &tid)
+                    .await
+                    .map(|(_, name, trs)| (name, trs))
+            };
+            match res {
+                Ok((name, tracks)) if !tracks.is_empty() => {
+                    let _ = tx.send(UiMsg::RadioTracksReady {
+                        platform,
+                        name,
+                        tracks,
+                    });
+                }
+                Ok(_) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: "此歌曲暫時無法建立相似電台".to_string(),
+                        is_error: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("建立電台失敗：{e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        });
+    }
+
     pub fn toggle_mute(&mut self) {
         if self.snap.volume > 0.01 {
             self.pre_mute_volume = self.snap.volume;

@@ -105,6 +105,7 @@ pub enum UiAction {
         track: AgentTrack,
         play_next: bool,
     },
+    StartTrackRadio(AgentTrack),
     CopyText(String),
     ToggleMute,
     ToggleTimeMode,
