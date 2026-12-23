@@ -53,11 +53,14 @@ jobs:
             純原生 Rust + Win32 + DirectComposition + Direct2D 1.1 + D3D11 HLSL + DirectWrite 打造的超輕量雙平台音樂 Windows 客戶端（免安裝可攜版、待機 0% CPU、0 常駐 WebView2）。
 
             ### 本版更新重點
-            - **雙來源獨立切換與歌詞快取 v8**：沉浸模式與全螢幕劇院模式拆分「歌詞來源」與「翻譯來源」兩個獨立膠囊（移除失效的 QQ 音樂選項），加入 30 天正常 TTL / 24 小時降級自動重試 TTL、600 筆上限淘汰與跨版本曲長防誤配驗證。
-            - **Spotify Soloist 安全性與穩定性全面加固**：API Key 改用 Windows DPAPI 加密儲存並透過 `setup-api-key` stdin 寫入（命令列零明文暴露），`soloist.exe` 綁定 Job Object 確保主程式結束自動回收子程序；裝置獨立命名為 **`Nyx Soloist`** 避免與 `Nyx (PC)` 互蓋，並補上長歌單滑動視窗餵入待播清單與完整分頁曲庫載入。
-            - **切回 Spotify 播放列 0ms 瞬時還原 ＋ 雙平台音量平衡（Sound Check）**：切回 Spotify 立即同步還原目前曲目與進度（不再閃回「尚未播放」）；音量平衡引擎現同時支援 Apple Music 與 Spotify Soloist。
-            - **原生 Windows 體驗與可靠性升級**：完整中文／日文 **IME 輸入法候選窗跟隨**（支援 UTF-16 surrogate pair）、Explorer 重啟自動重建系統匣圖示、序列化播放指令佇列與非同步世代序號防競態、DXGI 1 幀低延遲＋**WARP 軟體回退**與啟動失敗原生對話框、Apple 登入網域白名單與更新檔 SHA-256／Zip Slip／`.bak` 回滾防護。
-            - **隱藏 Spotify 不支援的歌單寫入按鈕**：在 Spotify 模式下隱藏側邊欄「＋」建立歌單與右鍵「加入播放列表」，避免點擊跳出不支援提示。
+            - **歌詞比對更準、來源可分開選**：Spotify 歌曲會透過 iTunes 與網易雲交叉比對歌詞；「歌詞來源」與「翻譯」拆成兩個獨立膠囊，翻譯可一鍵開關，且只採用人工翻譯，不再使用機器翻譯。
+            - **Windows 系統媒體控制**：支援鍵盤媒體鍵、快速設定的播放控制，以及 AFMediaBar 等讀取系統媒體資訊的工具。
+            - **Spotify 歌單編輯**：可以直接建立歌單，並從右鍵選單把歌曲加入播放列表。
+            - **歌曲電台**：Apple Music 與 Spotify 都能從單曲建立相似歌曲電台。
+            - **切回 Spotify 不再閃回「尚未播放」**：立即還原目前曲目與進度。
+            - **Spotify Soloist 更安全穩定**：API Key 改用 Windows DPAPI 加密儲存，不再出現在命令列；主程式結束時會一併關閉 Soloist；播放裝置改名為 **`Nyx Soloist`**。
+            - **輸入與快捷鍵**：中文／日文輸入法候選窗會跟隨游標；新增 F11、Ctrl+Tab、Alt+← 等快捷鍵。
+            - **穩定性修正**：修正專輯封面消失；檔案總管重啟後會自動恢復系統匣圖示；沒有可用顯示卡時改用軟體繪圖；更新檔下載後會核對 SHA-256，並保留舊版備份。
 
             ### 使用方式
             解壓縮後直接執行 `nyx-native.exe` 即可（請保持 `amp_proxy.dll` 與執行檔在同一資料夾；播放 Apple Music 需安裝並登入 Microsoft Store 版 Apple Music；播放 Spotify 需為 Premium 帳戶並於設定頁貼上 Soloist API Key）。
