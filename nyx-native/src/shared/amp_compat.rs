@@ -1,5 +1,5 @@
 // AMPLibraryAgent version detection and playback command table compatibility.
-// Supports both Modern (1.1792+) and Legacy (< 1.1792) Microsoft Store Apple Music builds.
+// The command numbers moved in 1.1792 and again in 1.1795.15106.
 
 #![allow(dead_code)]
 
@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const MODERN_MIN_PACKAGE_VERSION: QuadVersion = QuadVersion(1, 1792, 0, 0);
+/// First build known to use the later numbers.
+pub const SHIFTED_MIN_PACKAGE_VERSION: QuadVersion = QuadVersion(1, 1795, 15106, 0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct QuadVersion(pub u16, pub u16, pub u16, pub u16);
@@ -86,6 +88,31 @@ impl PlaybackCommandTable {
         get_prefs: 5036,
         set_prefs: 5037,
     };
+
+    pub const SHIFTED_11795_PLUS: Self = Self {
+        start_or_queue_playback: 5000,
+        play: 5001,
+        pause: 5002,
+        stop: 5003,
+        skip_previous: 5006,
+        skip_next: 5007,
+        set_shuffle_mode: 5008,
+        set_repeat_mode: 5009,
+        set_position: 5010,
+        set_position_with_confirmation: 5011,
+        set_volume: 5015,
+        get_lyrics: 5029,
+        get_play_queue_state: 5031,
+        get_prefs: 5037,
+        set_prefs: 5038,
+    };
+
+    /// Every table, in the order to try when the expected one does not answer.
+    pub const ALL: [Self; 3] = [
+        Self::MODERN_11792_PLUS,
+        Self::SHIFTED_11795_PLUS,
+        Self::LEGACY_PRE_11792,
+    ];
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -110,6 +137,12 @@ pub fn detect_install_info(agent_pid: Option<u32>) -> AmpInstallInfo {
             package_version: Some(v.to_string()),
             profile: "LegacyPre11792".to_string(),
             cmd_table: PlaybackCommandTable::LEGACY_PRE_11792,
+        },
+        Some(v) if v >= SHIFTED_MIN_PACKAGE_VERSION => AmpInstallInfo {
+            installed: true,
+            package_version: Some(v.to_string()),
+            profile: "Shifted11795Plus".to_string(),
+            cmd_table: PlaybackCommandTable::SHIFTED_11795_PLUS,
         },
         Some(v) => AmpInstallInfo {
             installed: true,
@@ -246,4 +279,17 @@ fn detect_package_version_from_windowsapps() -> Option<QuadVersion> {
 #[cfg(not(target_os = "windows"))]
 fn detect_package_version_from_windowsapps() -> Option<QuadVersion> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newer_builds_sort_after_the_renumbering() {
+        let old = QuadVersion::parse("1.1795.14598.0").unwrap();
+        let new = QuadVersion::parse("1.1795.15106.0").unwrap();
+        assert!(old >= MODERN_MIN_PACKAGE_VERSION && old < SHIFTED_MIN_PACKAGE_VERSION);
+        assert!(new >= SHIFTED_MIN_PACKAGE_VERSION);
+    }
 }
