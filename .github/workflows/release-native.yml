@@ -32,7 +32,7 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          if (-not $tag -or $tag -eq "feat/native-d2d-hlsl") { $tag = "native-v0.6.1" }
+          if (-not $tag -or $tag -eq "feat/native-d2d-hlsl") { $tag = "native-v0.6.2" }
           $stage = "dist-native"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "nyx-native/target/release/nyx-native.exe" "$stage/nyx-native.exe"
@@ -53,14 +53,12 @@ jobs:
             純原生 Rust + Win32 + DirectComposition + Direct2D 1.1 + D3D11 HLSL + DirectWrite 打造的超輕量雙平台音樂 Windows 客戶端（免安裝可攜版、待機 0% CPU、0 常駐 WebView2）。
 
             ### 本版更新重點
-            - **歌詞比對更準、來源可分開選**：Spotify 歌曲會透過 iTunes 與網易雲交叉比對歌詞；「歌詞來源」與「翻譯」拆成兩個獨立膠囊，翻譯可一鍵開關，且只採用人工翻譯，不再使用機器翻譯。
-            - **Windows 系統媒體控制**：支援鍵盤媒體鍵、快速設定的播放控制，以及 AFMediaBar 等讀取系統媒體資訊的工具。
-            - **Spotify 歌單編輯**：可以直接建立歌單，並從右鍵選單把歌曲加入播放列表。
-            - **歌曲電台**：Apple Music 與 Spotify 都能從單曲建立相似歌曲電台。
-            - **切回 Spotify 不再閃回「尚未播放」**：立即還原目前曲目與進度。
-            - **Spotify Soloist 更安全穩定**：API Key 改用 Windows DPAPI 加密儲存，不再出現在命令列；主程式結束時會一併關閉 Soloist；播放裝置改名為 **`Nyx Soloist`**。
-            - **輸入與快捷鍵**：中文／日文輸入法候選窗會跟隨游標；新增 F11、Ctrl+Tab、Alt+← 等快捷鍵。
-            - **穩定性修正**：修正專輯封面消失；檔案總管重啟後會自動恢復系統匣圖示；沒有可用顯示卡時改用軟體繪圖；更新檔下載後會核對 SHA-256，並保留舊版備份。
+            - **修正 Apple Music 音量無法調整**：Apple Music 更新到 1.1795.15106 之後，Nyx 會調不了音量，這版已經修正。如果你用的是 Apple Music，建議更新。
+            - **完整的 Apple Music 資料庫**：載入資料庫裡所有的專輯與歌曲，並可排序和篩選。
+            - **待播清單可以編輯**：拖曳就能調整順序，也能移除不想聽的歌，Apple Music 與 Spotify 都支援。
+            - **管理播放列表**：可以重新命名、刪除播放列表，以及移除裡面的歌曲。
+            - **搜尋更清楚**：會記住最近的搜尋；搜尋中、找不到結果或連線失敗時，都會直接告訴你。
+            - **介面與文字整理**：設定、登入與提示改用更好懂的說法，縮小視窗時播放列的內容不再互相重疊。
 
             ### 使用方式
             解壓縮後直接執行 `nyx-native.exe` 即可（請保持 `amp_proxy.dll` 與執行檔在同一資料夾；播放 Apple Music 需安裝並登入 Microsoft Store 版 Apple Music；播放 Spotify 需為 Premium 帳戶並於設定頁貼上 Soloist API Key）。
