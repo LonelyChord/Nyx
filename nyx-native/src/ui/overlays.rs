@@ -11,9 +11,7 @@ pub(super) fn render_track_context_menu(
     let Some(menu) = state.track_menu.clone() else {
         return;
     };
-    let t = crate::physics::nyx_spring(
-        Instant::now().duration_since(menu.opened_at).as_secs_f32() / 0.18,
-    );
+    let t = state.menu_progress(menu.opened_at, 0.18);
     let mx = state.mouse_x;
     let my = state.mouse_y;
 
@@ -395,9 +393,7 @@ pub(super) fn render_playlist_menu(
     let Some(ref menu) = state.playlist_menu else {
         return;
     };
-    let t = crate::physics::nyx_spring(
-        Instant::now().duration_since(menu.opened_at).as_secs_f32() / 0.18,
-    );
+    let t = state.menu_progress(menu.opened_at, 0.18);
     let (mx, my) = (state.mouse_x, state.mouse_y);
     frame.push_hit(RectF::new(0.0, 0.0, w, h), UiAction::ClosePlaylistMenu, false);
 
@@ -508,9 +504,7 @@ pub(super) fn render_playlist_modal(
     let Some(ref modal) = state.playlist_modal else {
         return;
     };
-    let t = crate::physics::nyx_spring(
-        Instant::now().duration_since(modal.opened_at).as_secs_f32() / 0.22,
-    );
+    let t = state.menu_progress(modal.opened_at, 0.22);
     // Dimmed backdrop
     let full = RectF::new(0.0, 0.0, w, h);
     gpu.fill_squircle(full, 0.0, color_rgba(0x05060c, 0.48 * t));
@@ -755,12 +749,14 @@ pub(super) fn render_spotify_device_menu(
     let footer_h = 54.0f32;
     let menu_h = header_h + body_h + footer_h + 6.0;
 
-    let (px, py) = if state.cinema_mode {
+    let (px, py) = if state.is_moon() && state.immersive_open {
+        ((w - menu_w - 24.0).max(16.0), (h - menu_h - 92.0).max(54.0))
+    } else if state.cinema_mode {
         (56.0f32, (h - menu_h - 86.0).clamp(54.0, (h - menu_h - 16.0).max(54.0)))
     } else {
         ((w - menu_w - 116.0).clamp(16.0, (w - menu_w - 16.0).max(16.0)), 48.0)
     };
-    let mr = RectF::new(px, py, menu_w, menu_h);
+    let mr = RectF::new(px, py + menu_rise(state), menu_w, menu_h);
 
     gpu.draw_directional_shadow(mr, 16.0, 0.90, pal.is_light, None, 1.0);
     gpu.draw_liquid_glass(GlassParams {
@@ -1048,45 +1044,13 @@ pub(super) fn render_spotify_device_menu(
     }
 }
 
-pub(super) fn render_lyrics_source_menu(
-    gpu: &mut GpuEngine,
-    state: &AppState,
-    pal: Palette,
-    w: f32,
-    h: f32,
-    frame: &mut UiFrame,
-) {
-    let Some((ax, ay, open_up)) = state.lyrics_source_menu else {
-        return;
-    };
-    let mx = state.mouse_x;
-    let my = state.mouse_y;
-    frame.push_hit(
-        RectF::new(0.0, 0.0, w, h),
-        UiAction::CloseLyricsSourceMenu,
-        false,
-    );
+/// Glass panel behind a floating menu; clicks on it do not reach what is below.
+/// Offset of a menu that is still opening, for menus without a time of their own.
+fn menu_rise(state: &AppState) -> f32 {
+    state.menu_shown_at.map_or(0.0, |at| (1.0 - state.menu_progress(at, 0.24)) * -8.0)
+}
 
-    let items = LyricsSourcePref::ALL;
-    let menu_w = 228.0f32;
-    let header_h = 36.0f32;
-    let row_h = 33.0f32;
-    let menu_h = header_h + (items.len() as f32) * row_h + 12.0;
-
-    let px = if open_up {
-        (ax - menu_w).clamp(16.0, (w - menu_w - 16.0).max(16.0))
-    } else {
-        ax.clamp(16.0, (w - menu_w - 16.0).max(16.0))
-    };
-    let py = if open_up {
-        (ay - menu_h).clamp(48.0, (h - menu_h - 16.0).max(48.0))
-    } else if ay + menu_h > h - 18.0 {
-        (ay - menu_h - 36.0).clamp(48.0, (h - menu_h - 16.0).max(48.0))
-    } else {
-        ay.clamp(48.0, (h - menu_h - 16.0).max(48.0))
-    };
-    let mr = RectF::new(px, py, menu_w, menu_h);
-
+fn draw_menu_panel(gpu: &mut GpuEngine, pal: Palette, mr: RectF, frame: &mut UiFrame) {
     gpu.draw_directional_shadow(mr, 16.0, 0.90, pal.is_light, None, 1.0);
     gpu.draw_liquid_glass(GlassParams {
         rect: mr,
@@ -1115,6 +1079,204 @@ pub(super) fn render_lyrics_source_menu(
         1.0,
     );
     frame.push_hit(mr, UiAction::Occlude, false);
+}
+
+pub(super) fn render_sleep_menu(
+    gpu: &mut GpuEngine,
+    state: &AppState,
+    pal: Palette,
+    w: f32,
+    h: f32,
+    frame: &mut UiFrame,
+) {
+    let Some((right, top)) = state.sleep_menu else {
+        return;
+    };
+    frame.push_hit(RectF::new(0.0, 0.0, w, h), UiAction::CloseSleepMenu, false);
+
+    let mut rows: Vec<(String, bool, UiAction)> = SLEEP_MINUTES
+        .iter()
+        .map(|&m| (format!("{m} 分鐘後"), false, UiAction::SetSleepMinutes(m)))
+        .collect();
+    if state.snap.now_playing.is_some() {
+        let on = matches!(state.sleep_timer, Some(SleepTimer::EndOfTrack { .. }));
+        rows.push(("播完這首歌".to_string(), on, UiAction::SetSleepEndOfTrack));
+    }
+    if state.sleep_timer.is_some() {
+        rows.push(("關閉定時器".to_string(), false, UiAction::CancelSleepTimer));
+    }
+
+    const ROW_H: f32 = 33.0;
+    const HEADER_H: f32 = 36.0;
+    let menu_w = 188.0f32;
+    let mr = RectF::new(
+        (right - menu_w).max(16.0),
+        top + menu_rise(state),
+        menu_w,
+        HEADER_H + rows.len() as f32 * ROW_H + 12.0,
+    );
+    draw_menu_panel(gpu, pal, mr, frame);
+    let heading = match state.sleep_timer {
+        Some(SleepTimer::At(at)) => {
+            let left = at.saturating_duration_since(Instant::now()).as_secs();
+            format!("{} 分鐘後暫停播放", left.div_ceil(60).max(1))
+        }
+        _ => "多久後暫停播放".to_string(),
+    };
+    gpu.draw_text(
+        &heading,
+        RectF::new(mr.x + 14.0, mr.y + 8.0, menu_w - 28.0, 22.0),
+        12.0,
+        700,
+        pal.text_secondary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    gpu.fill_squircle(
+        RectF::new(mr.x + 12.0, mr.y + HEADER_H - 1.0, menu_w - 24.0, 1.0),
+        0.5,
+        pal.border_subtle,
+    );
+    let mut y = mr.y + HEADER_H + 5.0;
+    for (label, on, action) in rows {
+        let rr = RectF::new(mr.x + 7.0, y, menu_w - 14.0, ROW_H);
+        if on {
+            gpu.fill_squircle(rr, 9.0, pal.accent_soft);
+        } else if rr.contains(state.mouse_x, state.mouse_y) {
+            gpu.fill_squircle(rr, 9.0, pal.hover_wash);
+        }
+        gpu.draw_text(
+            &label,
+            RectF::new(rr.x + 10.0, rr.y, rr.w - 20.0, rr.h),
+            12.5,
+            if on { 700 } else { 500 },
+            pal.text_primary,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        frame.push_hit(rr, action, true);
+        y += ROW_H;
+    }
+}
+
+/// How the lyrics of the current song are shifted, in words.
+fn lyrics_offset_label(offset_ms: i64) -> String {
+    let sec = offset_ms.abs() as f64 / 1000.0;
+    match offset_ms {
+        0 => "未調整".to_string(),
+        1.. => format!("提早 {sec:.1} 秒"),
+        _ => format!("延後 {sec:.1} 秒"),
+    }
+}
+
+/// Timing section at the bottom of the lyrics menu.
+fn render_lyrics_offset_rows(
+    gpu: &mut GpuEngine,
+    state: &AppState,
+    pal: Palette,
+    r: RectF,
+    frame: &mut UiFrame,
+) {
+    let (mx, my) = (state.mouse_x, state.mouse_y);
+    let offset = state.lyrics_offset_ms();
+    gpu.fill_squircle(RectF::new(r.x, r.y, r.w, 1.0), 0.5, pal.border_subtle);
+    gpu.draw_text(
+        "這首歌的歌詞時間",
+        RectF::new(r.x + 2.0, r.y + 8.0, 120.0, 20.0),
+        12.0,
+        700,
+        pal.text_secondary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    gpu.draw_text(
+        &lyrics_offset_label(offset),
+        RectF::new(r.x + 100.0, r.y + 8.0, r.w - 102.0, 20.0),
+        12.0,
+        600,
+        if offset == 0 { pal.text_muted } else { pal.accent_ink },
+        false,
+        DWRITE_TEXT_ALIGNMENT_TRAILING,
+        true,
+    );
+
+    // 重設 keeps its place even when there is nothing to reset, so that the other buttons
+    // do not move under the pointer.
+    let buttons = [
+        ("慢 0.5", Some(-500)),
+        ("慢 0.1", Some(-100)),
+        ("快 0.1", Some(100)),
+        ("快 0.5", Some(500)),
+        ("重設", None),
+    ];
+    let gap = 5.0f32;
+    let bw = (r.w - gap * (buttons.len() - 1) as f32) / buttons.len() as f32;
+    for (i, (label, delta)) in buttons.into_iter().enumerate() {
+        let b = RectF::new(r.x + i as f32 * (bw + gap), r.y + 33.0, bw, 28.0);
+        let enabled = delta.is_some() || offset != 0;
+        let hov = enabled && b.contains(mx, my);
+        gpu.fill_squircle(b, 8.0, if hov { pal.accent_soft } else { pal.hover_wash });
+        gpu.draw_text(
+            label,
+            b,
+            11.5,
+            600,
+            if enabled { pal.text_primary } else { pal.text_muted },
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        if enabled {
+            frame.push_hit(b, UiAction::AdjustLyricsOffset(delta), true);
+        }
+    }
+}
+
+pub(super) fn render_lyrics_source_menu(
+    gpu: &mut GpuEngine,
+    state: &AppState,
+    pal: Palette,
+    w: f32,
+    h: f32,
+    frame: &mut UiFrame,
+) {
+    let Some((ax, ay, open_up)) = state.lyrics_source_menu else {
+        return;
+    };
+    let mx = state.mouse_x;
+    let my = state.mouse_y;
+    frame.push_hit(
+        RectF::new(0.0, 0.0, w, h),
+        UiAction::CloseLyricsSourceMenu,
+        false,
+    );
+
+    let items = LyricsSourcePref::ALL;
+    let menu_w = 268.0f32;
+    let header_h = 36.0f32;
+    let row_h = 33.0f32;
+    let timed = state.lyrics_lines.iter().any(|l| l.start.is_some());
+    let offset_h = if timed { 76.0f32 } else { 0.0 };
+    let menu_h = header_h + (items.len() as f32) * row_h + 12.0 + offset_h;
+
+    let px = if open_up {
+        (ax - menu_w).clamp(16.0, (w - menu_w - 16.0).max(16.0))
+    } else {
+        ax.clamp(16.0, (w - menu_w - 16.0).max(16.0))
+    };
+    let py = if open_up {
+        (ay - menu_h).clamp(48.0, (h - menu_h - 16.0).max(48.0))
+    } else if ay + menu_h > h - 18.0 {
+        (ay - menu_h - 36.0).clamp(48.0, (h - menu_h - 16.0).max(48.0))
+    } else {
+        ay.clamp(48.0, (h - menu_h - 16.0).max(48.0))
+    };
+    let mr = RectF::new(px, py + menu_rise(state), menu_w, menu_h);
+
+    draw_menu_panel(gpu, pal, mr, frame);
 
     gpu.draw_text(
         "選擇歌詞來源",
@@ -1176,5 +1338,9 @@ pub(super) fn render_lyrics_source_menu(
         }
         frame.push_hit(rr, UiAction::SetLyricsSourcePref(pref), true);
         cy += row_h;
+    }
+    if timed {
+        let r = RectF::new(mr.x + 12.0, cy + 6.0, menu_w - 24.0, offset_h - 6.0);
+        render_lyrics_offset_rows(gpu, state, pal, r, frame);
     }
 }

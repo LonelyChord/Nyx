@@ -7,17 +7,17 @@ pub(super) fn render_immersive_overlay(
     state: &mut AppState,
     pal: Palette,
     stage: RectF,
+    (panel, panel_r, veil_a): (RectF, f32, f32),
     imm_content_a: f32,
     frame: &mut UiFrame,
 ) {
-    let imm_t = state.imm_anim;
     let veil = if pal.is_light {
-        color_rgba(0xf7f9fe, 0.78 * imm_t)
+        color_rgba(0xf7f9fe, 0.78 * veil_a)
     } else {
-        color_rgba(0x0b0b10, 0.42 * imm_t)
+        color_rgba(0x0b0b10, 0.42 * veil_a)
     };
-    gpu.fill_squircle(stage, 20.0, veil);
-    if imm_t > 0.25 {
+    gpu.fill_squircle(panel, panel_r, veil);
+    if state.imm_anim > 0.25 {
         frame.push_hit(stage, UiAction::Occlude, false);
     }
 
@@ -30,15 +30,12 @@ pub(super) fn render_immersive_overlay(
     let cover_r = RectF::new(left_x, cover_y_rest, cover_sz, cover_sz);
     state.rect_imm_cover = Some(cover_r);
 
-    // Non-overlapping choreography: Immersive text, placeholder cover, and lyrics ONLY enter
-    // AFTER Main Stage has completely faded out (imm_content_a > 0.01)!
     if imm_content_a <= 0.01 {
         return;
     }
 
-    let slide_y = (1.0 - imm_content_a) * 16.0;
+    let slide_y = (1.0 - imm_content_a) * 28.0;
     let np = state.snap.now_playing.clone();
-    let art = state.current_art_url();
     let hide_cover = state.artwork_flight.as_ref().is_some_and(|f| {
         matches!(
             f.target,
@@ -55,7 +52,7 @@ pub(super) fn render_immersive_overlay(
             Some(pal.accent_solid_rgb),
             imm_content_a,
         );
-        gpu.draw_squircle_artwork(cr_draw, 18.0, &art, pal.card_bg, imm_content_a);
+        draw_song_cover(gpu, state, pal, cr_draw, 18.0, imm_content_a);
     }
 
     let title = np
@@ -74,6 +71,8 @@ pub(super) fn render_immersive_overlay(
     let has_np = np.is_some();
     let title_w = if has_np { (cover_sz - 64.0).max(120.0) } else { cover_sz };
     let title_r = RectF::new(left_x, cover_r.bottom() + 18.0 + slide_y, title_w, 30.0);
+    let swap = text_swap(state);
+    swap.draw_old(gpu, state, |s| &s.title, title_r, 22.0, 700, tp);
     draw_selectable_text(
         gpu,
         state,
@@ -81,10 +80,10 @@ pub(super) fn render_immersive_overlay(
         frame,
         "imm:title",
         title,
-        title_r,
+        swap.rect(title_r),
         22.0,
         700,
-        tp,
+        swap.color(tp),
         false,
         DWRITE_TEXT_ALIGNMENT_LEADING,
     );
@@ -134,6 +133,7 @@ pub(super) fn render_immersive_overlay(
     if !artist.is_empty() {
         let art_txt_r = RectF::new(left_x, cover_r.bottom() + 50.0 + slide_y, cover_sz, 22.0);
         let art_hov = art_txt_r.contains(state.mouse_x, state.mouse_y);
+        swap.draw_old(gpu, state, |s| &s.artist, art_txt_r, 15.0, 500, ac);
         draw_selectable_text(
             gpu,
             state,
@@ -141,10 +141,10 @@ pub(super) fn render_immersive_overlay(
             frame,
             "imm:artist",
             artist,
-            art_txt_r,
+            swap.rect(art_txt_r),
             15.0,
             if art_hov { 600 } else { 500 },
-            if art_hov { tp } else { ac },
+            swap.color(if art_hov { tp } else { ac }),
             false,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
@@ -159,6 +159,7 @@ pub(super) fn render_immersive_overlay(
     }
     if !album.is_empty() {
         let alb_r = RectF::new(left_x, cover_r.bottom() + 74.0 + slide_y, cover_sz, 20.0);
+        swap.draw_old(gpu, state, |s| &s.album, alb_r, 13.0, 400, ts);
         draw_selectable_text(
             gpu,
             state,
@@ -166,10 +167,10 @@ pub(super) fn render_immersive_overlay(
             frame,
             "imm:album",
             album,
-            alb_r,
+            swap.rect(alb_r),
             13.0,
             400,
-            ts,
+            swap.color(ts),
             false,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
@@ -284,7 +285,7 @@ pub(super) fn render_immersive_overlay(
     let right_x = cover_r.right() + 48.0;
     let right_r = RectF::new(
         right_x,
-        stage.y + 68.0 + slide_y,
+        stage.y + 68.0 + slide_y * 1.7,
         (stage.right() - 32.0 - right_x).max(200.0),
         (stage.h - 170.0).max(200.0),
     );
@@ -390,40 +391,40 @@ pub(super) fn render_cinema_overlay(
     gpu: &mut GpuEngine,
     state: &mut AppState,
     pal: Palette,
-    w: f32,
-    h: f32,
+    (panel, panel_r, veil_a): (RectF, f32, f32),
     frame: &mut UiFrame,
 ) {
-    let cin_raw = state.cinema_anim;
-    let cin_t = smoothstep01((cin_raw - 0.34) / 0.66);
+    let (w, h) = (gpu.width_dip(), gpu.height_dip());
+    let cin_t = smoothstep01((state.cinema_anim - 0.24) / 0.62);
+    let drift = (1.0 - cin_t) * 28.0;
     let mx = state.mouse_x;
     let my = state.mouse_y;
     let full = RectF::new(0.0, 0.0, w, h);
     let veil = if pal.is_light {
-        color_rgba(0xf8faff, 0.44 * cin_raw)
+        color_rgba(0xf8faff, 0.44 * veil_a)
     } else {
-        color_rgba(0x090a10, 0.24 * cin_raw)
+        color_rgba(0x090a10, 0.24 * veil_a)
     };
-    gpu.fill_squircle(full, 0.0, veil);
+    gpu.fill_squircle(panel, panel_r, veil);
 
     // Always pre-compute exact resting Cinema cover rect on frame 0 so CinemaCover FLIP lands pixel-exact!
     let coll = state.cinema_collapse_anim;
     let deck_w = 396.0f32.min((w * 0.36).max(300.0));
     let body_w = (w - 112.0).min(1300.0);
     let body_x = (w - body_w) * 0.5;
-    let left_x = lerp(body_x, (w - deck_w) * 0.5, coll);
+    let rest_x = lerp(body_x, (w - deck_w) * 0.5, coll);
     let deck_h = deck_w + 236.0;
     let top_y = ((h - deck_h) * 0.5 + 10.0).max(52.0);
-    let cov_r = RectF::new(left_x, top_y, deck_w, deck_w);
+    let cov_r = RectF::new(rest_x, top_y, deck_w, deck_w);
     state.rect_cin_cover = Some(cov_r);
+    // While the panel opens, the controls travel along with the flying cover.
+    let left_x = rest_x + panel.x;
 
-    // Non-overlapping Cinema choreography: wait until Shell has faded out before drawing Cinema controls & lyrics!
     if cin_t <= 0.01 {
         return;
     }
     frame.push_hit(full, UiAction::Occlude, false);
 
-    let art = state.current_art_url();
     let hide_cov = state.artwork_flight.as_ref().is_some_and(|f| {
         matches!(
             f.target,
@@ -439,7 +440,7 @@ pub(super) fn render_cinema_overlay(
             Some(pal.accent_solid_rgb),
             cin_t,
         );
-        gpu.draw_squircle_artwork(cov_r, 16.0, &art, pal.card_bg, cin_t);
+        draw_song_cover(gpu, state, pal, cov_r, 16.0, cin_t);
     }
 
     // Meta Row: Title/Artist left + [+] [Heart] [...] right
@@ -447,7 +448,7 @@ pub(super) fn render_cinema_overlay(
     let title = np.map(|t| t.title.as_str()).unwrap_or("尚未播放");
     let artist = np.map(|t| t.artist.as_str()).unwrap_or("");
     let album = np.map(|t| t.album.as_str()).unwrap_or("");
-    let meta_y = cov_r.bottom() + 18.0;
+    let meta_y = cov_r.bottom() + 18.0 + drift;
     let mut tp = pal.text_primary;
     tp.a *= cin_t;
     let mut ts = pal.text_secondary;
@@ -458,6 +459,9 @@ pub(super) fn render_cinema_overlay(
     let cin_title_r = RectF::new(left_x, meta_y, deck_w - 92.0, 24.0);
     let cin_artist_r = RectF::new(left_x, meta_y + 24.0, deck_w - 92.0, 20.0);
     let cin_artist_hov = !artist.is_empty() && cin_artist_r.contains(mx, my);
+    let swap = text_swap(state);
+    swap.draw_old(gpu, state, |s| &s.title, cin_title_r, 17.5, 700, tp);
+    swap.draw_old(gpu, state, |s| &s.artist, cin_artist_r, 13.5, 400, ts);
     draw_selectable_text(
         gpu,
         state,
@@ -465,10 +469,10 @@ pub(super) fn render_cinema_overlay(
         frame,
         "cin:title",
         title,
-        cin_title_r,
+        swap.rect(cin_title_r),
         17.5,
         700,
-        tp,
+        swap.color(tp),
         false,
         DWRITE_TEXT_ALIGNMENT_LEADING,
     );
@@ -482,10 +486,10 @@ pub(super) fn render_cinema_overlay(
             frame,
             "cin:artist",
             artist,
-            cin_artist_r,
+            swap.rect(cin_artist_r),
             13.5,
             if cin_artist_hov { 600 } else { 400 },
-            if cin_artist_hov { cin_ac } else { ts },
+            swap.color(if cin_artist_hov { cin_ac } else { ts }),
             false,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
@@ -768,9 +772,9 @@ pub(super) fn render_cinema_overlay(
     // Right Column: Full-Height Hardware-Blurred Spring1D Lyrics / Queue
     let right_op = ((1.0 - coll * 1.45).clamp(0.0, 1.0)) * cin_t;
     if right_op > 0.02 {
-        let rx = left_x + deck_w + 64.0;
+        let rx = rest_x + deck_w + 64.0;
         let rw = (body_x + body_w - rx).max(200.0);
-        let right_r = RectF::new(rx, 58.0, rw, (h - 90.0).max(200.0));
+        let right_r = RectF::new(rx, 58.0 + drift * 1.6, rw, (h - 90.0).max(200.0));
         render_lyrics_or_queue(gpu, state, pal, right_r, true, right_op, frame);
     }
 
@@ -929,10 +933,41 @@ pub(super) fn render_cinema_overlay(
 
 // ---- AM-Light Hardware-Blurred Spring1D Flowing Lyrics & Queue Panel ----
 
-fn render_lyrics_or_queue(
+pub(super) fn render_lyrics_or_queue(
     gpu: &mut GpuEngine,
     state: &mut AppState,
     pal: Palette,
+    area: RectF,
+    cinema: bool,
+    panel_alpha: f32,
+    frame: &mut UiFrame,
+) {
+    let current = state.immersive_tab;
+    if pal.flat {
+        render_song_tab(gpu, state, pal, current, area, cinema, panel_alpha, frame);
+        return;
+    }
+    // The two sit side by side, in the order of their buttons, and slide past each other.
+    let t = state.imm_tab_pill_anim.clamp(0.0, 1.0);
+    let arrived = state.lyrics_track.sample(Instant::now());
+    let lyrics = (smoothstep01(1.0 - t / 0.55) * arrived, -44.0 * t, 18.0 * (1.0 - arrived));
+    let queue = (smoothstep01((t - 0.30) / 0.60), 44.0 * (1.0 - t), 0.0);
+    for (tab, (a, dx, dy)) in [(ImmersiveTab::Lyrics, lyrics), (ImmersiveTab::Queue, queue)] {
+        if a > 0.01 {
+            let moved = RectF::new(area.x + dx, area.y + dy, area.w, area.h);
+            let mut leaving = UiFrame::default();
+            let target = if tab == current { &mut *frame } else { &mut leaving };
+            render_song_tab(gpu, state, pal, tab, moved, cinema, panel_alpha * a, target);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_song_tab(
+    gpu: &mut GpuEngine,
+    state: &mut AppState,
+    pal: Palette,
+    tab: ImmersiveTab,
     area: RectF,
     cinema: bool,
     panel_alpha: f32,
@@ -949,7 +984,7 @@ fn render_lyrics_or_queue(
         area.h,
     ));
 
-    match state.immersive_tab {
+    match tab {
         ImmersiveTab::Lyrics => {
             if state.lyrics_loading {
                 let mut tm = pal.text_muted;
@@ -979,12 +1014,19 @@ fn render_lyrics_or_queue(
                 );
             } else {
                 // Active singing line blooms cleanly larger (~1.38x) than inactive lines with zero re-wrap jitter!
-                let font_px = (state.settings.lyrics_size * if cinema { 1.36 } else { 1.28 })
+                let mut font_px = (state.settings.lyrics_size * if cinema { 1.36 } else { 1.28 })
                     .round()
                     .clamp(28.0, 50.0);
+                if pal.flat {
+                    // The column beside the moon can be small. Keep about eleven characters a line
+                    // and the lines before and after in view.
+                    let fits = (area.w / 12.0).min(area.h / 10.0).round();
+                    font_px = font_px.min(fits.max(24.0));
+                }
                 let inactive_scale = 0.72f32;
                 let max_w = (area.w - 28.0).max(160.0);
-                let pos_ms = (state.smooth_position_sec() * 1000.0) as i64;
+                let pos_ms = state.lyrics_pos_ms();
+                let offset_ms = state.lyrics_offset_ms();
                 let active_idx = state.current_active_lyric_idx();
 
                 // Measure total & active line target Y for AM-Light Spring1D auto-scroll (42% viewport anchor)
@@ -1100,10 +1142,11 @@ fn render_lyrics_or_queue(
                         .get(i)
                         .map(|s| s.pos.clamp(0.0, 1.0))
                         .unwrap_or(if is_active { 1.0 } else { 0.0 });
+                    // The moon style only dims the other lines.
                     let blur_sigma = state
                         .lyric_blur_springs
                         .get(i)
-                        .map(|s| s.pos.max(0.0))
+                        .map(|s| if pal.flat { 0.0 } else { s.pos.max(0.0) })
                         .unwrap_or(if is_active || is_hov { 0.0 } else { 2.2 });
 
                     let base_op = match dist {
@@ -1113,8 +1156,10 @@ fn render_lyrics_or_queue(
                         3 => if pal.is_light { 0.27 } else { 0.22 },
                         _ => if pal.is_light { 0.20 } else { 0.16 },
                     };
-                    let top_f = ((y - area.y - 4.0) / 62.0).clamp(0.0, 1.0);
-                    let bot_f = ((area.bottom() - (y + rh) - 6.0) / 86.0).clamp(0.0, 1.0);
+                    // The horizon already ends the moon style's page, so lines fade later there.
+                    let (top_fade, bot_fade) = if pal.flat { (24.0, 24.0) } else { (62.0, 86.0) };
+                    let top_f = ((y - area.y - 4.0) / top_fade).clamp(0.0, 1.0);
+                    let bot_f = ((area.bottom() - (y + rh) - 6.0) / bot_fade).clamp(0.0, 1.0);
                     let edge_f = top_f * bot_f;
                     let op = lerp_clamped(base_op, 1.0, focus)
                         .max(if is_hov { 0.90 } else { 0.0 })
@@ -1275,7 +1320,7 @@ fn render_lyrics_or_queue(
                         if hit_bot > hit_top {
                             frame.push_hit(
                                 RectF::new(row_r.x, hit_top, (row_r.w - 18.0).max(40.0), hit_bot - hit_top),
-                                UiAction::SeekTo((ms as f64) / 1000.0),
+                                UiAction::SeekTo(((ms - offset_ms) as f64 / 1000.0).max(0.0)),
                                 true,
                             );
                         }
@@ -1386,7 +1431,11 @@ fn render_lyrics_or_queue(
                     gpu.fill_squircle(
                         rr,
                         11.0,
-                        color_rgba(if pal.is_light { 0xffffff } else { 0x262a36 }, 0.97 * panel_alpha),
+                        if pal.flat {
+                            pal.input_bg
+                        } else {
+                            color_rgba(if pal.is_light { 0xffffff } else { 0x262a36 }, 0.97 * panel_alpha)
+                        },
                     );
                     gpu.stroke_squircle(rr, 11.0, pal.border_bright, 1.0);
                 } else if q.is_current {
@@ -1673,20 +1722,9 @@ fn draw_karaoke_line(
 }
 
 pub(super) fn render_artwork_flight(gpu: &mut GpuEngine, state: &AppState, pal: Palette) {
-    let Some(ref f) = state.artwork_flight else {
+    let (Some(f), Some((cur, r))) = (&state.artwork_flight, state.flight_rect(Instant::now())) else {
         return;
     };
-    let to_rect = match f.target {
-        FlightTarget::ImmersiveCover => state.rect_imm_cover,
-        FlightTarget::DockCover => state.rect_dock_cover,
-        FlightTarget::CinemaCover => state.rect_cin_cover,
-        FlightTarget::DetailHero => state.rect_detail_hero,
-        FlightTarget::Card(ref key) => state.card_rects.get(key).copied(),
-    };
-    let Some(to) = to_rect else { return; };
-    let prog = f.track.sample(Instant::now());
-    let cur = RectF::lerp(f.from_rect, to, prog);
-    let r = lerp(f.from_radius, f.to_radius, prog);
     let s = (cur.w / 320.0).clamp(0.3, 1.25);
     gpu.draw_directional_shadow(cur, r, s, pal.is_light, Some(pal.accent_solid_rgb), 1.0);
     gpu.draw_squircle_artwork(cur, r, &f.artwork_url, pal.card_hover, 1.0);

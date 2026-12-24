@@ -6,8 +6,10 @@
 use crate::am_agent::{self, AgentTrack, NativePlaybackSnapshot, QueueEdit};
 use crate::am_api::{self, LyricLine};
 use crate::art_cache;
+use crate::desktop;
 use crate::discord_rpc::{DiscordActivityPayload, DiscordRpcState, DEFAULT_DISCORD_APP_ID};
 use crate::lyrics_ext::LyricsSourcePref;
+use crate::moon::Tone;
 use crate::physics::{AnimTrack, EaseKind, RectF, Spring1D, SPRING_LYRIC_BLUR, SPRING_LYRIC_FOCUS, SPRING_LYRIC_SCROLL, SPRING_PAGE_SCROLL, SPRING_PRESS_IN, SPRING_PRESS_OUT};
 use crate::settings::{self, GpuiSettings};
 use crate::spotify_api::{self, SpotifyAuth, SpotifyDevice, SpotifyPlaybackState};
@@ -27,10 +29,16 @@ use std::time::{Duration, Instant};
 mod actions;
 mod animation;
 mod library;
+mod moon;
+mod motion;
 mod platform;
 mod playback_queue;
 mod polling;
+mod sleep;
 
+pub use sleep::{SleepTimer, SLEEP_MINUTES};
+pub use moon::SONG_STRIPS;
+pub use motion::{HoverFade, NavPill, SongFace, SongText};
 pub use library::{LibrarySort, LibraryStatus, LibraryView, SortOrder};
 pub(crate) use playback_queue::PlaybackCmd;
 use playback_queue::{next_playback_seq, run_playback_queue};
@@ -243,6 +251,19 @@ pub enum PlaylistChange {
     TrackRemoved(String),
 }
 
+/// The first shelf of the home page in the moon style: one large tile beside a grid.
+pub struct Mosaic {
+    /// Collection id shown large.
+    pub big: String,
+    /// Collection the user last started from Nyx.
+    pub played: String,
+    pub big_on_right: bool,
+    /// Where each tile was, relative to the mosaic, when the current move began.
+    pub from: HashMap<String, RectF>,
+    pub last: HashMap<String, RectF>,
+    pub track: AnimTrack,
+}
+
 pub struct DecodedArt {
     pub url: String,
     pub width: u32,
@@ -251,6 +272,7 @@ pub struct DecodedArt {
     /// Successively halved copies (`width`, `height`, `rgba`), largest first, so small covers
     /// are never minified straight from the full-size bitmap.
     pub mips: Vec<(u32, u32, Vec<u8>)>,
+    pub tone: Tone,
 }
 
 #[derive(Clone, Debug)]
@@ -369,6 +391,8 @@ pub enum UiMsg {
     UpdateProgress(f32),
     UpdateReadyToRestart,
     UpdateFailed(String),
+    /// Started at sign-in: the network is up, so the first loads can go ahead.
+    NetworkReady,
     SpotifyError(String),
     SmtcCmd(crate::smtc::SmtcCommand),
     Toast {
@@ -522,6 +546,12 @@ pub struct AppState {
     pub page_scroll_max: f32,
     pub sidebar_scroll: Spring1D,
     pub sidebar_scroll_max: f32,
+    /// 0 = full sidebar, 1 = icons only.
+    pub sidebar_track: AnimTrack,
+    pub sidebar_anim: f32,
+    /// Page area of the last frame, and of the frozen page during a transition.
+    pub stage_rect: RectF,
+    pub stage_snap_rect: RectF,
     pub queue_scroll: Spring1D,
     pub queue_scroll_max: f32,
 
@@ -533,6 +563,8 @@ pub struct AppState {
     pub imm_tab_pill_track: AnimTrack,
     pub page_trans_track: AnimTrack,
     pub page_trans_dir: PageTransitionDir,
+    /// 1 when the new page is further down the sidebar than the old one, otherwise -1.
+    pub page_trans_sign: f32,
     pub imm_anim: f32,
     pub cinema_anim: f32,
     pub cinema_collapse_anim: f32,
@@ -544,10 +576,35 @@ pub struct AppState {
     pub play_pressed: bool,
     pub fluid_phase: f32,
 
+    // Glass style
+    pub song_face: SongFace,
+    pub hover_fades: HashMap<String, HoverFade>,
+    pub nav_pill: NavPill,
+    /// Song, loading state and line count of the lyrics on screen, and how far they have faded in.
+    pub lyrics_sheet: (String, bool, usize),
+    pub lyrics_track: AnimTrack,
+    /// When the open menu appeared, for menus that do not keep it themselves.
+    pub menu_shown_at: Option<Instant>,
+
     // Smooth Dynamic Jewel Accent
     pub accent_ink_cur: [f32; 3],
     pub accent_solid_cur: [f32; 3],
     pub orb2_cur: [f32; 3],
+
+    // Moon style
+    /// Hues of every cover decoded so far, by URL.
+    pub cover_tones: HashMap<String, Tone>,
+    pub tone: Tone,
+    /// Song the song page last showed, and the wipe that brings in the next one.
+    pub song_shown: String,
+    pub song_wipe: AnimTrack,
+    pub song_wipe_center: (f32, f32),
+    /// Cover in the 接下來 strips that was clicked, where the next wipe starts.
+    pub strip_clicked: Option<(RectF, Instant)>,
+    /// The strips as drawn last, and how wide each wants to be.
+    pub strip_rects: Vec<RectF>,
+    pub strip_widths: Vec<Spring1D>,
+    pub mosaic: Mosaic,
 
     // Cached layout rects for FLIP & sliders
     pub rect_dock_cover: Option<RectF>,
@@ -606,6 +663,15 @@ pub struct AppState {
 
     // Toast
     pub toast: Option<(String, bool, Instant, Instant)>,
+
+    pub sleep_timer: Option<SleepTimer>,
+    pub sleep_label_shown: String,
+    /// Top right corner of the open sleep timer menu.
+    pub sleep_menu: Option<(f32, f32)>,
+    /// Whether Windows starts Nyx at sign-in.
+    pub autostart: bool,
+    /// Show the small always-on-top player instead of the full window.
+    pub mini_mode: bool,
 }
 
 fn empty_playback_snap(volume: f64) -> NativePlaybackSnapshot {
@@ -632,7 +698,7 @@ fn empty_playback_snap(volume: f64) -> NativePlaybackSnapshot {
 impl AppState {
     pub fn new(rt: tokio::runtime::Handle, rpc: Arc<DiscordRpcState>) -> Self {
         let (tx, rx) = mpsc::channel();
-        let loaded_settings = settings::load_settings();
+        let mut loaded_settings = settings::load_settings();
         spotify_api::init_load_auth();
         let saved_sp_cid = spotify_soloist::load_api_key();
         let init_platform = if loaded_settings.active_platform == "spotify" {
@@ -640,6 +706,11 @@ impl AppState {
         } else {
             ActivePlatform::AppleMusic
         };
+        if loaded_settings.follow_system_theme {
+            if let Some(light) = desktop::system_uses_light_theme() {
+                loaded_settings.light_theme = light;
+            }
+        }
         let saved_vol = loaded_settings.volume.clamp(0.0, 1.0);
         am_agent::set_initial_volume(saved_vol);
         am_agent::set_audio_quality(&loaded_settings.audio_quality);
@@ -647,6 +718,7 @@ impl AppState {
         let mut snap = am_agent::get_snapshot();
         snap.volume = saved_vol;
         let init_pos = snap.position_sec;
+        let init_sidebar = if loaded_settings.sidebar_collapsed { 1.0 } else { 0.0 };
         let init_name = loaded_settings.display_name.clone();
         let init_avatar = loaded_settings.avatar_url.clone();
         let audio_device = win_audio::get_default_output_device();
@@ -771,6 +843,10 @@ impl AppState {
             page_scroll_max: 0.0,
             sidebar_scroll: Spring1D::settled(0.0),
             sidebar_scroll_max: 0.0,
+            sidebar_track: AnimTrack::settled(init_sidebar, now),
+            sidebar_anim: init_sidebar,
+            stage_rect: RectF::default(),
+            stage_snap_rect: RectF::default(),
             queue_scroll: Spring1D::settled(0.0),
             queue_scroll_max: 0.0,
             last_frame_at: now,
@@ -780,6 +856,7 @@ impl AppState {
             imm_tab_pill_track: AnimTrack::settled(0.0, now),
             page_trans_track: AnimTrack::settled(1.0, now),
             page_trans_dir: PageTransitionDir::Tab,
+            page_trans_sign: 1.0,
             imm_anim: 0.0,
             cinema_anim: 0.0,
             cinema_collapse_anim: 0.0,
@@ -790,9 +867,24 @@ impl AppState {
             play_press_spring: Spring1D::settled(1.0),
             play_pressed: false,
             fluid_phase: 0.0,
+            song_face: SongFace::new(now),
+            hover_fades: HashMap::new(),
+            nav_pill: NavPill::new(now),
+            lyrics_sheet: Default::default(),
+            lyrics_track: AnimTrack::settled(1.0, now),
+            menu_shown_at: None,
             accent_ink_cur: rgb_u32_to_f32(def_ink),
             accent_solid_cur: rgb_u32_to_f32(def_solid),
             orb2_cur: rgb_u32_to_f32(0x5c80ff),
+            cover_tones: HashMap::new(),
+            tone: Tone::default(),
+            song_shown: String::new(),
+            song_wipe: AnimTrack::settled(1.0, now),
+            song_wipe_center: (0.0, 0.0),
+            strip_clicked: None,
+            strip_rects: Vec::new(),
+            strip_widths: vec![Spring1D::settled(1.0); SONG_STRIPS],
+            mosaic: Mosaic::new(now),
             rect_dock_cover: None,
             rect_imm_cover: None,
             rect_cin_cover: None,
@@ -830,6 +922,11 @@ impl AppState {
             smtc: None,
             smtc_platform: init_platform,
             toast: None,
+            sleep_timer: None,
+            sleep_label_shown: String::new(),
+            sleep_menu: None,
+            autostart: desktop::autostart_enabled(),
+            mini_mode: false,
         };
 
         state.ensure_fonts_for_settings(false);

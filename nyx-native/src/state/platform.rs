@@ -204,6 +204,94 @@ impl AppState {
         self.sync_smtc(true);
     }
 
+    /// Everything fetched once after launch.
+    pub fn load_startup_content(&mut self) {
+        self.load_home();
+        self.load_library();
+        self.auto_start_embedded_spotify();
+        self.auto_start_soloist();
+        if self.active_platform == ActivePlatform::Spotify && spotify_api::is_authorized() {
+            self.poll_spotify_playback_now();
+            self.refresh_spotify_devices();
+        }
+        self.check_for_updates(true);
+    }
+
+    /// At sign-in the network is often not up yet: wait for it, but no longer than two minutes.
+    pub fn load_startup_content_when_online(&self) {
+        let tx = self.tx.clone();
+        // A plain thread, because quitting would wait for a task on the runtime.
+        std::thread::spawn(move || {
+            use std::net::ToSocketAddrs;
+            let until = Instant::now() + Duration::from_secs(120);
+            while Instant::now() < until
+                && ("music.apple.com", 443).to_socket_addrs().is_err()
+            {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            let _ = tx.send(UiMsg::NetworkReady);
+        });
+    }
+
+    // ---- Theme, startup and mini player ----
+
+    /// Picks up the Windows light/dark setting. Returns true if the theme changed.
+    pub fn sync_system_theme(&mut self) -> bool {
+        if !self.settings.follow_system_theme {
+            return false;
+        }
+        match desktop::system_uses_light_theme() {
+            Some(light) if light != self.settings.light_theme => {
+                self.settings.light_theme = light;
+                self.clear_blur_lyrics_flag = true;
+                self.save_settings();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn toggle_autostart(&mut self) {
+        let result = desktop::set_autostart(!self.autostart);
+        self.autostart = desktop::autostart_enabled();
+        if let Err(e) = result {
+            let now = Instant::now();
+            self.toast = Some((
+                format!("無法變更開機啟動：{e}"),
+                true,
+                now,
+                now + Duration::from_secs(5),
+            ));
+        }
+    }
+
+    /// Puts the caret in a search box; the collapsed sidebar has none, so the page is used.
+    pub fn focus_search(&mut self) {
+        if self.settings.sidebar_collapsed {
+            self.navigate_to(ActiveView::Search);
+            self.page_scroll.snap(0.0);
+        }
+        self.focused_input = InputField::Search;
+        self.input_all_selected = !self.search_query.is_empty();
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
+        self.focused_input = InputField::None;
+        self.save_settings();
+    }
+
+    pub fn set_mini_mode(&mut self, on: bool) {
+        self.mini_mode = on;
+        self.focused_input = InputField::None;
+        self.text_selection = None;
+        self.track_menu = None;
+        self.playlist_menu = None;
+        self.sleep_menu = None;
+        self.lyrics_source_menu = None;
+        self.spotify_device_menu_open = false;
+    }
+
     pub fn start_spotify_login(&mut self) {
         self.start_embedded_spotify();
     }

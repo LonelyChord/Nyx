@@ -221,6 +221,7 @@ impl AppState {
                         self.toast = Some((message, true, now, now + Duration::from_secs(5)));
                     }
                 }
+                UiMsg::NetworkReady => self.load_startup_content(),
                 UiMsg::SpotifyAuthDone(res) => {
                     self.spotify_auth_in_progress = false;
                     match res {
@@ -652,6 +653,7 @@ impl AppState {
                 }
                 UiMsg::ArtDecoded(d) => {
                     self.art_failed_at.remove(&d.url);
+                    self.cover_tones.insert(d.url.clone(), d.tone);
                     self.pending_gpu_art.push(d);
                 }
                 UiMsg::ArtDecodeFailed(url) => {

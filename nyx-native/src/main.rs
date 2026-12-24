@@ -7,9 +7,11 @@ pub(crate) use shared::{
 };
 
 mod apple_login;
+mod desktop;
 mod gpu;
 mod icons;
 mod lyrics_ext;
+mod moon;
 mod physics;
 mod smtc;
 mod spotify_api;
@@ -23,6 +25,7 @@ mod updater;
 
 use crate::discord_rpc::DiscordRpcState;
 use crate::gpu::GpuEngine;
+use crate::settings::WindowPlacement;
 use crate::state::{ActivePlatform, AppState, DragTarget, ImmersiveTab, InputField, TextSelection};
 use crate::ui::{SelectableText, UiAction, UiFrame};
 use std::fs::{self, OpenOptions};
@@ -40,8 +43,7 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ScreenToClient, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::DataExchange::{
@@ -53,7 +55,7 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
-    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -66,18 +68,19 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
-    GetWindowLongPtrW, GetWindowRect, HICON, IsIconic, IsWindowVisible, IsZoomed, LoadCursorW,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    FindWindowW, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HICON, IsIconic, IsWindowVisible, IsZoomed, LoadCursorW,
     LoadIconW, MessageBoxW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, MB_ICONERROR, MB_OK,
+    ASFW_ANY, CS_VREDRAW, GWLP_USERDATA, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, MB_ICONERROR, MB_OK,
     MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_ALLINPUT, SIZE_MINIMIZED,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    SW_SHOW, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
     WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDBLCLK, WM_SETTINGCHANGE,
     WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CLIPCHILDREN,
     WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
@@ -113,9 +116,10 @@ extern "system" {
     fn ImmSetCompositionWindow(himc: *mut core::ffi::c_void, form: *const CompositionForm) -> i32;
     fn ImmSetCandidateWindow(himc: *mut core::ffi::c_void, form: *const CandidateForm) -> i32;
     fn ImmGetVirtualKey(hwnd: HWND) -> u32;
-    fn ImmAssociateContext(hwnd: HWND, himc: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn ImmAssociateContextEx(hwnd: HWND, himc: *mut core::ffi::c_void, flags: u32) -> i32;
 }
 
+const IACE_DEFAULT: u32 = 0x0010;
 const CFS_POINT: u32 = 0x0002;
 const CFS_CANDIDATEPOS: u32 = 0x0040;
 
@@ -302,7 +306,136 @@ struct WindowCtx {
     /// (astral-plane characters arrive as two WM_CHAR messages).
     pending_high_surrogate: Option<u16>,
     ime_disabled: bool,
-    saved_himc: usize,
+    /// Maximise the window when it is first shown (it started hidden in the tray).
+    maximize_on_show: bool,
+    /// The window currently has the shape of the mini player.
+    is_mini: bool,
+}
+
+/// Records where the window is, so the next launch opens it there.
+fn remember_placement(ctx: &mut WindowCtx) {
+    if ctx.is_mini {
+        let mut r = RECT::default();
+        let ok = unsafe { !IsIconic(ctx.hwnd).as_bool() && GetWindowRect(ctx.hwnd, &mut r).is_ok() };
+        if ok && ctx.state.settings.mini_pos != Some((r.left, r.top)) {
+            ctx.state.settings.mini_pos = Some((r.left, r.top));
+            ctx.state.save_settings();
+        }
+        return;
+    }
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if GetWindowPlacement(ctx.hwnd, &mut wp).is_err() {
+            return;
+        }
+        let mon = MonitorFromWindow(ctx.hwnd, MONITOR_DEFAULTTONEAREST);
+        let _ = GetMonitorInfoW(mon, &mut mi);
+    }
+    // The normal position is relative to the work area, not to the screen.
+    let dx = mi.rcWork.left - mi.rcMonitor.left;
+    let dy = mi.rcWork.top - mi.rcMonitor.top;
+    let r = wp.rcNormalPosition;
+    let maximized = ctx.maximize_on_show
+        || unsafe { IsZoomed(ctx.hwnd).as_bool() }
+        || (unsafe { IsIconic(ctx.hwnd).as_bool() } && wp.flags.contains(WPF_RESTORETOMAXIMIZED));
+    let placement = Some(WindowPlacement {
+        x: r.left + dx,
+        y: r.top + dy,
+        w: r.right - r.left,
+        h: r.bottom - r.top,
+        dpi: unsafe { GetDpiForWindow(ctx.hwnd) },
+        maximized,
+    });
+    if ctx.state.settings.window != placement {
+        ctx.state.settings.window = placement;
+        ctx.state.save_settings();
+    }
+}
+
+/// Brings the window back from the tray or taskbar, keeping it maximised if it was.
+fn show_main_window(ctx: &mut WindowCtx) {
+    unsafe {
+        let how = if std::mem::take(&mut ctx.maximize_on_show) {
+            SW_MAXIMIZE
+        } else if IsIconic(ctx.hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        let _ = ShowWindow(ctx.hwnd, how);
+        let _ = SetForegroundWindow(ctx.hwnd);
+    }
+    ctx.dirty = true;
+}
+
+/// Moves the window first and sizes it afterwards: crossing to a monitor with another scale
+/// makes Windows resize it on the way.
+fn place_window(hwnd: HWND, after: HWND, r: RECT) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(after),
+            r.left,
+            r.top,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            Some(after),
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// Turns the window into the mini player or back, following `state.mini_mode`.
+fn apply_mini_mode(ctx: &mut WindowCtx) {
+    let hwnd = ctx.hwnd;
+    let resizable = (WS_THICKFRAME | WS_MAXIMIZEBOX).0 as isize;
+    remember_placement(ctx);
+    if ctx.state.mini_mode {
+        unsafe {
+            if IsZoomed(hwnd).as_bool() {
+                // Restoring draws a frame at the normal size, which is no place for the mini view.
+                ctx.state.mini_mode = false;
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                ctx.state.mini_mode = true;
+            }
+            let mut near = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut near);
+            ctx.is_mini = true;
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style & !resizable);
+            let r = desktop::mini_window_rect(ctx.state.settings.mini_pos, near, ui::MINI_SIZE);
+            place_window(hwnd, HWND_TOPMOST, r);
+        }
+    } else {
+        ctx.is_mini = false;
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style | resizable);
+        }
+        let saved = ctx.state.settings.window;
+        place_window(hwnd, HWND_NOTOPMOST, desktop::main_window_rect(saved));
+        if saved.is_some_and(|p| p.maximized) {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+    ctx.dirty = true;
 }
 
 impl WindowCtx {
@@ -383,8 +516,10 @@ fn position_ime_at_caret(ctx: &WindowCtx) {
         .iter()
         .filter(|s| s.is_input)
         .collect();
+    // The search page is drawn after the sidebar and shows the caret when both have a box.
     let target = inputs
         .iter()
+        .rev()
         .find(|s| s.text == buf)
         .or_else(|| inputs.first());
     let target = match target {
@@ -437,20 +572,28 @@ fn position_ime_at_caret(ctx: &WindowCtx) {
     }
 }
 
+/// Turns the input method of the window on or off.
+fn set_ime_enabled(hwnd: HWND, on: bool) {
+    let flags = if on { IACE_DEFAULT } else { 0 };
+    unsafe {
+        let _ = ImmAssociateContextEx(hwnd, core::ptr::null_mut(), flags);
+    }
+}
+
+/// IME only while a text input is focused; otherwise Zhuyin eats Space/S/R as composition
+/// keys and shortcuts never fire. Runs after every batch of messages, because the focus can
+/// change without anything being resized or repainted by Windows.
+fn sync_ime(ctx: &mut WindowCtx) {
+    let disable = ctx.state.focused_input == InputField::None;
+    if disable != ctx.ime_disabled {
+        set_ime_enabled(ctx.hwnd, !disable);
+        ctx.ime_disabled = disable;
+    }
+}
+
 /// Resize (if pending) and render one frame immediately. Used from WM_SIZE /
 /// WM_PAINT so drag-resize modal loops don't freeze on a stretched frame.
 fn render_now(ctx: &mut WindowCtx) {
-    // IME only while a text input is focused; otherwise Zhuyin eats
-    // Space/S/R as composition keys and shortcuts never fire.
-    let want_ime = ctx.state.focused_input != InputField::None;
-    if want_ime && ctx.ime_disabled {
-        unsafe { ImmAssociateContext(ctx.hwnd, ctx.saved_himc as *mut core::ffi::c_void) };
-        ctx.ime_disabled = false;
-    } else if !want_ime && !ctx.ime_disabled {
-        let prev = unsafe { ImmAssociateContext(ctx.hwnd, core::ptr::null_mut()) };
-        ctx.saved_himc = prev as usize;
-        ctx.ime_disabled = true;
-    }
     if let Some((rw, rh)) = ctx.pending_resize.take() {
         if ctx.gpu.resize(rw, rh, ctx.dpr).is_err() {
             ctx.pending_resize = Some((rw, rh));
@@ -541,7 +684,7 @@ unsafe extern "system" fn wnd_proc(
             let _ = GetWindowRect(hwnd, &mut wr);
             let border = (7.0 * ctx.dpr).round() as i32;
 
-            if !IsZoomed(hwnd).as_bool() {
+            if !ctx.is_mini && !IsZoomed(hwnd).as_bool() {
                 let left = sx < wr.left + border;
                 let right = sx >= wr.right - border;
                 let top = sy < wr.top + border;
@@ -609,8 +752,37 @@ unsafe extern "system" fn wnd_proc(
 
         WM_GETMINMAXINFO => {
             let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-            mmi.ptMinTrackSize.x = (960.0 * ctx.dpr).round() as i32;
-            mmi.ptMinTrackSize.y = (660.0 * ctx.dpr).round() as i32;
+            let (min_w, min_h) = if ctx.is_mini { ui::MINI_SIZE } else { desktop::MIN_SIZE };
+            mmi.ptMinTrackSize.x = (min_w * ctx.dpr).round() as i32;
+            mmi.ptMinTrackSize.y = (min_h * ctx.dpr).round() as i32;
+            LRESULT(0)
+        }
+
+        WM_EXITSIZEMOVE => {
+            remember_placement(ctx);
+            LRESULT(0)
+        }
+
+        WM_NCLBUTTONDBLCLK if ctx.is_mini => {
+            ctx.state.set_mini_mode(false);
+            LRESULT(0)
+        }
+
+        WM_SETTINGCHANGE => {
+            let area = PCWSTR(lparam.0 as *const u16);
+            if !area.is_null()
+                && area.as_wide() == w!("ImmersiveColorSet").as_wide()
+                && ctx.state.sync_system_theme()
+            {
+                ctx.dirty = true;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                remember_placement(ctx);
+            }
             LRESULT(0)
         }
 
@@ -748,7 +920,11 @@ unsafe extern "system" fn wnd_proc(
         WM_XBUTTONDOWN => {
             let xbtn = ((wparam.0 >> 16) & 0xffff) as u16;
             if xbtn == 1 {
-                if ctx.state.playlist_modal.is_some() {
+                if ctx.is_mini {
+                    // No pages to go back through.
+                } else if ctx.state.sleep_menu.is_some() {
+                    ctx.state.sleep_menu = None;
+                } else if ctx.state.playlist_modal.is_some() {
                     ctx.state.close_playlist_modal();
                 } else if ctx.state.spotify_device_menu_open {
                     ctx.state.spotify_device_menu_open = false;
@@ -953,6 +1129,13 @@ unsafe extern "system" fn wnd_proc(
             ctx.state.mouse_x = x;
             ctx.state.mouse_y = y;
 
+            if ctx.is_mini {
+                let step = (raw_delta / 120.0) as f64 * 0.05;
+                ctx.state.set_volume(ctx.state.snap.volume + step);
+                ctx.dirty = true;
+                return LRESULT(0);
+            }
+
             let in_overlay = ctx.state.imm_anim > 0.5 || ctx.state.cinema_anim > 0.5;
             if in_overlay && ctx.last_frame.lyrics_rect.contains(x, y) {
                 let showing_lyrics = ctx.state.immersive_tab == ImmersiveTab::Lyrics
@@ -1070,6 +1253,10 @@ unsafe extern "system" fn wnd_proc(
                 if ctx.state.queue_drag.is_some() {
                     ctx.state.cancel_queue_drag();
                     let _ = ReleaseCapture();
+                } else if ctx.is_mini {
+                    ctx.state.set_mini_mode(false);
+                } else if ctx.state.sleep_menu.is_some() {
+                    ctx.state.sleep_menu = None;
                 } else if ctx.state.playlist_modal.is_some() {
                     ctx.state.close_playlist_modal();
                 } else if ctx.state.spotify_device_menu_open {
@@ -1178,6 +1365,13 @@ unsafe extern "system" fn wnd_proc(
                 // Playback shortcuts (no text input focused).
                 let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
                 let repeat = (lparam.0 >> 30) & 1 != 0;
+                // Search, lyrics, queue and full screen only exist in the full window.
+                let needs_full = vk == VK_F11.0
+                    || (ctrl && [b'F', b'K', b'L'].contains(&(vk as u8)))
+                    || (!ctrl && !alt && vk == b'Q' as u16);
+                if ctx.is_mini && needs_full {
+                    ctx.state.set_mini_mode(false);
+                }
                 let handled = match vk {
                     v if v == VK_SPACE.0 || v == VK_MEDIA_PLAY_PAUSE.0 => {
                         if !repeat { ctx.state.send_control("toggle", None); }
@@ -1185,7 +1379,11 @@ unsafe extern "system" fn wnd_proc(
                     }
                     v if v == VK_F11.0 => {
                         if !repeat {
-                            let open = !ctx.state.cinema_mode;
+                            let open = if ctx.state.is_moon() {
+                                !ctx.state.immersive_open
+                            } else {
+                                !ctx.state.cinema_mode
+                            };
                             ctx.state.set_cinema(open);
                         }
                         true
@@ -1230,19 +1428,29 @@ unsafe extern "system" fn wnd_proc(
                         true
                     }
                     v if v == VK_UP.0 => {
-                        let vol = (ctx.state.snap.volume + 0.05).min(1.0);
-                        ctx.state.snap.volume = vol;
-                        ctx.state.send_control("volume", Some(vol));
+                        ctx.state.set_volume(ctx.state.snap.volume + 0.05);
                         true
                     }
                     v if v == VK_DOWN.0 => {
-                        let vol = (ctx.state.snap.volume - 0.05).max(0.0);
-                        ctx.state.snap.volume = vol;
-                        ctx.state.send_control("volume", Some(vol));
+                        ctx.state.set_volume(ctx.state.snap.volume - 0.05);
+                        true
+                    }
+                    v if ctrl && v == b'B' as u16 && !ctx.is_mini
+                        && !ctx.state.cinema_mode
+                        && !(ctx.state.is_moon() && ctx.state.immersive_open) =>
+                    {
+                        if !repeat { ctx.state.toggle_sidebar(); }
+                        true
+                    }
+                    v if ctrl && v == b'M' as u16 => {
+                        if !repeat {
+                            let on = !ctx.state.mini_mode;
+                            ctx.state.set_mini_mode(on);
+                        }
                         true
                     }
                     v if ctrl && (v == b'F' as u16 || v == b'K' as u16) => {
-                        ctx.state.focused_input = InputField::Search;
+                        ctx.state.focus_search();
                         true
                     }
                     v if ctrl && v == b'L' as u16 => {
@@ -1312,10 +1520,7 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_NYX_ACTIVATE => {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
-            ctx.dirty = true;
+            show_main_window(ctx);
             LRESULT(0)
         }
 
@@ -1324,12 +1529,7 @@ unsafe extern "system" fn wnd_proc(
         WM_TRAYICON => {
             let ev = (lparam.0 & 0xffff) as u32;
             match ev {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                    ctx.dirty = true;
-                }
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_main_window(ctx),
                 WM_RBUTTONUP => {
                     let (title, artist) = ctx
                         .state
@@ -1359,12 +1559,7 @@ unsafe extern "system" fn wnd_proc(
 
         WM_COMMAND => {
             match wparam.0 & 0xffff {
-                TRAY_CMD_SHOW => {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                    ctx.dirty = true;
-                }
+                TRAY_CMD_SHOW => show_main_window(ctx),
                 TRAY_CMD_TOGGLE => {
                     ctx.state.send_control("toggle", None);
                 }
@@ -1386,6 +1581,7 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_CLOSE => {
+            remember_placement(ctx);
             if ctx.state.settings.close_to_tray && !ctx.force_quit {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 return LRESULT(0);
@@ -1396,6 +1592,7 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_DESTROY => {
+            remember_placement(ctx);
             tray_popup::close_tray_popup();
             remove_tray_icon(hwnd);
             ctx.should_quit = true;
@@ -1517,16 +1714,20 @@ fn current_mode_label(state: &AppState) -> &'static str {
 }
 
 fn main() {
+    let start_in_tray = std::env::args().any(|a| a == desktop::TRAY_ARG);
+
     // 0. Single-instance lock: prevent opening multiple Nyx windows; instead wake & focus the running one!
     let instance_mutex: Option<HANDLE> = unsafe {
         match CreateMutexW(None, false, w!("Local\\NyxNativeSingleInstanceMutex")) {
             Ok(h) => {
                 if GetLastError() == ERROR_ALREADY_EXISTS {
-                    if let Ok(existing) = FindWindowW(w!("NyxNativeWindowClass"), PCWSTR::null()) {
-                        let _ = ShowWindow(existing, SW_SHOW);
-                        let _ = ShowWindow(existing, SW_RESTORE);
-                        let _ = SetForegroundWindow(existing);
-                        let _ = PostMessageW(Some(existing), WM_NYX_ACTIVATE, WPARAM(0), LPARAM(0));
+                    if !start_in_tray {
+                        if let Ok(existing) = FindWindowW(w!("NyxNativeWindowClass"), PCWSTR::null())
+                        {
+                            let _ = AllowSetForegroundWindow(ASFW_ANY);
+                            let _ =
+                                PostMessageW(Some(existing), WM_NYX_ACTIVATE, WPARAM(0), LPARAM(0));
+                        }
                     }
                     let _ = CloseHandle(h);
                     return;
@@ -1593,28 +1794,8 @@ fn main() {
         }
     }
 
-    // Determine primary monitor work area for centered 1280x840 DIP launch
-    let mon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
-    let mut mi = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    unsafe {
-        let _ = GetMonitorInfoW(mon, &mut mi);
-    }
-    let work = mi.rcWork;
-    // 1280x840 DIP scaled by system DPI (window may land on another monitor;
-    // WM_DPICHANGED corrects afterwards), clamped to the work area.
-    let sys_dpi = unsafe { GetDpiForSystem() };
-    let sys_dpr = if sys_dpi >= 48 { sys_dpi as f32 / 96.0 } else { 1.0 };
-    let init_w = ((1280.0 * sys_dpr).round() as i32)
-        .min(work.right - work.left - 40)
-        .max((960.0 * sys_dpr).round() as i32);
-    let init_h = ((840.0 * sys_dpr).round() as i32)
-        .min(work.bottom - work.top - 40)
-        .max((660.0 * sys_dpr).round() as i32);
-    let init_x = work.left + ((work.right - work.left - init_w) / 2);
-    let init_y = work.top + ((work.bottom - work.top - init_h) / 2);
+    let saved_window = settings::load_settings().window;
+    let init = desktop::main_window_rect(saved_window);
 
     let style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
     let hwnd = match unsafe {
@@ -1623,10 +1804,10 @@ fn main() {
             class_name,
             w!("Nyx"),
             style,
-            init_x,
-            init_y,
-            init_w,
-            init_h,
+            init.left,
+            init.top,
+            init.right - init.left,
+            init.bottom - init.top,
             None,
             None,
             Some(hinstance.into()),
@@ -1671,15 +1852,12 @@ fn main() {
     };
     let mut app_state = AppState::new(rt.handle().clone(), rpc);
     app_state.init_smtc(hwnd, WM_SMTC_WAKE);
-    app_state.load_home();
-    app_state.load_library();
-    app_state.auto_start_embedded_spotify();
-    app_state.auto_start_soloist();
-    if app_state.active_platform == ActivePlatform::Spotify && spotify_api::is_authorized() {
-        app_state.poll_spotify_playback_now();
-        app_state.refresh_spotify_devices();
+    if start_in_tray {
+        app_state.load_startup_content_when_online();
+    } else {
+        app_state.load_startup_content();
     }
-    app_state.check_for_updates(true);
+    desktop::repair_autostart();
 
     let mut ctx = Box::new(WindowCtx {
         hwnd,
@@ -1701,7 +1879,8 @@ fn main() {
         occluded_until: None,
         pending_high_surrogate: None,
         ime_disabled: false,
-        saved_himc: 0,
+        maximize_on_show: saved_window.is_some_and(|p| p.maximized),
+        is_mini: false,
     });
 
     if let Some(ic) = icon.or_else(|| unsafe {
@@ -1724,8 +1903,8 @@ fn main() {
         ctx.dirty = false;
     }
 
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
+    if !start_in_tray {
+        show_main_window(&mut ctx);
     }
 
     let mut fps_tracker = FpsTracker::new();
@@ -1746,6 +1925,7 @@ fn main() {
         if ctx.should_quit {
             break;
         }
+        sync_ime(&mut ctx);
 
         if let Some((rw, rh)) = ctx.pending_resize.take() {
             if ctx.gpu.resize(rw, rh, ctx.dpr).is_err() {
@@ -1760,7 +1940,11 @@ fn main() {
             ctx.dirty = true;
         }
 
-        let poll_dirty = ctx.state.poll_updates();
+        if ctx.state.mini_mode != ctx.is_mini {
+            apply_mini_mode(&mut ctx);
+        }
+
+        let poll_dirty = ctx.state.poll_updates() | ctx.state.step_sleep_timer();
         if ctx.state.request_quit_for_update {
             ctx.state.request_quit_for_update = false;
             ctx.force_quit = true;
@@ -1827,6 +2011,48 @@ fn main() {
         let _ = timeEndPeriod(1);
         if let Some(h) = instance_mutex {
             let _ = CloseHandle(h);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_method_comes_back_after_being_switched_off() {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("ime"),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let has_ime = || {
+                let himc = ImmGetContext(hwnd);
+                let found = !himc.is_null();
+                if found {
+                    let _ = ImmReleaseContext(hwnd, himc);
+                }
+                found
+            };
+            let at_start = has_ime();
+            for _ in 0..2 {
+                set_ime_enabled(hwnd, false);
+                assert!(!has_ime());
+                set_ime_enabled(hwnd, true);
+                assert_eq!(has_ime(), at_start);
+            }
+            let _ = DestroyWindow(hwnd);
         }
     }
 }

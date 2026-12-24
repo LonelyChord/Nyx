@@ -9,8 +9,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Brush, ID2D1DeviceContext, ID2D1Factory1, ID2D1StrokeStyle, D2D1_ARC_SEGMENT,
-    D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE,
+    D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
 };
 use windows_numerics::Vector2;
 
@@ -22,6 +23,8 @@ pub enum Icon {
     Search,
     Albums,
     Songs,
+    Spotify,
+    AppleMusic,
     Recent,
     Settings,
     Heart,
@@ -40,6 +43,7 @@ pub enum Icon {
     VolumeMute,
     Expand,
     Down,
+    Up,
     Back,
     Plus,
     More,
@@ -47,6 +51,9 @@ pub enum Icon {
     Headphones,
     Speaker,
     Waveform,
+    Moon,
+    MiniPlayer,
+    Sidebar,
     WinMin,
     WinMax,
     WinClose,
@@ -201,6 +208,63 @@ pub fn draw_icon(
                     },
                     brush,
                 );
+            }
+            Icon::AppleMusic => {
+                dc.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: ox + 2.8 * s,
+                            top: oy + 2.8 * s,
+                            right: ox + 21.2 * s,
+                            bottom: oy + 21.2 * s,
+                        },
+                        radiusX: 5.4 * s,
+                        radiusY: 5.4 * s,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke_style),
+                );
+                dc.DrawLine(p(9.8, 15.4), p(9.8, 8.4), brush, sw * 0.9, Some(stroke_style));
+                dc.DrawLine(p(15.8, 14.2), p(15.8, 7.2), brush, sw * 0.9, Some(stroke_style));
+                dc.DrawLine(p(9.8, 8.4), p(15.8, 7.2), brush, sw, Some(stroke_style));
+                for c in [p(8.4, 15.6), p(14.4, 14.4)] {
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE { point: c, radiusX: 1.9 * s, radiusY: 1.6 * s },
+                        brush,
+                    );
+                }
+            }
+            Icon::Spotify => {
+                dc.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: p(12.0, 12.0),
+                        radiusX: 9.5 * s,
+                        radiusY: 9.5 * s,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke_style),
+                );
+                if let Ok(g) = factory.CreatePathGeometry() {
+                    if let Ok(sink) = g.Open() {
+                        for (x0, y0, x1, y1, top) in [
+                            (6.6, 9.3, 17.6, 10.5, 6.6),
+                            (7.3, 12.6, 16.4, 13.6, 10.4),
+                            (8.0, 15.7, 15.2, 16.4, 14.0),
+                        ] {
+                            sink.BeginFigure(p(x0, y0), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: p(x0 + 3.4, top + 1.2),
+                                point2: p(x1 - 3.4, top + 1.6),
+                                point3: p(x1, y1),
+                            });
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        }
+                        let _ = sink.Close();
+                        dc.DrawGeometry(&g, brush, sw, Some(stroke_style));
+                    }
+                }
             }
             Icon::Recent => {
                 dc.DrawEllipse(
@@ -456,6 +520,10 @@ pub fn draw_icon(
                 dc.DrawLine(p(6.5, 9.5), p(12.0, 15.0), brush, sw, Some(stroke_style));
                 dc.DrawLine(p(12.0, 15.0), p(17.5, 9.5), brush, sw, Some(stroke_style));
             }
+            Icon::Up => {
+                dc.DrawLine(p(6.5, 14.5), p(12.0, 9.0), brush, sw, Some(stroke_style));
+                dc.DrawLine(p(12.0, 9.0), p(17.5, 14.5), brush, sw, Some(stroke_style));
+            }
             Icon::Back => {
                 dc.DrawLine(p(14.5, 6.5), p(9.0, 12.0), brush, sw, Some(stroke_style));
                 dc.DrawLine(p(9.0, 12.0), p(14.5, 17.5), brush, sw, Some(stroke_style));
@@ -581,6 +649,70 @@ pub fn draw_icon(
                 for (x, y0, y1) in hs {
                     dc.DrawLine(p(x, y0), p(x, y1), brush, sw, Some(stroke_style));
                 }
+            }
+            Icon::Moon => {
+                if let Ok(g) = factory.CreatePathGeometry() {
+                    if let Ok(sink) = g.Open() {
+                        let arc = |to, r: f32, sweep, size| D2D1_ARC_SEGMENT {
+                            point: to,
+                            size: windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F {
+                                width: r * s,
+                                height: r * s,
+                            },
+                            rotationAngle: 0.0,
+                            sweepDirection: sweep,
+                            arcSize: size,
+                        };
+                        sink.BeginFigure(p(20.4, 12.9), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddArc(&arc(
+                            p(11.1, 3.6),
+                            8.5,
+                            D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                            D2D1_ARC_SIZE_LARGE,
+                        ));
+                        sink.AddArc(&arc(
+                            p(20.4, 12.9),
+                            6.8,
+                            D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                            D2D1_ARC_SIZE_SMALL,
+                        ));
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        let _ = sink.Close();
+                        dc.DrawGeometry(&g, brush, sw, Some(stroke_style));
+                    }
+                }
+            }
+            Icon::Sidebar => {
+                dc.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: ox + 3.5 * s,
+                            top: oy + 5.0 * s,
+                            right: ox + 20.5 * s,
+                            bottom: oy + 19.0 * s,
+                        },
+                        radiusX: 2.8 * s,
+                        radiusY: 2.8 * s,
+                    },
+                    brush,
+                    sw,
+                    Some(stroke_style),
+                );
+                dc.DrawLine(p(9.4, 5.4), p(9.4, 18.6), brush, sw, Some(stroke_style));
+            }
+            Icon::MiniPlayer => {
+                let rr = |l: f32, t: f32, r: f32, b: f32, rad: f32| D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: ox + l * s,
+                        top: oy + t * s,
+                        right: ox + r * s,
+                        bottom: oy + b * s,
+                    },
+                    radiusX: rad * s,
+                    radiusY: rad * s,
+                };
+                dc.DrawRoundedRectangle(&rr(3.5, 5.0, 20.5, 19.0, 2.6), brush, sw, Some(stroke_style));
+                dc.FillRoundedRectangle(&rr(11.8, 11.6, 17.6, 16.1, 1.2), brush);
             }
             Icon::WinMin => {
                 dc.DrawLine(p(6.0, 12.0), p(18.0, 12.0), brush, sw * 0.9, Some(stroke_style));

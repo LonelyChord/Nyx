@@ -16,6 +16,7 @@ impl AppState {
                         Some(Instant::now() + Duration::from_millis(2500));
                 }
             }
+            "prev" => self.song_face.back_at = Some(Instant::now()),
             "repeat" => {
                 if let Some(v) = value {
                     self.snap.repeat_mode = v.round().clamp(0.0, 2.0) as u8;
@@ -201,7 +202,7 @@ impl AppState {
             if self.settings.anim_speed > 0.01 {
                 if let Some(fr) = self.card_rects.get(key).copied() {
                     let from_r = if key.starts_with("sb:") { 6.0 } else { 10.0 };
-                    let dur = self.anim_dur(0.42);
+                    let dur = self.anim_dur(if self.is_moon() { 0.42 } else { 0.48 });
                     self.artwork_flight = Some(ArtworkFlight {
                         from_rect: fr,
                         from_radius: from_r,
@@ -230,7 +231,7 @@ impl AppState {
             tracks: Arc::default(),
         });
         if same_detail {
-            self.trigger_page_transition(PageTransitionDir::Forward, 0.36);
+            self.trigger_page_transition(PageTransitionDir::Forward, if self.is_moon() { 0.36 } else { 0.48 });
             self.page_scroll.snap(0.0);
             if self.immersive_open || self.cinema_mode {
                 self.set_immersive(false);
@@ -591,7 +592,7 @@ impl AppState {
         });
         self.loading_text = Some(format!("正在載入藝人「{clean_name}」…"));
         if same_artist {
-            self.trigger_page_transition(PageTransitionDir::Forward, 0.36);
+            self.trigger_page_transition(PageTransitionDir::Forward, if self.is_moon() { 0.36 } else { 0.48 });
             self.page_scroll.snap(0.0);
             if self.immersive_open || self.cinema_mode {
                 self.set_immersive(false);
@@ -669,6 +670,39 @@ impl AppState {
                 }
             }
         });
+    }
+
+    /// Key for the lyric timing correction of the current song.
+    fn lyrics_offset_key(&self) -> Option<&str> {
+        let t = self.snap.now_playing.as_ref()?;
+        let id = if t.catalog_id.is_empty() { t.effective_id() } else { &t.catalog_id };
+        (!id.is_empty()).then_some(id)
+    }
+
+    /// Correction for the current song; positive shows its lyrics earlier.
+    pub fn lyrics_offset_ms(&self) -> i64 {
+        self.lyrics_offset_key()
+            .and_then(|k| self.settings.lyrics_offsets.get(k))
+            .copied()
+            .unwrap_or(0) as i64
+    }
+
+    /// Shifts the lyrics of the current song by `delta_ms`, or clears the correction with `None`.
+    pub fn adjust_lyrics_offset(&mut self, delta_ms: Option<i32>) {
+        let Some(key) = self.lyrics_offset_key().map(str::to_string) else {
+            return;
+        };
+        let offset = match delta_ms {
+            Some(d) => (self.lyrics_offset_ms() as i32 + d).clamp(-10_000, 10_000),
+            None => 0,
+        };
+        if offset == 0 {
+            self.settings.lyrics_offsets.remove(&key);
+        } else {
+            self.settings.lyrics_offsets.insert(key, offset);
+        }
+        self.manual_lyrics_scroll_until = None;
+        self.save_settings();
     }
 
     pub fn refetch_current_lyrics(&mut self) {
@@ -1311,6 +1345,13 @@ impl AppState {
                 }
             }
         });
+    }
+
+    pub fn set_volume(&mut self, volume: f64) {
+        let volume = volume.clamp(0.0, 1.0);
+        self.snap.volume = volume;
+        self.settings.volume = volume;
+        self.send_control("volume", Some(volume));
     }
 
     pub fn toggle_mute(&mut self) {

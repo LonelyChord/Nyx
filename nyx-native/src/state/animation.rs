@@ -114,7 +114,12 @@ impl AppState {
                         mw /= 2;
                         mh /= 2;
                     }
+                    let tone = match mips.last() {
+                        Some((tw, th, px)) => Tone::from_rgba(*tw, *th, px),
+                        None => Tone::from_rgba(w, h, &rgba),
+                    };
                     Some(DecodedArt {
+                        tone,
                         url: key_c,
                         width: w,
                         height: h,
@@ -178,11 +183,16 @@ impl AppState {
         }
     }
 
+    /// Playback position in lyric time, with the user's correction for this song applied.
+    pub fn lyrics_pos_ms(&self) -> i64 {
+        (self.smooth_position_sec() * 1000.0) as i64 + self.lyrics_offset_ms()
+    }
+
     pub fn current_active_lyric_idx(&self) -> Option<usize> {
         if self.lyrics_lines.is_empty() {
             return None;
         }
-        let pos_ms = (self.smooth_position_sec() * 1000.0) as i64 + 140;
+        let pos_ms = self.lyrics_pos_ms() + 140;
         let mut active = None;
         for (i, line) in self.lyrics_lines.iter().enumerate() {
             if let Some(st) = line.start {
@@ -226,6 +236,17 @@ impl AppState {
         if self.imm_tab_pill_track.is_active(now) {
             active = true;
         }
+        let sidebar_dur = self.anim_dur(0.32);
+        self.sidebar_track.set_target(
+            if self.settings.sidebar_collapsed { 1.0 } else { 0.0 },
+            sidebar_dur,
+            EaseKind::NyxSpring,
+            now,
+        );
+        self.sidebar_anim = self.sidebar_track.sample(now).clamp(0.0, 1.0);
+        if self.sidebar_track.is_active(now) {
+            active = true;
+        }
         self.page_trans_anim = self.page_trans_track.sample(now);
         if self.page_trans_track.is_active(now) {
             active = true;
@@ -265,20 +286,22 @@ impl AppState {
             }
         }
 
-        // Living FP16 aurora phase + smooth 240Hz playback clock
-        if self.snap.playing {
-            if self.settings.ambient_glow && self.settings.fluid_motion {
-                self.fluid_phase = (self.fluid_phase + dt * 0.42) % (std::f32::consts::TAU * 8.0);
-            }
-            active = true;
-        }
-
         let speed = self.settings.anim_speed;
         let dt_spring = if speed <= 0.01 {
             1.0
         } else {
             (dt * speed.clamp(0.4, 2.5)).min(0.08)
         };
+        active |= if self.is_moon() { self.step_moon(dt, now) } else { self.step_motion(dt_spring, now) };
+
+        // Living FP16 aurora phase + smooth 240Hz playback clock
+        if self.snap.playing {
+            if self.settings.fluid_motion && (self.settings.ambient_glow || self.is_moon()) {
+                self.fluid_phase = (self.fluid_phase + dt * 0.42) % (std::f32::consts::TAU * 8.0);
+            }
+            active = true;
+        }
+
         let dt_scroll = if speed <= 0.01 {
             1.0
         } else {
@@ -356,18 +379,21 @@ impl AppState {
                 active = true;
             }
         }
+        if self.menu_shown_at.is_some_and(|at| now.duration_since(at).as_secs_f32() < 0.6) {
+            active = true;
+        }
         if let Some(ref m) = self.track_menu {
-            if now.duration_since(m.opened_at).as_secs_f32() < 0.24 {
+            if now.duration_since(m.opened_at).as_secs_f32() < 0.6 {
                 active = true;
             }
         }
         if let Some(ref m) = self.playlist_menu {
-            if now.duration_since(m.opened_at).as_secs_f32() < 0.24 {
+            if now.duration_since(m.opened_at).as_secs_f32() < 0.6 {
                 active = true;
             }
         }
         if let Some(ref m) = self.playlist_modal {
-            if now.duration_since(m.opened_at).as_secs_f32() < 0.24 {
+            if now.duration_since(m.opened_at).as_secs_f32() < 0.6 {
                 active = true;
             }
         }
@@ -385,6 +411,11 @@ impl AppState {
         } else {
             (base_s / spd.clamp(0.4, 2.5)).max(0.02)
         }
+    }
+
+    /// How far a menu that appeared at `shown_at` has opened (0 to 1).
+    pub fn menu_progress(&self, shown_at: Instant, base_s: f32) -> f32 {
+        crate::physics::nyx_spring(shown_at.elapsed().as_secs_f32() / self.anim_dur(base_s))
     }
 
     /// Returns the currently highlighted text slice (UTF-16 accurate) or active input text when selected.
@@ -438,7 +469,15 @@ impl AppState {
         };
         if self.active_view != view {
             if !self.immersive_open && !self.cinema_mode {
-                self.trigger_page_transition(dir, if dir == PageTransitionDir::Forward { 0.40 } else { 0.30 });
+                let dur = if self.is_moon() {
+                    0.52
+                } else if dir == PageTransitionDir::Forward {
+                    0.48
+                } else {
+                    0.42
+                };
+                self.page_trans_sign = if view as usize >= self.active_view as usize { 1.0 } else { -1.0 };
+                self.trigger_page_transition(dir, dur);
             }
             self.nav_history.push(self.active_view);
             self.nav_scroll_history.push(self.page_scroll.pos);
@@ -471,7 +510,7 @@ impl AppState {
                 if let Some(key) = target_key {
                     let now = Instant::now();
                     let to_r = if key.starts_with("sb:") { 6.0 } else { 10.0 };
-                    let dur = self.anim_dur(0.40);
+                    let dur = self.anim_dur(if self.is_moon() { 0.40 } else { 0.42 });
                     self.artwork_flight = Some(ArtworkFlight {
                         from_rect,
                         from_radius: 16.0,
@@ -488,7 +527,7 @@ impl AppState {
             }
         }
 
-        self.trigger_page_transition(PageTransitionDir::Back, 0.38);
+        self.trigger_page_transition(PageTransitionDir::Back, if self.is_moon() { 0.38 } else { 0.42 });
         self.active_view = prev;
         self.page_scroll.snap(prev_scroll);
         self.focused_input = InputField::None;
@@ -501,27 +540,13 @@ impl AppState {
             return;
         }
         self.text_selection = None;
-        let art_url = self.current_art_url();
-        let d_imm = self.anim_dur(0.42);
-        let d_cin = self.anim_dur(0.38);
+        let moon = self.is_moon();
+        // The moon style crosses the whole window, which needs a little longer.
+        let d_imm = self.anim_dur(if moon { 0.74 } else { 0.50 });
+        let d_cin = self.anim_dur(if moon { 0.60 } else { 0.44 });
         if open {
-            if !art_url.is_empty() && self.settings.anim_speed > 0.01 {
-                if let Some(from) = self.rect_dock_cover {
-                    let df = self.anim_dur(0.44);
-                    self.artwork_flight = Some(ArtworkFlight {
-                        from_rect: from,
-                        from_radius: 9.0,
-                        to_radius: 18.0,
-                        artwork_url: art_url,
-                        target: FlightTarget::ImmersiveCover,
-                        track: {
-                            let mut t = AnimTrack::settled(0.0, now);
-                            t.set_target(1.0, df, EaseKind::NyxSpring, now);
-                            t
-                        },
-                    });
-                }
-            }
+            let rest = self.rect_dock_cover.map(|r| (r, 9.0));
+            self.fly_song_cover(FlightTarget::ImmersiveCover, 18.0, rest, d_imm);
             self.immersive_open = true;
             self.cinema_mode = false;
             self.imm_track.set_target(1.0, d_imm, EaseKind::NyxSpring, now);
@@ -532,23 +557,8 @@ impl AppState {
             } else {
                 self.rect_imm_cover
             };
-            if !art_url.is_empty() && self.settings.anim_speed > 0.01 {
-                if let Some(fr) = from {
-                    let df = self.anim_dur(0.42);
-                    self.artwork_flight = Some(ArtworkFlight {
-                        from_rect: fr,
-                        from_radius: if self.cinema_mode { 16.0 } else { 18.0 },
-                        to_radius: 9.0,
-                        artwork_url: art_url,
-                        target: FlightTarget::DockCover,
-                        track: {
-                            let mut t = AnimTrack::settled(0.0, now);
-                            t.set_target(1.0, df, EaseKind::NyxSpring, now);
-                            t
-                        },
-                    });
-                }
-            }
+            let radius = if self.cinema_mode { 16.0 } else { 18.0 };
+            self.fly_song_cover(FlightTarget::DockCover, 9.0, from.map(|r| (r, radius)), d_cin);
             self.immersive_open = false;
             self.cinema_mode = false;
             self.imm_track.set_target(0.0, d_cin, EaseKind::NyxSpring, now);
@@ -557,59 +567,33 @@ impl AppState {
     }
 
     pub fn set_cinema(&mut self, open: bool) {
+        // The song page of the moon style already fills the window.
+        if self.is_moon() {
+            self.set_immersive(open);
+            return;
+        }
         let now = Instant::now();
         if open == self.cinema_mode {
             return;
         }
         self.text_selection = None;
-        let art_url = self.current_art_url();
+        let d = self.anim_dur(if open { 0.50 } else { 0.46 });
         if open {
-            if !art_url.is_empty() && self.settings.anim_speed > 0.01 {
-                let from = self.rect_imm_cover.or(self.rect_dock_cover);
-                if let Some(fr) = from {
-                    let df = self.anim_dur(0.48);
-                    self.artwork_flight = Some(ArtworkFlight {
-                        from_rect: fr,
-                        from_radius: if self.immersive_open { 18.0 } else { 9.0 },
-                        to_radius: 16.0,
-                        artwork_url: art_url,
-                        target: FlightTarget::CinemaCover,
-                        track: {
-                            let mut t = AnimTrack::settled(0.0, now);
-                            t.set_target(1.0, df, EaseKind::NyxSpring, now);
-                            t
-                        },
-                    });
-                }
-            }
+            let rest = if self.immersive_open {
+                self.rect_imm_cover.map(|r| (r, 18.0))
+            } else {
+                self.rect_dock_cover.map(|r| (r, 9.0))
+            };
+            self.fly_song_cover(FlightTarget::CinemaCover, 16.0, rest, d);
             self.immersive_open = true;
             self.cinema_mode = true;
-            let d1 = self.anim_dur(0.36);
-            let d2 = self.anim_dur(0.46);
-            self.imm_track.set_target(1.0, d1, EaseKind::NyxSpring, now);
-            self.cinema_track.set_target(1.0, d2, EaseKind::NyxSpring, now);
+            self.imm_track.set_target(1.0, d, EaseKind::NyxSpring, now);
+            self.cinema_track.set_target(1.0, d, EaseKind::NyxSpring, now);
             self.audio_device = win_audio::get_default_output_device();
         } else {
-            if !art_url.is_empty() && self.settings.anim_speed > 0.01 {
-                if let Some(fr) = self.rect_cin_cover {
-                    let df = self.anim_dur(0.44);
-                    self.artwork_flight = Some(ArtworkFlight {
-                        from_rect: fr,
-                        from_radius: 16.0,
-                        to_radius: 18.0,
-                        artwork_url: art_url,
-                        target: FlightTarget::ImmersiveCover,
-                        track: {
-                            let mut t = AnimTrack::settled(0.0, now);
-                            t.set_target(1.0, df, EaseKind::NyxSpring, now);
-                            t
-                        },
-                    });
-                }
-            }
+            self.fly_song_cover(FlightTarget::ImmersiveCover, 18.0, self.rect_cin_cover.map(|r| (r, 16.0)), d);
             self.cinema_mode = false;
-            let d2 = self.anim_dur(0.42);
-            self.cinema_track.set_target(0.0, d2, EaseKind::NyxSpring, now);
+            self.cinema_track.set_target(0.0, d, EaseKind::NyxSpring, now);
         }
     }
 
@@ -617,7 +601,7 @@ impl AppState {
         let now = Instant::now();
         self.immersive_tab = tab;
         let target = if tab == ImmersiveTab::Queue { 1.0 } else { 0.0 };
-        let dur = self.anim_dur(0.36);
+        let dur = self.anim_dur(if self.is_moon() { 0.36 } else { 0.42 });
         self.imm_tab_pill_track
             .set_target(target, dur, EaseKind::PillSpring, now);
     }

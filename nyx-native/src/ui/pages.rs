@@ -1,4 +1,5 @@
 use super::*;
+use super::moon::render_mosaic;
 use super::settings::render_settings_view;
 
 // ---- Main Stage Views (Home / Discover / Search / Albums / Songs / Recent / Detail / Settings) ----
@@ -123,12 +124,23 @@ pub(super) fn render_main_stage(
                     );
                 }
                 y += 36.0;
+                let mut items = &shelf.items[..];
+                if pal.flat && si == 0 {
+                    let (used, bottom) =
+                        render_mosaic(gpu, state, pal, items, stage.x + pad_x, y, content_w, stage, frame);
+                    items = &items[used..];
+                    y = bottom;
+                    if items.is_empty() {
+                        y += 22.0;
+                        continue;
+                    }
+                }
                 y = render_card_grid(
                     gpu,
                     state,
                     pal,
                     &format!("home-{si}"),
-                    &shelf.items,
+                    items,
                     stage.x + pad_x,
                     y,
                     content_w,
@@ -189,20 +201,16 @@ pub(super) fn render_main_stage(
                 && state.search_artists.is_empty()
                 && state.search_albums.is_empty()
                 && state.search_playlists.is_empty();
-            let (heading, hint) = if term.is_empty() {
-                ("搜尋".to_string(), "在左上角輸入歌名、藝人或專輯，按 Enter 開始搜尋")
-            } else {
-                match state.search_status {
-                    SearchStatus::Loading => (format!("正在搜尋「{term}」…"), ""),
-                    SearchStatus::Failed => (format!("無法搜尋「{term}」"), "請檢查網路連線，稍後再試一次"),
-                    SearchStatus::Done if no_results => {
-                        (format!("找不到「{term}」"), "試試其他關鍵字，或縮短搜尋內容")
-                    }
-                    SearchStatus::Done => (format!("「{term}」的搜尋結果"), ""),
+            let (heading, hint) = match state.search_status {
+                SearchStatus::Loading => (format!("正在搜尋「{term}」…"), ""),
+                SearchStatus::Failed => (format!("無法搜尋「{term}」"), "請檢查網路連線，稍後再試一次"),
+                SearchStatus::Done if no_results => {
+                    (format!("找不到「{term}」"), "試試其他關鍵字，或縮短搜尋內容")
                 }
+                SearchStatus::Done => (format!("「{term}」的搜尋結果"), ""),
             };
             gpu.draw_text(
-                &heading,
+                "搜尋",
                 RectF::new(stage.x + pad_x, y, content_w, 34.0),
                 24.0,
                 700,
@@ -211,19 +219,49 @@ pub(super) fn render_main_stage(
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 false,
             );
-            y += 46.0;
-            if !hint.is_empty() {
+            y += 48.0;
+            render_search_field(
+                gpu,
+                state,
+                pal,
+                SearchField {
+                    rect: RectF::new(stage.x + pad_x, y, content_w.min(620.0), 46.0),
+                    clip: stage,
+                    input: InputField::Search,
+                    id: "input:search_page",
+                    placeholder: "輸入歌名、藝人或專輯，按 Enter 搜尋",
+                    text_size: 15.0,
+                    passive: false,
+                    on_clear: Some(UiAction::ClearSearch),
+                },
+                frame,
+            );
+            y += 46.0 + 26.0;
+            if !state.search_term_shown.is_empty() {
                 gpu.draw_text(
-                    hint,
-                    RectF::new(stage.x + pad_x, y - 6.0, content_w, 22.0),
-                    13.5,
-                    400,
+                    &heading,
+                    RectF::new(stage.x + pad_x, y, content_w, 26.0),
+                    15.0,
+                    500,
                     pal.text_secondary,
                     false,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     false,
                 );
-                y += 34.0;
+                y += 36.0;
+                if !hint.is_empty() {
+                    gpu.draw_text(
+                        hint,
+                        RectF::new(stage.x + pad_x, y - 8.0, content_w, 22.0),
+                        13.5,
+                        400,
+                        pal.text_muted,
+                        false,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        false,
+                    );
+                    y += 28.0;
+                }
             }
             if state.search_term_shown.is_empty() {
                 y = render_search_start(gpu, state, pal, stage.x + pad_x, y, content_w, stage, frame);
@@ -394,7 +432,7 @@ pub(super) fn render_main_stage(
                 let btn_play = RectF::new(tx, y + 154.0, 120.0, 38.0);
                 let btn_shuf = RectF::new(btn_play.right() + 12.0, y + 154.0, 114.0, 38.0);
                 gpu.fill_squircle(btn_play, 19.0, pal.accent_solid);
-                gpu.set_brush(color_rgba(0xffffff, 1.0));
+                gpu.set_brush(pal.on_accent);
                 draw_icon(
                     &gpu.dc,
                     &gpu.d2d_factory,
@@ -410,7 +448,7 @@ pub(super) fn render_main_stage(
                     RectF::new(btn_play.x + 38.0, btn_play.y, 74.0, btn_play.h),
                     13.5,
                     600,
-                    color_rgba(0xffffff, 1.0),
+                    pal.on_accent,
                     false,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     false,
@@ -618,7 +656,7 @@ pub(super) fn render_main_stage(
                 if !artist.top_songs.is_empty() {
                     let btn_play = RectF::new(bx, by, 120.0, 38.0);
                     gpu.fill_squircle(btn_play, 19.0, pal.accent_solid);
-                    gpu.set_brush(color_rgba(0xffffff, pal.alpha));
+                    gpu.set_brush(pal.on_accent);
                     draw_icon(
                         &gpu.dc,
                         &gpu.d2d_factory,
@@ -634,7 +672,7 @@ pub(super) fn render_main_stage(
                         RectF::new(btn_play.x + 38.0, btn_play.y, 74.0, btn_play.h),
                         13.5,
                         600,
-                        color_rgba(0xffffff, pal.alpha),
+                        pal.on_accent,
                         false,
                         DWRITE_TEXT_ALIGNMENT_LEADING,
                         false,
@@ -816,9 +854,190 @@ pub(super) fn render_main_stage(
         }
     }
 
-    let content_total_h = (y + state.page_scroll.pos) - stage.y + 118.0;
+    // Room to scroll the last row clear of the floating playbar.
+    let bottom_room = if pal.flat { 28.0 } else { 118.0 };
+    let content_total_h = (y + state.page_scroll.pos) - stage.y + bottom_room;
     state.page_scroll_max = (content_total_h - stage.h).max(0.0);
 }
+
+/// A single-line search or filter box bound to one of the text inputs.
+pub(super) struct SearchField<'a> {
+    pub rect: RectF,
+    /// Area in which the pointer counts, for fields inside a scrolled page.
+    pub clip: RectF,
+    pub input: InputField,
+    pub id: &'a str,
+    pub placeholder: &'a str,
+    pub text_size: f32,
+    /// Another field shows the same input, and the caret is drawn there.
+    pub passive: bool,
+    pub on_clear: Option<UiAction>,
+}
+
+pub(super) fn render_search_field(
+    gpu: &mut GpuEngine,
+    state: &AppState,
+    pal: Palette,
+    f: SearchField,
+    frame: &mut UiFrame,
+) {
+    let r = f.rect;
+    let value = match f.input {
+        InputField::LibraryFilter => state.library_filter.as_str(),
+        _ => state.search_query.as_str(),
+    };
+    let focused = state.focused_input == f.input && !f.passive;
+    let radius = (r.h * 0.3).min(14.0);
+    gpu.fill_squircle(r, radius, pal.input_bg);
+    gpu.stroke_squircle(
+        r,
+        radius,
+        if focused { pal.accent_ink } else { pal.border_subtle },
+        if focused { 1.4 } else { 1.0 },
+    );
+    gpu.set_brush(if focused { pal.accent_ink } else { pal.text_muted });
+    let icon_x = r.h * 0.47;
+    draw_icon(
+        &gpu.dc,
+        &gpu.d2d_factory,
+        &gpu.round_stroke,
+        Icon::Search,
+        r.x + icon_x,
+        r.y + r.h * 0.5,
+        f.text_size + 1.5,
+        &gpu.brush.clone().into(),
+    );
+
+    let clear_sz = 22.0;
+    let text_x = icon_x * 2.0 - 2.0;
+    let text_end = if f.on_clear.is_some() { clear_sz + 12.0 } else { 8.0 };
+    let text_r = RectF::new(r.x + text_x, r.y, r.w - text_x - text_end, r.h);
+    let value_len = value.encode_utf16().count();
+    let sel_id = fnv1a64(f.id, 1, 0);
+    let selection = if value.is_empty() {
+        None
+    } else if focused && state.input_all_selected {
+        Some((0, value_len))
+    } else {
+        state
+            .text_selection
+            .as_ref()
+            .filter(|s| s.id == sel_id && s.anchor != s.caret)
+            .map(|s| (s.anchor, s.caret))
+    };
+    if let Some((from, to)) = selection {
+        let mut hl = pal.accent_solid;
+        hl.a = if pal.is_light { 0.30 } else { 0.44 };
+        gpu.draw_text_selection_highlight(
+            value,
+            text_r,
+            f.text_size,
+            400,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            from,
+            to,
+            hl,
+        );
+    }
+    // The large field keeps its hint until something is typed, since it opens focused.
+    let hint_when_focused = r.h > 40.0;
+    let shown = if !value.is_empty() {
+        value
+    } else if focused && !hint_when_focused {
+        ""
+    } else {
+        f.placeholder
+    };
+    // Leave room for the caret in front of the hint.
+    let hint_dx = if value.is_empty() && focused { 4.0 } else { 0.0 };
+    gpu.draw_text(
+        shown,
+        RectF::new(text_r.x + hint_dx, text_r.y, text_r.w - hint_dx, text_r.h),
+        f.text_size,
+        400,
+        if value.is_empty() { pal.text_muted } else { pal.text_primary },
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    if focused && !state.input_all_selected {
+        gpu.draw_text_caret(
+            value,
+            text_r,
+            f.text_size,
+            400,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            value_len,
+            pal.accent_ink,
+        );
+    }
+    frame.push_hit(r, UiAction::FocusInput(f.input), true);
+    frame.push_selectable(
+        sel_id,
+        text_r,
+        value,
+        f.text_size,
+        400,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+    if let Some(action) = f.on_clear.filter(|_| !value.is_empty()) {
+        let inset = ((r.h - clear_sz) * 0.5).min(10.0);
+        let clear_r = RectF::new(
+            r.right() - clear_sz - inset,
+            r.y + (r.h - clear_sz) * 0.5,
+            clear_sz,
+            clear_sz,
+        );
+        let (mx, my) = (state.mouse_x, state.mouse_y);
+        let hov = f.clip.contains(mx, my) && clear_r.contains(mx, my);
+        if hov {
+            gpu.fill_squircle(clear_r, 11.0, pal.hover_wash);
+        }
+        gpu.set_brush(if hov { pal.text_primary } else { pal.text_muted });
+        draw_icon(
+            &gpu.dc,
+            &gpu.d2d_factory,
+            &gpu.round_stroke,
+            Icon::WinClose,
+            clear_r.x + 11.0,
+            clear_r.y + 11.0,
+            9.0,
+            &gpu.brush.clone().into(),
+        );
+        frame.push_hit(clear_r, action, true);
+    }
+}
+
+/// The search page, with its own search box, is what the main area shows.
+pub(super) fn search_page_visible(state: &AppState) -> bool {
+    let signed_in = match state.active_platform {
+        ActivePlatform::AppleMusic => am_api::is_authorized(),
+        ActivePlatform::Spotify => spotify_api::is_authorized(),
+    };
+    signed_in && state.active_view == ActiveView::Search && !state.immersive_open
+}
+
+/// Number of columns and their width, so that a grid always fills `avail_w`.
+fn grid_columns(avail_w: f32, min_w: f32, gap: f32) -> (usize, f32) {
+    let cols = ((avail_w + gap) / (min_w + gap)).floor().max(1.0);
+    (cols as usize, (avail_w - gap * (cols - 1.0)) / cols)
+}
+
+/// Smallest cover in a card grid. Wide windows get larger covers, not only more of them.
+fn min_cover_w(avail_w: f32) -> f32 {
+    (avail_w / 7.6).clamp(150.0, 210.0)
+}
+
+const GRID_GAP_X: f32 = 22.0;
+const GRID_GAP_Y: f32 = 26.0;
+/// How far the hover background reaches beyond a card.
+const CARD_OUTSET: f32 = 10.0;
+/// Keeps that background clear of the heading above the first row.
+const GRID_TOP: f32 = 6.0;
 
 /// Search page before anything was searched: recent searches, then albums to browse.
 #[allow(clippy::too_many_arguments)]
@@ -1079,113 +1298,22 @@ fn render_library_header(
 
     let box_w = (avail_w - (x - x0) - 12.0).clamp(120.0, 240.0);
     let box_r = RectF::new(x0 + avail_w - box_w, y, box_w, BAR_H);
-    let focused = state.focused_input == InputField::LibraryFilter;
-    gpu.fill_squircle(box_r, 10.0, pal.input_bg);
-    gpu.stroke_squircle(
-        box_r,
-        10.0,
-        if focused { pal.accent_ink } else { pal.border_subtle },
-        if focused { 1.4 } else { 1.0 },
+    render_search_field(
+        gpu,
+        state,
+        pal,
+        SearchField {
+            rect: box_r,
+            clip: clip_stage,
+            input: InputField::LibraryFilter,
+            id: "input:library_filter",
+            placeholder: &format!("篩選{noun}…"),
+            text_size: 12.5,
+            passive: false,
+            on_clear: Some(UiAction::ClearLibraryFilter),
+        },
+        frame,
     );
-    gpu.set_brush(pal.text_muted);
-    draw_icon(
-        &gpu.dc,
-        &gpu.d2d_factory,
-        &gpu.round_stroke,
-        Icon::Search,
-        box_r.x + 16.0,
-        box_r.y + BAR_H * 0.5,
-        13.0,
-        &gpu.brush.clone().into(),
-    );
-    let text_r = RectF::new(box_r.x + 30.0, box_r.y, box_r.w - 58.0, box_r.h);
-    let value = &state.library_filter;
-    let value_len = value.encode_utf16().count();
-    let sel_id = fnv1a64("input:library_filter", 1, 0);
-    let selection = if value.is_empty() {
-        None
-    } else if focused && state.input_all_selected {
-        Some((0, value_len))
-    } else {
-        state
-            .text_selection
-            .as_ref()
-            .filter(|s| s.id == sel_id && s.anchor != s.caret)
-            .map(|s| (s.anchor, s.caret))
-    };
-    if let Some((from, to)) = selection {
-        let mut hl = pal.accent_solid;
-        hl.a = if pal.is_light { 0.30 } else { 0.44 };
-        gpu.draw_text_selection_highlight(
-            value,
-            text_r,
-            12.5,
-            400,
-            false,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            from,
-            to,
-            hl,
-        );
-    }
-    let placeholder = format!("篩選{noun}…");
-    let shown_text = match (value.is_empty(), focused) {
-        (true, true) => "",
-        (true, false) => placeholder.as_str(),
-        (false, _) => value.as_str(),
-    };
-    gpu.draw_text(
-        shown_text,
-        text_r,
-        12.5,
-        400,
-        if value.is_empty() { pal.text_muted } else { pal.text_primary },
-        false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
-    );
-    if focused && !state.input_all_selected {
-        gpu.draw_text_caret(
-            value,
-            text_r,
-            12.5,
-            400,
-            false,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            value_len,
-            pal.accent_ink,
-        );
-    }
-    frame.push_hit(box_r, UiAction::FocusInput(InputField::LibraryFilter), true);
-    frame.push_selectable(
-        sel_id,
-        text_r,
-        value,
-        12.5,
-        400,
-        false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        true,
-    );
-    if !value.is_empty() {
-        let clear_r = RectF::new(box_r.right() - 27.0, box_r.y + 5.0, 22.0, 22.0);
-        let hov = in_stage && clear_r.contains(mx, my);
-        if hov {
-            gpu.fill_squircle(clear_r, 11.0, pal.hover_wash);
-        }
-        gpu.set_brush(if hov { pal.text_primary } else { pal.text_muted });
-        draw_icon(
-            &gpu.dc,
-            &gpu.d2d_factory,
-            &gpu.round_stroke,
-            Icon::WinClose,
-            clear_r.x + 11.0,
-            clear_r.y + 11.0,
-            9.0,
-            &gpu.brush.clone().into(),
-        );
-        frame.push_hit(clear_r, UiAction::ClearLibraryFilter, true);
-    }
     y += BAR_H + 18.0;
 
     if shown == 0 {
@@ -1208,19 +1336,23 @@ fn render_card_grid(
     clip_stage: RectF,
     frame: &mut UiFrame,
 ) -> f32 {
-    let card_w = 176.0f32;
-    let card_h = 224.0f32;
-    let gap = 18.0f32;
-    let cols = ((avail_w + gap) / (card_w + gap)).floor().max(1.0) as usize;
+    let (cols, card_w) = grid_columns(avail_w, min_cover_w(avail_w), GRID_GAP_X);
+    let card_h = card_w + 52.0;
+    let y0 = y0 + GRID_TOP;
     let mx = state.mouse_x;
     let my = state.mouse_y;
 
     for (i, card) in cards.iter().enumerate() {
         let col = i % cols;
         let row = i / cols;
-        let cx = x0 + (col as f32) * (card_w + gap);
-        let cy = y0 + (row as f32) * (card_h + gap);
-        let cr = RectF::new(cx, cy, card_w, card_h);
+        let cx = x0 + (col as f32) * (card_w + GRID_GAP_X);
+        let cy = y0 + (row as f32) * (card_h + GRID_GAP_Y);
+        let cr = RectF::new(
+            cx - CARD_OUTSET,
+            cy - CARD_OUTSET,
+            card_w + CARD_OUTSET * 2.0,
+            card_h + CARD_OUTSET * 2.0,
+        );
 
         // Viewport culling: skip off-screen cards completely!
         if cr.bottom() < clip_stage.y - 40.0 || cr.y > clip_stage.bottom() + 40.0 {
@@ -1228,17 +1360,21 @@ fn render_card_grid(
         }
 
         let hov = clip_stage.contains(mx, my) && cr.contains(mx, my);
-        gpu.fill_squircle(cr, 15.0, if hov { pal.card_hover } else { pal.card_bg });
-        gpu.stroke_squircle(
-            cr,
-            15.0,
-            if hov { pal.border_bright } else { pal.border_subtle },
-            1.0,
-        );
-
-        let art_r = RectF::new(cx + 11.0, cy + 11.0, 154.0, 154.0);
         let card_key = format!("{section_id}:{i}");
-        state.card_rects.insert(card_key.clone(), art_r);
+        // Flights aim at the resting place, not at where the card is while it moves.
+        state.card_rects.insert(card_key.clone(), RectF::new(cx, cy, card_w, card_w));
+
+        let lit = state.hover_fade(&card_key, hov);
+        let from_top = ((cy - clip_stage.y) / card_h).max(0.0);
+        let (enter_a, enter_dy) = state.page_entrance(from_top * 2.4 + col as f32 * 0.8);
+        let pal = pal.scaled(enter_a);
+        let cy = cy + enter_dy;
+        let cr = RectF::new(cr.x, cr.y + enter_dy, cr.w, cr.h);
+        if lit > 0.0 {
+            gpu.fill_squircle(cr, 16.0, pal.scaled(lit).card_hover);
+        }
+        let lift = if pal.flat { 0.0 } else { 4.0 * lit };
+        let art_r = RectF::new(cx, cy - lift, card_w, card_w);
         if !card.artwork.is_empty() {
             state.ensure_art_loaded(&card.artwork);
         }
@@ -1249,18 +1385,14 @@ fn render_card_grid(
             .as_ref()
             .is_some_and(|f| matches!(&f.target, FlightTarget::Card(k) if k == &card_key));
         if !hide_card_art {
-            let sh_a = (if pal.is_light {
-                if hov { 0.16 } else { 0.10 }
-            } else if hov {
-                0.42
-            } else {
-                0.28
-            }) * pal.alpha;
-            gpu.fill_squircle(
-                RectF::new(art_r.x + 2.0, art_r.y + 6.0, art_r.w - 4.0, art_r.h - 2.0),
-                10.0,
-                color_rgba(0x000000, sh_a),
-            );
+            let sh_a = if pal.is_light { lerp(0.10, 0.18, lit) } else { lerp(0.28, 0.46, lit) } * pal.alpha;
+            if !pal.flat {
+                gpu.fill_squircle(
+                    RectF::new(art_r.x + 2.0, art_r.y + 6.0 + lift, art_r.w - 4.0, art_r.h - 2.0),
+                    10.0,
+                    color_rgba(0x000000, sh_a),
+                );
+            }
             gpu.draw_squircle_artwork(art_r, 10.0, &card.artwork, pal.card_hover, pal.alpha);
         }
 
@@ -1268,9 +1400,9 @@ fn render_card_grid(
         let is_station = card.col_type == "stations" || card.id.starts_with("ra.");
         if is_station {
             let br = RectF::new(art_r.x + 8.0, art_r.y + 8.0, 52.0, 20.0);
-            gpu.fill_squircle(br, 10.0, color_rgba(0x10121a, 0.78));
-            gpu.stroke_squircle(br, 10.0, color_rgba(0xffffff, 0.18), 0.75);
-            gpu.set_brush(color_rgba(0xffffff, 1.0));
+            gpu.fill_squircle(br, 10.0, color_rgba(0x10121a, 0.78 * pal.alpha));
+            gpu.stroke_squircle(br, 10.0, color_rgba(0xffffff, 0.18 * pal.alpha), 0.75);
+            gpu.set_brush(color_rgba(0xffffff, pal.alpha));
             draw_icon(
                 &gpu.dc,
                 &gpu.d2d_factory,
@@ -1286,7 +1418,7 @@ fn render_card_grid(
                 RectF::new(br.x + 21.0, br.y, 28.0, br.h),
                 10.5,
                 600,
-                color_rgba(0xffffff, 1.0),
+                color_rgba(0xffffff, pal.alpha),
                 false,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 false,
@@ -1300,10 +1432,12 @@ fn render_card_grid(
             UiAction::OpenCollection(card.clone(), Some(card_key))
         };
         frame.push_hit(cr, card_act, true);
-        if hov {
+        if lit > 0.0 || hov {
             let pb = RectF::new(art_r.right() - 46.0, art_r.bottom() - 46.0, 38.0, 38.0);
-            gpu.fill_squircle(pb, 19.0, pal.accent_solid);
-            gpu.set_brush(color_rgba(0xffffff, 1.0));
+            let (size, c) = (lerp(0.6, 1.0, lit), pal.scaled(lit));
+            let disc = RectF::new(pb.x + 19.0 * (1.0 - size), pb.y + 19.0 * (1.0 - size), 38.0 * size, 38.0 * size);
+            gpu.fill_squircle(disc, 19.0 * size, c.accent_solid);
+            gpu.set_brush(c.on_accent);
             draw_icon(
                 &gpu.dc,
                 &gpu.d2d_factory,
@@ -1311,14 +1445,16 @@ fn render_card_grid(
                 Icon::Play,
                 pb.x + 20.0,
                 pb.y + 19.0,
-                15.0,
+                15.0 * size,
                 &gpu.brush.clone().into(),
             );
-            frame.push_hit(
-                pb,
-                UiAction::PlayCollection(card.col_type.clone(), card.id.clone()),
-                true,
-            );
+            if hov {
+                frame.push_hit(
+                    pb,
+                    UiAction::PlayCollection(card.col_type.clone(), card.id.clone()),
+                    true,
+                );
+            }
         }
 
         // Card Title & Subtitle
@@ -1329,7 +1465,7 @@ fn render_card_grid(
         };
         gpu.draw_text(
             &card.name,
-            RectF::new(cx + 11.0, art_r.bottom() + 8.0, 154.0, 20.0),
+            RectF::new(cx + 1.0, cy + card_w + 10.0, card_w - 2.0, 20.0),
             13.5,
             600,
             pal.text_primary,
@@ -1339,7 +1475,7 @@ fn render_card_grid(
         );
         gpu.draw_text(
             sub,
-            RectF::new(cx + 11.0, art_r.bottom() + 28.0, 154.0, 18.0),
+            RectF::new(cx + 1.0, cy + card_w + 30.0, card_w - 2.0, 18.0),
             11.5,
             400,
             pal.text_secondary,
@@ -1350,7 +1486,7 @@ fn render_card_grid(
     }
 
     let rows = (cards.len() + cols - 1) / cols;
-    y0 + (rows as f32) * (card_h + gap)
+    y0 + (rows as f32) * (card_h + GRID_GAP_Y)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1365,40 +1501,46 @@ fn render_artist_cards(
     clip_stage: RectF,
     frame: &mut UiFrame,
 ) -> f32 {
-    let card_w = 160.0f32;
-    let card_h = 200.0f32;
-    let gap = 18.0f32;
-    let cols = ((avail_w + gap) / (card_w + gap)).floor().max(1.0) as usize;
+    let (cols, card_w) = grid_columns(avail_w, min_cover_w(avail_w) * 0.75, GRID_GAP_X);
+    let card_h = card_w + 56.0;
+    let y0 = y0 + GRID_TOP;
     let mx = state.mouse_x;
     let my = state.mouse_y;
 
     for (i, card) in artists.iter().enumerate() {
         let col = i % cols;
         let row = i / cols;
-        let cx = x0 + (col as f32) * (card_w + gap);
-        let cy = y0 + (row as f32) * (card_h + gap);
-        let cr = RectF::new(cx, cy, card_w, card_h);
+        let cx = x0 + (col as f32) * (card_w + GRID_GAP_X);
+        let cy = y0 + (row as f32) * (card_h + GRID_GAP_Y);
+        let cr = RectF::new(
+            cx - CARD_OUTSET,
+            cy - CARD_OUTSET,
+            card_w + CARD_OUTSET * 2.0,
+            card_h + CARD_OUTSET * 2.0,
+        );
         if cr.bottom() < clip_stage.y - 40.0 || cr.y > clip_stage.bottom() + 40.0 {
             continue;
         }
         let hov = clip_stage.contains(mx, my) && cr.contains(mx, my);
-        gpu.fill_squircle(cr, 15.0, if hov { pal.card_hover } else { pal.card_bg });
-        gpu.stroke_squircle(
-            cr,
-            15.0,
-            if hov { pal.border_bright } else { pal.border_subtle },
-            1.0,
-        );
+        let lit = state.hover_fade(&format!("artist:{}", card.name), hov);
+        let from_top = ((cy - clip_stage.y) / card_h).max(0.0);
+        let (enter_a, enter_dy) = state.page_entrance(from_top * 2.4 + col as f32 * 0.8);
+        let pal = pal.scaled(enter_a);
+        let cy = cy + enter_dy;
+        let cr = RectF::new(cr.x, cr.y + enter_dy, cr.w, cr.h);
+        if lit > 0.0 {
+            gpu.fill_squircle(cr, 16.0, pal.scaled(lit).card_hover);
+        }
         if !card.artwork.is_empty() {
             state.ensure_art_loaded(&card.artwork);
         }
-        let av_sz = 122.0f32;
-        let av_r = RectF::new(cx + (card_w - av_sz) * 0.5, cy + 14.0, av_sz, av_sz);
+        let av_sz = card_w;
+        let av_r = RectF::new(cx, cy, av_sz, av_sz);
         gpu.draw_squircle_artwork(av_r, av_sz * 0.5, &card.artwork, pal.card_hover, pal.alpha);
         gpu.stroke_squircle(av_r, av_sz * 0.5, pal.border_subtle, 1.0);
         gpu.draw_text(
             &card.name,
-            RectF::new(cx + 10.0, av_r.bottom() + 12.0, card_w - 20.0, 22.0),
+            RectF::new(cx, av_r.bottom() + 11.0, card_w, 22.0),
             13.5,
             600,
             if hov { pal.accent_ink } else { pal.text_primary },
@@ -1408,7 +1550,7 @@ fn render_artist_cards(
         );
         gpu.draw_text(
             "藝人",
-            RectF::new(cx + 10.0, av_r.bottom() + 34.0, card_w - 20.0, 18.0),
+            RectF::new(cx, av_r.bottom() + 33.0, card_w, 18.0),
             11.5,
             400,
             pal.text_muted,
@@ -1427,7 +1569,7 @@ fn render_artist_cards(
     }
 
     let rows = (artists.len() + cols - 1) / cols;
-    y0 + (rows as f32) * (card_h + gap)
+    y0 + (rows as f32) * (card_h + GRID_GAP_Y)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1469,10 +1611,14 @@ fn render_track_rows(
         }
         let is_now = !active_id.is_empty() && tr.effective_id() == active_id;
         let hov = clip_stage.contains(mx, my) && rr.contains(mx, my);
+        let lit = state.hover_fade(&format!("row:{idx}:{}", tr.effective_id()), hov && !is_now);
+        let (enter_a, enter_dy) = state.page_entrance((ry - clip_stage.y).max(0.0) / pitch * 0.8);
+        let pal = pal.scaled(enter_a);
+        let rr = RectF::new(rr.x, rr.y + enter_dy, rr.w, rr.h);
         if is_now {
             gpu.fill_squircle(rr, 11.0, pal.accent_soft);
-        } else if hov {
-            gpu.fill_squircle(rr, 11.0, pal.hover_wash);
+        } else if lit > 0.0 {
+            gpu.fill_squircle(rr, 11.0, pal.scaled(lit).hover_wash);
         }
 
         let art_url = if !tr.artwork_small.is_empty() {
@@ -1968,4 +2114,21 @@ fn render_spotify_login_stage(
         DWRITE_TEXT_ALIGNMENT_CENTER,
         false,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grids_fill_the_width_at_every_window_size() {
+        for w in (200..3400).step_by(7) {
+            let w = w as f32;
+            let min = min_cover_w(w);
+            let (cols, card_w) = grid_columns(w, min, GRID_GAP_X);
+            let used = cols as f32 * card_w + (cols as f32 - 1.0) * GRID_GAP_X;
+            assert!((used - w).abs() < 0.1, "{used} of {w}");
+            assert!(card_w >= min - 0.1, "cover {card_w} at {w}");
+        }
+    }
 }

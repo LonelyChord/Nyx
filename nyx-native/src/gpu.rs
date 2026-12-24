@@ -9,14 +9,14 @@ use crate::physics::RectF;
 use crate::squircle::create_squircle_geometry;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::mem::size_of;
+use std::mem::{size_of, ManuallyDrop};
 use std::time::Instant;
 use windows::core::{Interface, HSTRING, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F,
-    D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F,
-    D2D_SIZE_U,
+    D2D1_BEZIER_SEGMENT, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, D2D1CreateFactory, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Device,
@@ -30,7 +30,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
     D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Geometry, ID2D1GeometrySink,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
 };
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
@@ -259,7 +262,12 @@ pub struct GpuEngine {
     backdrop_half_b: GpuTarget,
     stage_snap_tex: ID3D11Texture2D,
     stage_snap_bmp: ID2D1Bitmap1,
+    /// The same picture out of focus, at half size.
+    stage_blur_tex: ID3D11Texture2D,
+    stage_blur_bmp: ID2D1Bitmap1,
     stage_snap_valid: bool,
+    /// Background of this frame before anything was drawn on it. Made on first use.
+    base_copy: Option<(ID3D11Texture2D, ID2D1BitmapBrush1)>,
     last_aurora_art_url: String,
     last_aurora_light: bool,
     last_aurora_tick: Instant,
@@ -283,7 +291,19 @@ pub struct GpuEngine {
     frame_latency_handle: Option<HANDLE>,
     device_lost: bool,
     d2d_active: bool,
-    clip_stack: Vec<RectF>,
+    clip_stack: Vec<ClipShape>,
+    /// Flat style: colour of floating panels, which replace glass, shadows and the aurora.
+    pub flat_panel: Option<D2D1_COLOR_F>,
+    /// Opacity of the glass panels and shadows drawn from now on.
+    pub glass_alpha: f32,
+}
+
+#[derive(Clone)]
+enum ClipShape {
+    Rect(RectF),
+    Masked { bounds: RectF, mask: ID2D1Geometry },
+    Fade { bounds: RectF, opacity: f32 },
+    Circle { cx: f32, cy: f32, r: f32 },
 }
 
 impl GpuEngine {
@@ -644,6 +664,8 @@ impl GpuEngine {
                 .map_err(|e| e.to_string())?;
         let (stage_snap_tex, stage_snap_bmp) =
             Self::create_stage_snap(&device, &dc, w, h, dpr)?;
+        let (stage_blur_tex, stage_blur_bmp) =
+            Self::create_stage_snap(&device, &dc, hw, hh, dpr * 0.5)?;
 
         let now = Instant::now();
         Ok(Self {
@@ -689,7 +711,10 @@ impl GpuEngine {
             backdrop_half_b,
             stage_snap_tex,
             stage_snap_bmp,
+            stage_blur_tex,
+            stage_blur_bmp,
             stage_snap_valid: false,
+            base_copy: None,
             last_aurora_art_url: String::new(),
             last_aurora_light: false,
             last_aurora_tick: now - std::time::Duration::from_secs(1),
@@ -710,6 +735,8 @@ impl GpuEngine {
             device_lost: false,
             d2d_active: false,
             clip_stack: Vec::with_capacity(4),
+            flat_panel: None,
+            glass_alpha: 1.0,
         })
     }
 
@@ -803,6 +830,8 @@ impl GpuEngine {
         unsafe {
             self.ctx
                 .CopyResource(&self.stage_snap_tex, &self.backdrop_full_copy.tex);
+            self.ctx
+                .CopyResource(&self.stage_blur_tex, &self.backdrop_half_a.tex);
         }
         self.stage_snap_valid = true;
     }
@@ -810,6 +839,71 @@ impl GpuEngine {
     /// Draws the frozen departing `.page-frame` snapshot with smooth opacity, scale, and translation.
     pub fn draw_stage_snapshot(
         &mut self,
+        stage: RectF,
+        opacity: f32,
+        scale: f32,
+        dx: f32,
+        dy: f32,
+    ) {
+        self.draw_stage_picture(false, stage, opacity, scale, dx, dy);
+    }
+
+    /// Like `draw_stage_snapshot`, out of focus by `blur` (0 to 1). Glass style only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_stage_defocused(
+        &mut self,
+        stage: RectF,
+        opacity: f32,
+        blur: f32,
+        scale: f32,
+        dx: f32,
+        dy: f32,
+    ) {
+        if blur < 0.99 {
+            self.draw_stage_picture(false, stage, opacity, scale, dx, dy);
+        }
+        self.draw_stage_picture(true, stage, opacity * blur, scale, dx, dy);
+    }
+
+    /// Keeps the picture drawn so far in this frame for `draw_base`.
+    pub fn keep_base(&mut self) {
+        self.end_d2d();
+        if self.base_copy.is_none() {
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+            };
+            self.base_copy =
+                Self::create_stage_snap(&self.device, &self.dc, self.width_px, self.height_px, self.dpr)
+                    .ok()
+                    .and_then(|(tex, bmp)| {
+                        let brush = unsafe { self.dc.CreateBitmapBrush(&bmp, Some(&props), None) };
+                        Some((tex, brush.ok()?))
+                    });
+        }
+        if let Some((tex, _)) = &self.base_copy {
+            unsafe {
+                self.ctx.CopyResource(tex, &self.back_buffer);
+            }
+        }
+    }
+
+    /// Fills a rounded panel with the part of the kept picture behind it.
+    pub fn fill_with_base(&mut self, rect: RectF, radius: f32, opacity: f32) {
+        self.begin_d2d();
+        let Ok(shape) = create_squircle_geometry(&self.d2d_factory, rect, radius) else { return };
+        if let Some((_, brush)) = &self.base_copy {
+            unsafe {
+                brush.SetOpacity(opacity.clamp(0.0, 1.0));
+                self.dc.FillGeometry(&shape, brush, None);
+            }
+        }
+    }
+
+    fn draw_stage_picture(
+        &mut self,
+        blurred: bool,
         stage: RectF,
         opacity: f32,
         scale: f32,
@@ -836,7 +930,7 @@ impl GpuEngine {
         };
         unsafe {
             self.dc.DrawBitmap(
-                &self.stage_snap_bmp,
+                if blurred { &self.stage_blur_bmp } else { &self.stage_snap_bmp },
                 Some(&dst),
                 opacity.clamp(0.0, 1.0),
                 D2D1_INTERPOLATION_MODE_LINEAR,
@@ -936,6 +1030,10 @@ impl GpuEngine {
         let (stex, sbmp) = Self::create_stage_snap(&self.device, &self.dc, w, h, dpr)?;
         self.stage_snap_tex = stex;
         self.stage_snap_bmp = sbmp;
+        let (btex, bbmp) = Self::create_stage_snap(&self.device, &self.dc, hw, hh, dpr * 0.5)?;
+        self.stage_blur_tex = btex;
+        self.stage_blur_bmp = bbmp;
+        self.base_copy = None;
         self.stage_snap_valid = false;
         self.width_px = w;
         self.height_px = h;
@@ -961,16 +1059,8 @@ impl GpuEngine {
             unsafe {
                 self.dc.SetTarget(&self.d2d_target);
                 self.dc.BeginDraw();
-                for r in &self.clip_stack {
-                    self.dc.PushAxisAlignedClip(
-                        &D2D_RECT_F {
-                            left: r.x,
-                            top: r.y,
-                            right: r.right(),
-                            bottom: r.bottom(),
-                        },
-                        windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    );
+                for shape in &self.clip_stack {
+                    self.apply_clip(shape);
                 }
             }
             self.d2d_active = true;
@@ -980,8 +1070,8 @@ impl GpuEngine {
     pub fn end_d2d(&mut self) {
         if self.d2d_active {
             unsafe {
-                for _ in 0..self.clip_stack.len() {
-                    self.dc.PopAxisAlignedClip();
+                for shape in self.clip_stack.iter().rev() {
+                    self.remove_clip(shape);
                 }
                 if let Err(e) = self.dc.EndDraw(None, None) {
                     // D2DERR_RECREATE_TARGET (0x8899000C): device lost, ask
@@ -996,29 +1086,180 @@ impl GpuEngine {
     }
 
     pub fn push_clip(&mut self, rect: RectF) {
-        self.clip_stack.push(rect);
+        self.push_shape(ClipShape::Rect(rect));
+    }
+
+    /// Like `push_clip` with a circle. It needs an extra layer, so use it only while animating.
+    pub fn push_circle_clip(&mut self, cx: f32, cy: f32, r: f32) {
+        self.push_shape(ClipShape::Circle { cx, cy, r });
+    }
+
+    /// Like `push_clip` with rounded corners. It needs an extra layer, so use it only while animating.
+    pub fn push_rounded_clip(&mut self, rect: RectF, radius: f32) {
+        let mask = create_squircle_geometry(&self.d2d_factory, rect, radius)
+            .ok()
+            .and_then(|g| g.cast::<ID2D1Geometry>().ok());
+        self.push_shape(match mask {
+            Some(mask) => ClipShape::Masked { bounds: rect, mask },
+            None => ClipShape::Rect(rect),
+        });
+    }
+
+    /// Draws everything up to the next `pop_clip` at this opacity, glass and shadows included.
+    /// Keep `bounds` small: the graphics card needs an extra picture of that size.
+    pub fn push_fade(&mut self, bounds: RectF, opacity: f32) {
+        self.glass_alpha = opacity;
+        self.push_shape(ClipShape::Fade { bounds, opacity });
+    }
+
+    fn push_shape(&mut self, shape: ClipShape) {
         if self.d2d_active {
-            unsafe {
-                self.dc.PushAxisAlignedClip(
-                    &D2D_RECT_F {
-                        left: rect.x,
-                        top: rect.y,
-                        right: rect.right(),
-                        bottom: rect.bottom(),
-                    },
-                    windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            self.apply_clip(&shape);
+        }
+        self.clip_stack.push(shape);
+    }
+
+    pub fn pop_clip(&mut self) {
+        if let Some(shape) = self.clip_stack.pop() {
+            if matches!(shape, ClipShape::Fade { .. }) {
+                self.glass_alpha = 1.0;
+            }
+            if self.d2d_active {
+                self.remove_clip(&shape);
+            }
+        }
+    }
+
+    fn apply_clip(&self, shape: &ClipShape) {
+        let bounds = |r: &RectF| D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
+        match shape {
+            ClipShape::Rect(r) => unsafe {
+                self.dc.PushAxisAlignedClip(&bounds(r), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            },
+            ClipShape::Masked { bounds: r, mask } => self.push_mask(bounds(r), Some(mask.clone()), 1.0),
+            ClipShape::Fade { bounds: r, opacity } => self.push_mask(bounds(r), None, *opacity),
+            ClipShape::Circle { cx, cy, r } => {
+                let circle = D2D1_ELLIPSE { point: Vector2 { X: *cx, Y: *cy }, radiusX: *r, radiusY: *r };
+                let mask = unsafe { self.d2d_factory.CreateEllipseGeometry(&circle).ok() };
+                self.push_mask(
+                    bounds(&RectF::new(cx - r, cy - r, r * 2.0, r * 2.0)),
+                    mask.and_then(|m| m.cast::<ID2D1Geometry>().ok()),
+                    1.0,
                 );
             }
         }
     }
 
-    pub fn pop_clip(&mut self) {
-        if self.clip_stack.pop().is_some() && self.d2d_active {
-            unsafe {
-                self.dc.PopAxisAlignedClip();
+    fn push_mask(&self, bounds: D2D_RECT_F, mask: Option<ID2D1Geometry>, opacity: f32) {
+        let mut params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: bounds,
+            geometricMask: ManuallyDrop::new(mask),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity,
+            opacityBrush: ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe {
+            self.dc.PushLayer(&params, None);
+            ManuallyDrop::drop(&mut params.geometricMask);
+        }
+    }
+
+    fn remove_clip(&self, shape: &ClipShape) {
+        unsafe {
+            match shape {
+                ClipShape::Rect(_) => self.dc.PopAxisAlignedClip(),
+                ClipShape::Masked { .. } | ClipShape::Fade { .. } | ClipShape::Circle { .. } => self.dc.PopLayer(),
             }
         }
     }
+
+    /// Starts a flat frame: an empty window filled with one colour.
+    pub fn fill_window(&mut self, color: D2D1_COLOR_F, radius: f32) {
+        self.begin_d2d();
+        unsafe {
+            self.dc.Clear(Some(&D2D1_COLOR_F::default()));
+        }
+        let full = RectF::new(0.0, 0.0, self.width_dip(), self.height_dip());
+        self.fill_squircle(full, radius, color);
+    }
+
+    fn fill_path(&mut self, color: D2D1_COLOR_F, start: Vector2, build: impl FnOnce(&ID2D1GeometrySink)) {
+        self.begin_d2d();
+        self.set_brush(color);
+        unsafe {
+            let Ok(path) = self.d2d_factory.CreatePathGeometry() else { return };
+            let Ok(sink) = path.Open() else { return };
+            sink.BeginFigure(start, D2D1_FIGURE_BEGIN_FILLED);
+            build(&sink);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                self.dc.FillGeometry(&path, &self.brush, None);
+            }
+        }
+    }
+
+    /// A moon whose lit part grows from a crescent on the right (`phase` 0) to full (1).
+    pub fn fill_moon(&mut self, cx: f32, cy: f32, r: f32, phase: f32, dark: D2D1_COLOR_F, lit: D2D1_COLOR_F) {
+        self.begin_d2d();
+        self.set_brush(dark);
+        let disc = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r, radiusY: r };
+        unsafe {
+            self.dc.FillEllipse(&disc, &self.brush);
+        }
+        let phase = phase.clamp(0.0, 1.0);
+        if phase < 0.002 {
+            return;
+        }
+        let (top, bottom) = (Vector2 { X: cx, Y: cy - r }, Vector2 { X: cx, Y: cy + r });
+        // The edge of the shadow is half an ellipse that flattens to a line at half moon.
+        let half = (r * (1.0 - 2.0 * phase).abs()).max(0.01);
+        let arc = |point: Vector2, width: f32, clockwise: bool| D2D1_ARC_SEGMENT {
+            point,
+            size: D2D_SIZE_F { width, height: r },
+            rotationAngle: 0.0,
+            sweepDirection: if clockwise {
+                D2D1_SWEEP_DIRECTION_CLOCKWISE
+            } else {
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE
+            },
+            arcSize: D2D1_ARC_SIZE_SMALL,
+        };
+        self.fill_path(lit, top, |sink| unsafe {
+            sink.AddArc(&arc(bottom, r, true));
+            sink.AddArc(&arc(top, half, phase > 0.5));
+        });
+    }
+
+    /// The part of a window with rounded bottom corners below a wave whose rest line is at `y`.
+    /// `shift` moves the wave by whole periods, each as wide as the window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_wave(&mut self, w: f32, h: f32, corner: f32, y: f32, height: f32, shift: f32, color: D2D1_COLOR_F) {
+        const STEPS: usize = 24;
+        let turn = std::f32::consts::TAU;
+        let at = |i: usize| i as f32 / STEPS as f32;
+        let curve = |t: f32| y - height * (turn * (t + shift)).sin();
+        // Slope per third of a step, for the control points of a smooth curve.
+        let slope = |t: f32| -height * (turn * (t + shift)).cos() * turn / (STEPS as f32 * 3.0);
+        let p = |x: f32, y: f32| Vector2 { X: x, Y: y };
+        let third = w / (STEPS as f32 * 3.0);
+        self.fill_path(color, p(0.0, curve(0.0)), |sink| unsafe {
+            for i in 0..STEPS {
+                let (a, b) = (at(i), at(i + 1));
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: p(a * w + third, curve(a) + slope(a)),
+                    point2: p(b * w - third, curve(b) - slope(b)),
+                    point3: p(b * w, curve(b)),
+                });
+            }
+            sink.AddLine(p(w, h - corner));
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: p(w, h), point2: p(w - corner, h) });
+            sink.AddLine(p(corner, h));
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: p(0.0, h), point2: p(0.0, h - corner) });
+        });
+    }
+
 
     fn write_cb(&self, cb: &RectCB) {
         unsafe {
@@ -1332,6 +1573,10 @@ impl GpuEngine {
             self.ctx
                 .CopyResource(&self.backdrop_full_copy.tex, &self.back_buffer);
         }
+        // Without glass, only page transitions need the copy.
+        if self.flat_panel.is_some() {
+            return;
+        }
         let hw = self.backdrop_half_a.width;
         let hh = self.backdrop_half_a.height;
         let inv_w = 1.0 / (hw as f32);
@@ -1414,6 +1659,10 @@ impl GpuEngine {
 
     /// Renders an AM-Light Optical Liquid Glass capsule refracting the captured backdrop.
     pub fn draw_liquid_glass(&mut self, p: GlassParams) {
+        if let Some(panel) = self.flat_panel {
+            self.fill_squircle(p.rect, p.radius, panel);
+            return;
+        }
         self.end_d2d();
         let pad = 2.0;
         let draw_rect = RectF::new(p.rect.x - pad, p.rect.y - pad, p.rect.w + pad * 2.0, p.rect.h + pad * 2.0);
@@ -1440,7 +1689,7 @@ impl GpuEngine {
             ],
             p3: [p.tint_rgb[0], p.tint_rgb[1], p.tint_rgb[2], p.extra_glow],
             p4: [p.accent_rgb[0], p.accent_rgb[1], p.accent_rgb[2], p.accent_mix],
-            ..Default::default()
+            p5: [self.glass_alpha.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
         };
         self.draw_hlsl_quad(
             &self.back_rtv,
@@ -1466,7 +1715,8 @@ impl GpuEngine {
         accent_rgb: Option<[f32; 3]>,
         opacity: f32,
     ) {
-        if opacity <= 0.01 {
+        let opacity = opacity * self.glass_alpha;
+        if opacity <= 0.01 || self.flat_panel.is_some() {
             return;
         }
         self.end_d2d();

@@ -1,3 +1,4 @@
+use super::pages::{render_search_field, search_page_visible, SearchField};
 use super::*;
 
 pub(super) fn render_topbar(
@@ -12,7 +13,8 @@ pub(super) fn render_topbar(
     let my = state.mouse_y;
 
     // Window drag caption region (between sidebar and right window buttons)
-    let drag_r = RectF::new(SIDEBAR_W, 0.0, (w - SIDEBAR_W - 140.0).max(100.0), TOPBAR_H);
+    let sb_w = sidebar_w(state);
+    let drag_r = RectF::new(sb_w, 0.0, (w - sb_w - 120.0).max(100.0), TOPBAR_H);
     frame.drag_caption_rect = drag_r;
 
     // Back button for drill-in pages. It lives in the topbar so scrolled content never runs under it.
@@ -21,7 +23,7 @@ pub(super) fn render_topbar(
         && !state.nav_history.is_empty()
         && back_a > 0.05
     {
-        let br = RectF::new(SIDEBAR_W + 8.0, 8.0, 30.0, 28.0);
+        let br = RectF::new(sb_w + 8.0, 8.0, 30.0, 28.0);
         if br.contains(mx, my) {
             let mut wash = pal.hover_wash;
             wash.a *= back_a;
@@ -43,62 +45,7 @@ pub(super) fn render_topbar(
         frame.push_hit(br, UiAction::Back, true);
     }
 
-    // Centered Now Playing title
-    if let Some(ref np) = state.snap.now_playing {
-        if !np.title.is_empty() {
-            let mut tc = pal.text_primary;
-            tc.a *= alpha;
-            gpu.draw_text(
-                &np.title,
-                RectF::new(SIDEBAR_W + 40.0, 0.0, (w - SIDEBAR_W - 220.0).max(120.0), TOPBAR_H),
-                12.5,
-                600,
-                tc,
-                false,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                false,
-            );
-        }
-    }
-
-    // Audio quality waveform icon + Min / Max / Close buttons
-    let mut rx = w - 12.0;
-    let btns = [
-        (Icon::WinClose, UiAction::WinClose, true),
-        (Icon::WinMax, UiAction::WinMax, false),
-        (Icon::WinMin, UiAction::WinMin, false),
-    ];
-    for (ic, act, is_close) in btns {
-        rx -= 32.0;
-        let br = RectF::new(rx, 8.0, 30.0, 28.0);
-        let hov = br.contains(mx, my);
-        if hov {
-            gpu.fill_squircle(
-                br,
-                8.0,
-                if is_close { color_rgba(0xe81123, 0.95) } else { pal.hover_wash },
-            );
-        }
-        let mut ic_c = if hov && is_close {
-            color_rgba(0xffffff, 1.0)
-        } else {
-            pal.text_secondary
-        };
-        ic_c.a *= alpha;
-        gpu.set_brush(ic_c);
-        draw_icon(
-            &gpu.dc,
-            &gpu.d2d_factory,
-            &gpu.round_stroke,
-            ic,
-            br.x + 15.0,
-            br.y + 14.0,
-            13.0,
-            &gpu.brush.clone().into(),
-        );
-        frame.push_hit(br, act, true);
-        rx -= 4.0;
-    }
+    let mut rx = render_window_buttons(gpu, state, pal, w, frame, alpha);
 
     // Platform-aware topbar status pill:
     // - Spotify: clickable Spotify Connect Device Switcher pill
@@ -262,6 +209,7 @@ pub(super) fn render_topbar(
                 false,
             );
             frame.push_hit(pr, UiAction::Nav(ActiveView::Settings), true);
+            rx = pr.x;
         }
         UpdateStatus::Downloading(_, frac) => {
             let txt = format!("下載更新 {:.0}%", (frac * 100.0).clamp(0.0, 100.0));
@@ -283,9 +231,140 @@ pub(super) fn render_topbar(
                 true,
             );
             frame.push_hit(pr, UiAction::Nav(ActiveView::Settings), true);
+            rx = pr.x;
         }
         _ => {}
     }
+
+    // Now Playing title: centred in the bar, or moved left as far as the buttons require.
+    // The moon style leaves it to its playbar, which is always in full view.
+    if pal.flat {
+        return;
+    }
+    if let Some(np) = state.snap.now_playing.as_ref().filter(|t| !t.title.is_empty()) {
+        let (left, right) = (sb_w + 46.0, rx - 14.0);
+        let tw = (gpu.measure_text(&np.title, 12.5, 600) + 6.0).min((right - left).max(0.0));
+        let tx = ((sb_w + w - 140.0) * 0.5 - tw * 0.5).min(right - tw).max(left);
+        let swap = text_swap(state);
+        let mut tc = swap.color(pal.text_primary);
+        tc.a *= alpha;
+        gpu.draw_text(
+            &np.title,
+            swap.rect(RectF::new(tx, 0.0, tw, TOPBAR_H)),
+            12.5,
+            600,
+            tc,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+    }
+}
+
+/// Close, maximise, minimise, mini player and sleep timer. Returns the left end of the row.
+pub(super) fn render_window_buttons(
+    gpu: &mut GpuEngine,
+    state: &AppState,
+    pal: Palette,
+    w: f32,
+    frame: &mut UiFrame,
+    alpha: f32,
+) -> f32 {
+    let mx = state.mouse_x;
+    let my = state.mouse_y;
+    // Min / Max / Close buttons
+    let mut rx = w - 12.0;
+    let btns = [
+        (Icon::WinClose, UiAction::WinClose, true),
+        (Icon::WinMax, UiAction::WinMax, false),
+        (Icon::WinMin, UiAction::WinMin, false),
+    ];
+    for (ic, act, is_close) in btns {
+        rx -= 32.0;
+        let br = RectF::new(rx, 8.0, 30.0, 28.0);
+        let hov = br.contains(mx, my);
+        if hov {
+            gpu.fill_squircle(
+                br,
+                8.0,
+                if is_close { color_rgba(0xe81123, 0.95) } else { pal.hover_wash },
+            );
+        }
+        let mut ic_c = if hov && is_close {
+            color_rgba(0xffffff, 1.0)
+        } else {
+            pal.text_secondary
+        };
+        ic_c.a *= alpha;
+        gpu.set_brush(ic_c);
+        draw_icon(
+            &gpu.dc,
+            &gpu.d2d_factory,
+            &gpu.round_stroke,
+            ic,
+            br.x + 15.0,
+            br.y + 14.0,
+            13.0,
+            &gpu.brush.clone().into(),
+        );
+        frame.push_hit(br, act, true);
+        rx -= 4.0;
+    }
+
+    // Mini player and sleep timer
+    rx -= 38.0;
+    let mini_r = RectF::new(rx, 8.0, 30.0, 28.0);
+    let sleep_label = state.sleep_label();
+    let sleep_text_w = sleep_label
+        .as_deref()
+        .map_or(0.0, |t| gpu.measure_text(t, 11.0, 600) + 8.0);
+    rx -= 34.0 + sleep_text_w;
+    let sleep_r = RectF::new(rx, 8.0, 30.0 + sleep_text_w, 28.0);
+    let sleep_on = sleep_label.is_some();
+    for (r, icon, lit, action) in [
+        (mini_r, Icon::MiniPlayer, false, UiAction::SetMiniMode(true)),
+        (
+            sleep_r,
+            Icon::Moon,
+            sleep_on || state.sleep_menu.is_some(),
+            UiAction::ToggleSleepMenu(sleep_r.right(), sleep_r.bottom() + 6.0),
+        ),
+    ] {
+        let mut bg = if sleep_on && lit { pal.accent_soft } else { pal.hover_wash };
+        bg.a *= alpha;
+        if lit || r.contains(mx, my) {
+            gpu.fill_squircle(r, 8.0, bg);
+        }
+        let mut c = if lit { pal.accent_ink } else { pal.text_secondary };
+        c.a *= alpha;
+        gpu.set_brush(c);
+        draw_icon(
+            &gpu.dc,
+            &gpu.d2d_factory,
+            &gpu.round_stroke,
+            icon,
+            r.x + 15.0,
+            r.y + 14.0,
+            15.0,
+            &gpu.brush.clone().into(),
+        );
+        frame.push_hit(r, action, true);
+    }
+    if let Some(ref label) = sleep_label {
+        let mut c = pal.accent_ink;
+        c.a *= alpha;
+        gpu.draw_text(
+            label,
+            RectF::new(sleep_r.x + 27.0, sleep_r.y, sleep_text_w + 2.0, sleep_r.h),
+            11.0,
+            600,
+            c,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
+    }
+    rx - 2.0
 }
 
 pub(super) fn render_sidebar_content(
@@ -298,9 +377,41 @@ pub(super) fn render_sidebar_content(
 ) {
     let mx = state.mouse_x;
     let my = state.mouse_y;
+    // `rail` runs from 0 (full sidebar) to 1 (icons only). Text is gone early on the way
+    // there, so nothing is squeezed while the width changes.
+    let rail = state.sidebar_anim;
+    let text_a = smoothstep01(1.0 - rail / 0.35);
+    let show_text = text_a > 0.01;
+    let lab = pal.scaled(text_a);
+    let is_rail = rail > 0.6;
+    let pad = lerp(14.0, 10.0, rail);
+    // Icons head straight for the middle of the finished rail, not of the current width,
+    // which would carry them across the text and back.
+    let rail_mid = SIDEBAR_RAIL_W * 0.5;
+
+    // Collapse / expand button; on the rail it takes the place of the logo.
+    let toggle_r = RectF::new(lerp(SIDEBAR_W - 40.0, (SIDEBAR_RAIL_W - 30.0) * 0.5, rail), 10.0, 30.0, 28.0);
+    let toggle_hov = toggle_r.contains(mx, my);
+    if toggle_hov {
+        gpu.fill_squircle(toggle_r, 8.0, pal.hover_wash);
+        let text = if state.settings.sidebar_collapsed { "展開側欄 (Ctrl+B)" } else { "收合側欄 (Ctrl+B)" };
+        frame.tooltip = Some((toggle_r, text.to_string()));
+    }
+    gpu.set_brush(if toggle_hov { pal.text_primary } else { pal.text_muted });
+    draw_icon(
+        &gpu.dc,
+        &gpu.d2d_factory,
+        &gpu.round_stroke,
+        Icon::Sidebar,
+        toggle_r.x + 15.0,
+        toggle_r.y + 14.0,
+        16.0,
+        &gpu.brush.clone().into(),
+    );
+    frame.push_hit(toggle_r, UiAction::ToggleSidebar, true);
 
     // Brand Logo + "Nyx"
-    let mut bc = pal.accent_ink;
+    let mut bc = lab.accent_ink;
     bc.a *= alpha;
     gpu.set_brush(bc);
     draw_icon(
@@ -313,7 +424,7 @@ pub(super) fn render_sidebar_content(
         22.0,
         &gpu.brush.clone().into(),
     );
-    let mut tc = pal.text_primary;
+    let mut tc = lab.text_primary;
     tc.a *= alpha;
     gpu.draw_text(
         "Nyx",
@@ -327,26 +438,30 @@ pub(super) fn render_sidebar_content(
     );
 
     // Dual-Platform Segmented Switcher (`Apple Music` | `Spotify`)
-    let sw_r = RectF::new(14.0, 46.0, sb.w - 28.0, 32.0);
+    // On the rail its two halves sit on top of each other.
+    let sw_r = RectF::new(pad, 46.0, sb.w - pad * 2.0, lerp(32.0, 66.0, rail));
     gpu.fill_squircle(sw_r, 10.0, pal.input_bg);
     gpu.stroke_squircle(sw_r, 10.0, pal.border_subtle, 1.0);
-    let seg_w = (sw_r.w - 6.0) * 0.5;
-    let seg_h = sw_r.h - 6.0;
+    let half_w = (sw_r.w - 6.0) * 0.5;
+    let seg_w = lerp(half_w, half_w * 2.0, rail);
+    let seg_h = lerp(26.0, 30.0, rail);
     let segs = [
         (
             RectF::new(sw_r.x + 3.0, sw_r.y + 3.0, seg_w, seg_h),
             ActivePlatform::AppleMusic,
             "Apple",
+            Icon::AppleMusic,
             APPLE_RED,
         ),
         (
-            RectF::new(sw_r.x + 3.0 + seg_w, sw_r.y + 3.0, seg_w, seg_h),
+            RectF::new(sw_r.x + 3.0 + half_w * (1.0 - rail), sw_r.y + 3.0 + 30.0 * rail, seg_w, seg_h),
             ActivePlatform::Spotify,
             "Spotify",
+            Icon::Spotify,
             SPOTIFY_GREEN,
         ),
     ];
-    for (sr, plat, lbl, brand_hex) in segs {
+    for (sr, plat, lbl, icon, brand_hex) in segs {
         let active = state.active_platform == plat;
         let hov = sr.contains(mx, my);
         if active {
@@ -363,121 +478,77 @@ pub(super) fn render_sidebar_content(
             gpu.fill_squircle(sr, 7.5, pal.hover_wash);
         }
         let dot_a = if active { 0.96 } else if hov { 0.72 } else { 0.42 };
-        gpu.fill_squircle(
-            RectF::new(sr.x + 12.0, sr.y + (sr.h - 6.5) * 0.5, 6.5, 6.5),
-            3.25,
-            color_rgba(brand_hex, dot_a * alpha),
-        );
-        gpu.draw_text(
-            lbl,
-            RectF::new(sr.x + 22.0, sr.y, sr.w - 26.0, sr.h),
-            12.0,
-            if active { 700 } else { 500 },
-            if active { pal.text_primary } else { pal.text_secondary },
-            false,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
-        );
+        if hov && is_rail {
+            let name = if plat == ActivePlatform::Spotify { "Spotify" } else { "Apple Music" };
+            frame.tooltip = Some((sr, name.to_string()));
+        }
+        if show_text {
+            gpu.fill_squircle(
+                RectF::new(sr.x + 12.0, sr.y + (sr.h - 6.5) * 0.5, 6.5, 6.5),
+                3.25,
+                color_rgba(brand_hex, dot_a * alpha * text_a),
+            );
+        }
+        let icon_a = smoothstep01((rail - 0.35) / 0.65);
+        if icon_a > 0.01 {
+            let c = pal.scaled(icon_a);
+            gpu.set_brush(if active {
+                color_rgba(brand_hex, alpha * icon_a)
+            } else if hov {
+                c.text_primary
+            } else {
+                c.text_muted
+            });
+            draw_icon(
+                &gpu.dc,
+                &gpu.d2d_factory,
+                &gpu.round_stroke,
+                icon,
+                sr.x + sr.w * 0.5,
+                sr.y + sr.h * 0.5,
+                18.0,
+                &gpu.brush.clone().into(),
+            );
+        }
+        if show_text {
+            gpu.draw_text(
+                lbl,
+                RectF::new(sr.x + 22.0, sr.y, sr.w - 26.0, sr.h),
+                12.0,
+                if active { 700 } else { 500 },
+                if active { lab.text_primary } else { lab.text_secondary },
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+        }
         frame.push_hit(sr, UiAction::SwitchPlatform(plat), true);
     }
 
-    // Search Input Pill
-    let search_r = RectF::new(14.0, 86.0, sb.w - 28.0, 34.0);
-    let focused = state.focused_input == InputField::Search;
-    gpu.fill_squircle(search_r, 10.0, pal.input_bg);
-    gpu.stroke_squircle(
-        search_r,
-        10.0,
-        if focused { pal.accent_ink } else { pal.border_subtle },
-        if focused { 1.4 } else { 1.0 },
-    );
-    gpu.set_brush(pal.text_muted);
-    draw_icon(
-        &gpu.dc,
-        &gpu.d2d_factory,
-        &gpu.round_stroke,
-        Icon::Search,
-        search_r.x + 16.0,
-        search_r.y + 17.0,
-        14.0,
-        &gpu.brush.clone().into(),
-    );
-    let text_r = RectF::new(search_r.x + 30.0, search_r.y, search_r.w - 38.0, search_r.h);
-    let sel_id = fnv1a64("input:search", 1, 0);
-    if focused && state.input_all_selected && !state.search_query.is_empty() {
-        let mut hl = pal.accent_solid;
-        hl.a = if pal.is_light { 0.30 } else { 0.44 };
-        let len_u16 = state.search_query.encode_utf16().count();
-        gpu.draw_text_selection_highlight(
-            &state.search_query,
-            text_r,
-            12.5,
-            400,
-            false,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            0,
-            len_u16,
-            hl,
-        );
-    } else if let Some(ref sel) = state.text_selection {
-        if sel.id == sel_id && sel.anchor != sel.caret && !state.search_query.is_empty() {
-            let mut hl = pal.accent_solid;
-            hl.a = if pal.is_light { 0.30 } else { 0.44 };
-            gpu.draw_text_selection_highlight(
-                &state.search_query,
-                text_r,
-                12.5,
-                400,
-                false,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                sel.anchor,
-                sel.caret,
-                hl,
-            );
-        }
-    }
-    let search_disp = if state.search_query.is_empty() {
-        if focused { "" } else { "搜尋歌曲、藝人、專輯…" }
-    } else {
-        state.search_query.as_str()
-    };
-    gpu.draw_text(
-        search_disp,
-        text_r,
-        12.5,
-        400,
-        if state.search_query.is_empty() { pal.text_muted } else { pal.text_primary },
-        false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
-    );
-    if focused && !state.input_all_selected {
-        let end_u16 = state.search_query.encode_utf16().count();
-        gpu.draw_text_caret(
-            &state.search_query,
-            text_r,
-            12.5,
-            400,
-            false,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            end_u16,
-            pal.accent_ink,
+    // Search box. The rail has no room for it, and its search button opens the page that has one.
+    if show_text {
+        let rect = RectF::new(pad, 86.0, sb.w - pad * 2.0, 34.0);
+        render_search_field(
+            gpu,
+            state,
+            lab,
+            SearchField {
+                rect,
+                clip: rect,
+                input: InputField::Search,
+                id: "input:search",
+                placeholder: "搜尋歌曲、藝人、專輯…",
+                text_size: 12.5,
+                passive: search_page_visible(state),
+                on_clear: None,
+            },
+            frame,
         );
     }
-    frame.push_hit(search_r, UiAction::FocusInput(InputField::Search), true);
-    frame.push_selectable(
-        sel_id,
-        text_r,
-        &state.search_query,
-        12.5,
-        400,
-        false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        true,
-    );
 
     // Scrollable Sidebar Nav + Playlists area (stops cleanly above bottom User Pill)
-    let list_r = RectF::new(0.0, 128.0, sb.w, (sb.h - 202.0).max(80.0));
+    let list_y = lerp(128.0, 122.0, rail);
+    let list_r = RectF::new(0.0, list_y, sb.w, (sb.h - 74.0 - list_y).max(80.0));
     frame.sidebar_scroll_rect = list_r;
 
     gpu.push_clip(list_r);
@@ -506,37 +577,69 @@ pub(super) fn render_sidebar_content(
         ),
     ];
 
+    if !pal.flat {
+        // The highlight slides to the current entry, so it is drawn before all of them.
+        let mut entry = None;
+        let mut row_y = 0.0;
+        for (sec_label, items) in nav_items {
+            if sec_label.is_some() {
+                row_y += 10.0 + lerp(22.0, 12.0, rail);
+            }
+            for &(_, _, view) in *items {
+                if state.active_view == view && !state.immersive_open {
+                    entry = Some(row_y);
+                }
+                row_y += 38.0;
+            }
+        }
+        let (pill_y, a) = state.nav_pill_at(entry);
+        if a > 0.0 {
+            let mut c = if pal.is_light { color_rgba(0xffffff, 0.90) } else { pal.accent_soft };
+            c.a *= a;
+            gpu.fill_squircle(RectF::new(12.0, y + pill_y, sb.w - 24.0, 34.0), 10.0, c);
+        }
+    }
+
     for (sec_label, items) in nav_items {
         if let Some(lbl) = sec_label {
             y += 10.0;
-            gpu.draw_text(
-                lbl,
-                RectF::new(22.0, y, sb.w - 36.0, 20.0),
-                11.0,
-                700,
-                pal.text_muted,
-                false,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                false,
-            );
-            y += 22.0;
+            if show_text {
+                gpu.draw_text(
+                    lbl,
+                    RectF::new(22.0, y, sb.w - 36.0, 20.0),
+                    11.0,
+                    700,
+                    lab.text_muted,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                );
+            } else {
+                // On the rail a line stands in for the heading.
+                let line = RectF::new(rail_mid - 12.0, y + 5.0, 24.0, 1.0);
+                gpu.fill_squircle(line, 0.5, pal.scaled(rail).border_bright);
+            }
+            // The rail has no headings to leave room for.
+            y += lerp(22.0, 12.0, rail);
         }
         for &(icon, label, view) in *items {
             let row = RectF::new(12.0, y, sb.w - 24.0, 34.0);
             let is_act = state.active_view == view && !state.immersive_open;
             let hov = list_r.contains(mx, my) && row.contains(mx, my);
-            if is_act {
-                gpu.fill_squircle(
-                    row,
-                    10.0,
-                    if pal.is_light { color_rgba(0xffffff, 0.90) } else { pal.accent_soft },
-                );
-            } else if hov {
-                gpu.fill_squircle(row, 10.0, pal.hover_wash);
+            if is_act && pal.flat {
+                gpu.fill_squircle(row, 10.0, pal.accent_soft);
             }
-            gpu.set_brush(if is_act { pal.accent_ink } else { pal.accent_ink });
-            let ic_col = if is_act {
-                if pal.is_light { pal.accent_ink } else { pal.text_primary }
+            let lit = state.hover_fade(label, hov && !is_act);
+            if lit > 0.0 {
+                gpu.fill_squircle(row, 10.0, pal.scaled(lit).hover_wash);
+            }
+            if hov && is_rail {
+                frame.tooltip = Some((row, label.to_string()));
+            }
+            let ic_col = if pal.flat {
+                if is_act { pal.accent_ink } else { pal.text_secondary }
+            } else if is_act && !pal.is_light {
+                pal.text_primary
             } else {
                 pal.accent_ink
             };
@@ -546,21 +649,23 @@ pub(super) fn render_sidebar_content(
                 &gpu.d2d_factory,
                 &gpu.round_stroke,
                 icon,
-                row.x + 19.0,
+                lerp(row.x + 19.0, rail_mid, rail),
                 row.y + 17.0,
-                16.0,
+                lerp(16.0, 18.0, rail),
                 &gpu.brush.clone().into(),
             );
-            gpu.draw_text(
-                label,
-                RectF::new(row.x + 36.0, row.y, row.w - 44.0, row.h),
-                13.5,
-                if is_act { 600 } else { 500 },
-                if is_act { pal.text_primary } else { pal.text_secondary },
-                false,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                false,
-            );
+            if show_text {
+                gpu.draw_text(
+                    label,
+                    RectF::new(row.x + 36.0, row.y, row.w - 44.0, row.h),
+                    13.5,
+                    if is_act { 600 } else { 500 },
+                    if is_act { lab.text_primary } else { lab.text_secondary },
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                );
+            }
             if row.bottom() >= list_r.y && row.y <= list_r.bottom() {
                 frame.push_hit(row, UiAction::Nav(view), true);
             }
@@ -570,21 +675,25 @@ pub(super) fn render_sidebar_content(
 
     // Playlists section (always visible with '+' quick create button)
     y += 10.0;
-    gpu.draw_text(
-        "播放列表",
-        RectF::new(22.0, y, sb.w - 64.0, 20.0),
-        11.0,
-        700,
-        pal.text_muted,
-        false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
-    );
-    let add_pl_r = RectF::new(sb.w - 34.0, y - 1.0, 22.0, 22.0);
+    if show_text {
+        gpu.draw_text(
+            "播放列表",
+            RectF::new(22.0, y, sb.w - 64.0, 20.0),
+            11.0,
+            700,
+            lab.text_muted,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+    }
+    let add_w = lerp(22.0, 30.0, rail);
+    let add_pl_r = RectF::new(lerp(SIDEBAR_W - 34.0, rail_mid - 15.0, rail), y - 1.0, add_w, 22.0);
     if add_pl_r.bottom() >= list_r.y && add_pl_r.y <= list_r.bottom() {
         let add_hov = list_r.contains(mx, my) && add_pl_r.contains(mx, my);
         if add_hov {
             gpu.fill_squircle(add_pl_r, 6.0, pal.hover_wash);
+            frame.tooltip = Some((add_pl_r, "建立新播放列表".to_string()));
         }
         gpu.set_brush(if add_hov { pal.text_primary } else { pal.text_muted });
         draw_icon(
@@ -592,7 +701,7 @@ pub(super) fn render_sidebar_content(
             &gpu.d2d_factory,
             &gpu.round_stroke,
             Icon::Plus,
-            add_pl_r.x + 11.0,
+            add_pl_r.x + add_w * 0.5,
             add_pl_r.y + 11.0,
             13.0,
             &gpu.brush.clone().into(),
@@ -603,7 +712,7 @@ pub(super) fn render_sidebar_content(
             true,
         );
     }
-    y += 22.0;
+    y += lerp(22.0, 26.0, rail);
 
     if !state.playlists.is_empty() {
         let pls = state.playlists.clone();
@@ -611,13 +720,23 @@ pub(super) fn render_sidebar_content(
             let row = RectF::new(12.0, y, sb.w - 24.0, 34.0);
             if row.bottom() >= list_r.y && row.y <= list_r.bottom() {
                 let hov = list_r.contains(mx, my) && row.contains(mx, my);
-                if hov {
-                    gpu.fill_squircle(row, 10.0, pal.hover_wash);
+                let lit = state.hover_fade(&pl.id, hov);
+                if lit > 0.0 {
+                    gpu.fill_squircle(row, 10.0, pal.scaled(lit).hover_wash);
+                }
+                if hov && is_rail {
+                    frame.tooltip = Some((row, pl.name.clone()));
                 }
                 if !pl.artwork.is_empty() {
                     state.ensure_art_loaded(&pl.artwork);
                 }
-                let art_r = RectF::new(row.x + 8.0, row.y + 6.0, 22.0, 22.0);
+                let art_sz = lerp(22.0, 26.0, rail);
+                let art_r = RectF::new(
+                    lerp(row.x + 8.0, rail_mid - 13.0, rail),
+                    row.y + (row.h - art_sz) * 0.5,
+                    art_sz,
+                    art_sz,
+                );
                 let sb_key = format!("sb:{}", pl.id);
                 state.card_rects.insert(sb_key.clone(), art_r);
                 let hide_sb_art = state
@@ -627,16 +746,18 @@ pub(super) fn render_sidebar_content(
                 if !hide_sb_art {
                     gpu.draw_squircle_artwork(art_r, 5.0, &pl.artwork, pal.card_bg, pal.alpha);
                 }
-                gpu.draw_text(
-                    &pl.name,
-                    RectF::new(row.x + 38.0, row.y, row.w - 46.0, row.h),
-                    13.0,
-                    500,
-                    pal.text_secondary,
-                    false,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    false,
-                );
+                if show_text {
+                    gpu.draw_text(
+                        &pl.name,
+                        RectF::new(row.x + 38.0, row.y, row.w - 46.0, row.h),
+                        13.0,
+                        500,
+                        lab.text_secondary,
+                        false,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        false,
+                    );
+                }
                 frame.push_hit(
                     row,
                     UiAction::OpenCollection(pl.clone(), Some(sb_key)),
@@ -650,6 +771,10 @@ pub(super) fn render_sidebar_content(
 
     let content_h = (y + state.sidebar_scroll.pos) - list_r.y;
     state.sidebar_scroll_max = (content_h - list_r.h).max(0.0);
+    // The rail is shorter than the full list, so the old position may be past its end.
+    if state.sidebar_scroll.target > state.sidebar_scroll_max {
+        state.sidebar_scroll.set_target(state.sidebar_scroll_max);
+    }
 
     gpu.pop_clip();
 }
@@ -661,7 +786,9 @@ pub(super) fn render_sidebar_user_pill(
     sb: RectF,
     frame: &mut UiFrame,
 ) {
-    let pill = RectF::new(12.0, sb.h - 58.0, sb.w - 24.0, 46.0);
+    let rail = state.sidebar_anim;
+    let pill_x = lerp(12.0, 10.0, rail);
+    let pill = RectF::new(pill_x, sb.h - 58.0, sb.w - pill_x * 2.0, 46.0);
     let hov = pill.contains(state.mouse_x, state.mouse_y);
 
     // Shadow + True Optical Liquid Glass!
@@ -722,7 +849,7 @@ pub(super) fn render_sidebar_user_pill(
         state.ensure_art_loaded(&avatar_src);
     }
 
-    let av_r = RectF::new(pill.x + 10.0, pill.y + 8.0, 30.0, 30.0);
+    let av_r = RectF::new(lerp(22.0, SIDEBAR_RAIL_W * 0.5 - 15.0, rail), pill.y + 8.0, 30.0, 30.0);
     if !avatar_src.is_empty() && gpu.art_bitmaps.contains_key(&avatar_src) {
         gpu.draw_squircle_artwork(av_r, 15.0, &avatar_src, pal.card_bg, 1.0);
     } else {
@@ -749,16 +876,22 @@ pub(super) fn render_sidebar_user_pill(
         color_rgba(if pal.is_light { 0xffffff } else { 0x101016 }, 0.95),
         1.4,
     );
-    gpu.draw_text(
-        &label,
-        RectF::new(av_r.right() + 10.0, pill.y, pill.w - 58.0, pill.h),
-        13.5,
-        600,
-        pal.text_primary,
-        false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        false,
-    );
+    let text_a = smoothstep01(1.0 - rail / 0.35);
+    if text_a > 0.01 {
+        gpu.draw_text(
+            &label,
+            RectF::new(av_r.right() + 10.0, pill.y, pill.w - 58.0, pill.h),
+            13.5,
+            600,
+            pal.scaled(text_a).text_primary,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+    }
+    if hov && rail > 0.6 {
+        frame.tooltip = Some((pill, label));
+    }
     frame.push_hit(pill, UiAction::Nav(ActiveView::Settings), true);
 }
 
@@ -777,6 +910,12 @@ struct PlaybarLayout {
 const PLAYBAR_ICON: f32 = 28.0;
 const PLAYBAR_ICON_GAP: f32 = 2.0;
 const PLAYBAR_TIME_W: f32 = 42.0;
+
+/// The playbar floating over the page area `stage`.
+pub(super) fn playbar_rect(stage: RectF) -> RectF {
+    let w = (stage.w - 36.0).min(960.0);
+    RectF::new(stage.x + (stage.w - w) * 0.5, stage.bottom() - 86.0, w, 70.0)
+}
 
 fn playbar_layout(cap: RectF) -> PlaybarLayout {
     let roomy = ((cap.w - 672.0) / 288.0).clamp(0.0, 1.0);
@@ -821,11 +960,7 @@ pub(super) fn render_playbar_capsule(
     stage: RectF,
     frame: &mut UiFrame,
 ) {
-    let cap_w = (stage.w - 36.0).min(960.0);
-    let cap_h = 70.0f32;
-    let cap_x = stage.x + (stage.w - cap_w) * 0.5;
-    let cap_y = stage.bottom() - cap_h - 16.0;
-    let cap = RectF::new(cap_x, cap_y, cap_w, cap_h);
+    let cap = playbar_rect(stage);
     let mx = state.mouse_x;
     let my = state.mouse_y;
 
@@ -852,24 +987,24 @@ pub(super) fn render_playbar_capsule(
     // Left: Artwork + Title/Artist (subtle pill background shown ONLY on hover!)
     let left_pill = RectF::new(cap.x + 12.0, cap.y + 9.0, left_w, 52.0);
     let info_w = left_w - 68.0;
-    if left_pill.contains(mx, my) {
+    let lit = state.hover_fade("bar:song", left_pill.contains(mx, my));
+    if lit > 0.0 {
         gpu.fill_squircle(
             left_pill,
             12.0,
-            if pal.is_light { color_rgba(0xffffff, 0.56) } else { color_rgba(0xffffff, 0.09) },
+            color_rgba(0xffffff, if pal.is_light { 0.56 } else { 0.09 } * lit),
         );
     }
     let art_r = RectF::new(left_pill.x + 5.0, left_pill.y + 4.0, 44.0, 44.0);
     state.rect_dock_cover = Some(art_r);
-    let art_url = state.current_art_url();
-    let hide_dock = state.artwork_flight.as_ref().is_some_and(|f| {
-        matches!(
-            f.target,
-            FlightTarget::DockCover | FlightTarget::ImmersiveCover
-        )
+    // While the cover flies its place is empty, and fills again as it arrives at the song page.
+    let cover_a = state.artwork_flight.as_ref().map_or(1.0, |f| match f.target {
+        FlightTarget::DockCover => 0.0,
+        FlightTarget::ImmersiveCover => smoothstep01((f.track.sample(Instant::now()) - 0.65) / 0.35),
+        _ => 1.0,
     });
-    if !hide_dock {
-        gpu.draw_squircle_artwork(art_r, 9.0, &art_url, pal.card_bg, pal.alpha);
+    if cover_a > 0.01 {
+        draw_song_cover(gpu, state, pal, art_r, 9.0, pal.alpha * cover_a);
     }
 
     let np = state.snap.now_playing.as_ref();
@@ -880,26 +1015,32 @@ pub(super) fn render_playbar_capsule(
         .unwrap_or("點選任一曲目開始播放");
     let artist_r = RectF::new(art_r.right() + 10.0, left_pill.y + 27.0, info_w, 18.0);
     let artist_hov = has_artist && artist_r.contains(mx, my);
+    let title_r = RectF::new(art_r.right() + 10.0, left_pill.y + 7.0, info_w, 20.0);
+    let swap = text_swap(state);
+    gpu.push_clip(RectF::new(title_r.x - 4.0, left_pill.y, info_w + 6.0, left_pill.h));
+    swap.draw_old(gpu, state, |s| &s.title, title_r, 13.0, 600, pal.text_primary);
+    swap.draw_old(gpu, state, |s| &s.artist, artist_r, 11.5, 400, pal.text_secondary);
     gpu.draw_text(
         title,
-        RectF::new(art_r.right() + 10.0, left_pill.y + 7.0, info_w, 20.0),
+        swap.rect(title_r),
         13.0,
         600,
-        pal.text_primary,
+        swap.color(pal.text_primary),
         false,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         false,
     );
     gpu.draw_text(
         artist,
-        artist_r,
+        swap.rect(artist_r),
         11.5,
         if artist_hov { 600 } else { 400 },
-        if artist_hov { pal.accent_ink } else { pal.text_secondary },
+        swap.color(if artist_hov { pal.accent_ink } else { pal.text_secondary }),
         false,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         false,
     );
+    gpu.pop_clip();
     frame.push_hit(left_pill, UiAction::ToggleImmersive, true);
     if let Some(cur_tr) = np.cloned() {
         frame.push_context(left_pill, ContextTarget::Track(cur_tr, TrackOrigin::None));

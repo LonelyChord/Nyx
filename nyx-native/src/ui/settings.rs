@@ -126,7 +126,7 @@ pub(super) fn render_settings_view(
         apply_r,
         13.0,
         600,
-        color_rgba(0xffffff, 1.0),
+        pal.on_accent,
         false,
         DWRITE_TEXT_ALIGNMENT_CENTER,
         false,
@@ -1109,7 +1109,7 @@ pub(super) fn render_settings_view(
                 b_go,
                 12.5,
                 700,
-                color_rgba(0xffffff, pal.alpha),
+                pal.on_accent,
                 false,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 false,
@@ -1154,7 +1154,7 @@ pub(super) fn render_settings_view(
     y += up_card_h + 18.0;
 
     // Appearance & Motion toggles card (Nyx App General Settings)
-    let toggles = [
+    let mut toggles = vec![
         ("依封面變換色彩", "介面的重點色會跟著目前歌曲的封面改變", state.settings.dynamic_accent, UiAction::ToggleDynamicAccent),
         ("封面光暈背景", "在背景加上封面顏色的柔和光暈", state.settings.ambient_glow, UiAction::ToggleAmbientGlow),
         ("背景緩慢流動", "播放時光暈會慢慢飄動，暫停時靜止", state.settings.fluid_motion, UiAction::ToggleFluidMotion),
@@ -1162,17 +1162,27 @@ pub(super) fn render_settings_view(
         ("歌詞中文翻譯", "在外語歌詞下方顯示繁體中文翻譯", state.settings.lyrics_translation, UiAction::ToggleLyricsTranslation),
         ("補齊逐字歌詞", "Apple Music 沒有逐字歌詞時，改用其他來源補上", state.settings.third_party_lyrics, UiAction::ToggleThirdPartyLyrics),
         ("關閉視窗後繼續播放", "視窗會縮到系統匣；要完全結束，請在系統匣圖示按右鍵", state.settings.close_to_tray, UiAction::ToggleCloseToTray),
+        ("開機時自動啟動", "登入 Windows 後在系統匣待命，不會跳出視窗", state.autostart, UiAction::ToggleAutostart),
         ("顯示 Discord 狀態", "讓朋友看到你正在聽的歌", state.settings.discord_rpc, UiAction::ToggleDiscordRpc),
     ];
-    let card_h = 18.0 + 4.0 * 58.0 + (toggles.len() as f32) * 56.0 + 34.0 + 18.0;
+    if pal.flat {
+        // There is no glow in this style; the same switch moves its waves.
+        toggles.retain(|t| !matches!(t.3, UiAction::ToggleAmbientGlow));
+        for t in &mut toggles {
+            if matches!(t.3, UiAction::ToggleFluidMotion) {
+                t.1 = "播放時歌曲頁的波浪會慢慢流動，暫停時靜止";
+            }
+        }
+    }
+    let card_h = 18.0 + 5.0 * 58.0 + (toggles.len() as f32) * 56.0 + 34.0 + 18.0;
     let card_r = RectF::new(x0, y, cw, card_h);
     gpu.fill_squircle(card_r, 16.0, pal.card_bg);
     gpu.stroke_squircle(card_r, 16.0, pal.border_subtle, 1.0);
     let mut ry = card_r.y + 18.0;
 
-    // Theme row
+    // Style row
     gpu.draw_text(
-        "介面主題",
+        "介面風格",
         RectF::new(card_r.x + 18.0, ry, 240.0, 22.0),
         14.0,
         600,
@@ -1182,7 +1192,47 @@ pub(super) fn render_settings_view(
         false,
     );
     gpu.draw_text(
-        "選擇深色或淺色外觀",
+        "玻璃是半透明的層次；月相是平面色彩，月亮會隨歌曲進度變圓",
+        RectF::new(card_r.x + 18.0, ry + 22.0, 420.0, 18.0),
+        12.0,
+        400,
+        pal.text_muted,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    for (i, (lbl, id)) in [("玻璃", "glass"), ("月相", "moon")].into_iter().enumerate() {
+        let r = RectF::new(card_r.right() - 166.0 + i as f32 * 78.0, ry + 4.0, 70.0, 32.0);
+        let active = pal.flat == (id == "moon");
+        gpu.fill_squircle(r, 9.0, if active { pal.accent_soft } else { pal.input_bg });
+        gpu.stroke_squircle(r, 9.0, if active { pal.accent_ink } else { pal.border_subtle }, 1.2);
+        gpu.draw_text(
+            lbl,
+            r,
+            12.5,
+            600,
+            if active { pal.text_primary } else { pal.text_secondary },
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(r, UiAction::SetStyle(id), true);
+    }
+    ry += 58.0;
+
+    // Light and dark row
+    gpu.draw_text(
+        "深淺色",
+        RectF::new(card_r.x + 18.0, ry, 240.0, 22.0),
+        14.0,
+        600,
+        pal.text_primary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    gpu.draw_text(
+        "固定深色或淺色，或跟著 Windows 的設定切換",
         RectF::new(card_r.x + 18.0, ry + 22.0, 360.0, 18.0),
         12.0,
         400,
@@ -1191,11 +1241,15 @@ pub(super) fn render_settings_view(
         DWRITE_TEXT_ALIGNMENT_LEADING,
         false,
     );
+    let follow = state.settings.follow_system_theme;
+    let light = state.settings.light_theme;
+    let btn_system = RectF::new(card_r.right() - 256.0, ry + 4.0, 82.0, 32.0);
     let btn_dark = RectF::new(card_r.right() - 166.0, ry + 4.0, 70.0, 32.0);
     let btn_light = RectF::new(card_r.right() - 88.0, ry + 4.0, 70.0, 32.0);
-    for (r, lbl, active, target_light) in [
-        (btn_dark, "深色", !state.settings.light_theme, false),
-        (btn_light, "淺色", state.settings.light_theme, true),
+    for (r, lbl, active, action) in [
+        (btn_system, "跟隨系統", follow, UiAction::FollowSystemTheme),
+        (btn_dark, "深色", !follow && !light, UiAction::SetLightTheme(false)),
+        (btn_light, "淺色", !follow && light, UiAction::SetLightTheme(true)),
     ] {
         gpu.fill_squircle(r, 9.0, if active { pal.accent_soft } else { pal.input_bg });
         gpu.stroke_squircle(r, 9.0, if active { pal.accent_ink } else { pal.border_subtle }, 1.2);
@@ -1209,7 +1263,7 @@ pub(super) fn render_settings_view(
             DWRITE_TEXT_ALIGNMENT_CENTER,
             false,
         );
-        frame.push_hit(r, UiAction::SetLightTheme(target_light), true);
+        frame.push_hit(r, action, true);
     }
     ry += 58.0;
 
@@ -1385,7 +1439,7 @@ pub(super) fn render_settings_view(
         let sw_r = RectF::new(card_r.right() - 62.0, ry + 6.0, 44.0, 24.0);
         gpu.fill_squircle(sw_r, 12.0, if on { pal.accent_solid } else { pal.slider_track });
         let kx = if on { sw_r.right() - 21.0 } else { sw_r.x + 3.0 };
-        gpu.fill_squircle(RectF::new(kx, sw_r.y + 3.0, 18.0, 18.0), 9.0, color_rgba(0xffffff, 1.0));
+        gpu.fill_squircle(RectF::new(kx, sw_r.y + 3.0, 18.0, 18.0), 9.0, if on { pal.on_accent } else { color_rgba(0xffffff, 1.0) });
         frame.push_hit(sw_r, act, true);
         ry += 56.0;
     }

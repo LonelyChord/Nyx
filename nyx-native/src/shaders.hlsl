@@ -315,6 +315,7 @@ float4 PS_LiquidGlass(VSOut i) : SV_Target {
     }
 
     glass = saturate(glass + tpdf_dither(i.pos.xy, 29.3));
+    mask *= u_p5.x; // panel opacity
     return float4(glass * mask, mask);
 }
 

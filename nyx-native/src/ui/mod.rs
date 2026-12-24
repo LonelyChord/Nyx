@@ -9,12 +9,13 @@ use crate::am_api::{self, TimedWord};
 use crate::gpu::{color_rgba, GlassParams, GpuEngine};
 use crate::icons::{draw_icon, Icon};
 use crate::lyrics_ext::LyricsSourcePref;
+use crate::moon::{self as tones, Shades};
 use crate::physics::{cjk_stroke_attenuation, lerp, lerp_clamped, RectF};
 use crate::state::{
     format_ms, format_time, rgb_f32_to_u32, ActivePlatform, ActiveView, AppState, CollectionCard,
     DragTarget, FlightTarget, ImmersiveTab, InputField, LibrarySort, LibraryStatus,
-    PageTransitionDir, PlaylistModalKind, SearchStatus, SortOrder, TrackOrigin, UpdateStatus,
-    QUEUE_PITCH, QUEUE_TOP,
+    PageTransitionDir, PlaylistModalKind, SearchStatus, SleepTimer, SortOrder, TrackOrigin,
+    UpdateStatus, QUEUE_PITCH, QUEUE_TOP, SLEEP_MINUTES, SONG_STRIPS,
 };
 use crate::spotify_api;
 use crate::spotify_player::EmbeddedPlayerStatus;
@@ -35,25 +36,32 @@ use windows::Win32::Graphics::DirectWrite::{
 mod actions;
 mod chrome;
 mod immersive;
+mod mini;
+mod moon;
+mod motion;
 mod overlays;
 mod pages;
 mod settings;
 
 pub use actions::handle_action;
+pub use mini::MINI_SIZE;
 use chrome::{
-    render_playbar_capsule, render_sidebar_content, render_sidebar_user_pill, render_topbar,
+    playbar_rect, render_playbar_capsule, render_sidebar_content, render_sidebar_user_pill, render_topbar,
 };
 use immersive::{
     render_artwork_flight, render_cinema_overlay, render_immersive_glass_chrome,
     render_immersive_overlay,
 };
+use motion::{draw_song_cover, text_swap};
 use overlays::{
-    render_lyrics_source_menu, render_playlist_menu, render_playlist_modal,
+    render_lyrics_source_menu, render_playlist_menu, render_playlist_modal, render_sleep_menu,
     render_spotify_device_menu, render_track_context_menu,
 };
 use pages::render_main_stage;
 
 const SIDEBAR_W: f32 = 238.0;
+/// Width of the sidebar when it only shows icons.
+const SIDEBAR_RAIL_W: f32 = 68.0;
 const TOPBAR_H: f32 = 44.0;
 const HEART_PINK: u32 = 0xfb7185;
 const GREEN_OK: u32 = 0x30d158;
@@ -72,6 +80,7 @@ pub enum UiAction {
     ClearRecentSearches,
     SetLibraryOrder(SortOrder),
     ClearLibraryFilter,
+    ClearSearch,
     OpenCollection(CollectionCard, Option<String>),
     OpenArtist {
         name: String,
@@ -132,7 +141,23 @@ pub enum UiAction {
     WinMin,
     WinMax,
     WinClose,
+    ToggleSidebar,
+    SetMiniMode(bool),
+    /// Top right corner of the menu.
+    ToggleSleepMenu(f32, f32),
+    CloseSleepMenu,
+    SetSleepMinutes(u64),
+    SetSleepEndOfTrack,
+    CancelSleepTimer,
+    /// Milliseconds to shift the lyrics by; `None` removes the correction.
+    AdjustLyricsOffset(Option<i32>),
+    FollowSystemTheme,
+    ToggleAutostart,
     SetLightTheme(bool),
+    /// `glass` or `moon`.
+    SetStyle(&'static str),
+    /// Plays a queue entry from its cover strip on the song page.
+    PlayStrip(usize, RectF),
     ToggleDynamicAccent,
     ToggleAmbientGlow,
     ToggleFluidMotion,
@@ -185,6 +210,10 @@ pub struct HitRegion {
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub is_light: bool,
+    /// The moon style: solid surfaces without glass, shadows or borders around them.
+    pub flat: bool,
+    /// Text and icons on top of `accent_solid`.
+    pub on_accent: D2D1_COLOR_F,
     pub alpha: f32,
     pub shell_tint: D2D1_COLOR_F,
     pub frame_bg: D2D1_COLOR_F,
@@ -223,6 +252,7 @@ impl Palette {
         self.text_muted.a *= a;
         self.accent_ink.a *= a;
         self.accent_solid.a *= a;
+        self.on_accent.a *= a;
         self.accent_soft.a *= a;
         self.border_subtle.a *= a;
         self.border_bright.a *= a;
@@ -249,13 +279,53 @@ fn smoothstep01(t: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
+fn build_moon_palette(state: &AppState) -> Palette {
+    let is_light = state.settings.light_theme;
+    let s = Shades::new(state.tone, is_light);
+    let rgb = |c: D2D1_COLOR_F| [c.r, c.g, c.b];
+    // Translucent, so that hovered and selected rows show on the page and on menus alike.
+    let wash = |a: f32| tones::with_alpha(s.ink, a);
+    Palette {
+        is_light,
+        flat: true,
+        on_accent: s.on_pop,
+        alpha: 1.0,
+        shell_tint: s.base,
+        frame_bg: s.base,
+        frame_border: tones::with_alpha(s.line, 0.0),
+        card_bg: s.raised,
+        card_hover: s.raised,
+        input_bg: s.panel,
+        text_primary: s.ink,
+        text_secondary: s.dim,
+        text_muted: tones::with_alpha(s.dim, 0.92),
+        accent_ink: s.pop,
+        accent_solid: s.pop,
+        accent_soft: tones::with_alpha(s.lit, if is_light { 0.26 } else { 0.17 }),
+        border_subtle: tones::with_alpha(s.line, 0.55),
+        border_bright: s.line,
+        hover_wash: wash(0.08),
+        slider_track: s.line,
+        slider_fill: s.pop,
+        play_knob: s.pop,
+        glass_tint_rgb: rgb(s.panel),
+        accent_solid_rgb: rgb(s.pop),
+        accent_ink_u32: tones::to_u32(s.pop),
+    }
+}
+
 fn build_palette(state: &AppState) -> Palette {
+    if state.is_moon() {
+        return build_moon_palette(state);
+    }
     let is_light = state.settings.light_theme;
     let accent_ink_u32 = rgb_f32_to_u32(state.accent_ink_cur);
     let accent_solid_u32 = rgb_f32_to_u32(state.accent_solid_cur);
     if is_light {
         Palette {
             is_light: true,
+            flat: false,
+            on_accent: color_rgba(0xffffff, 1.0),
             alpha: 1.0,
             shell_tint: color_rgba(0xf4f6fc, 0.36),
             frame_bg: color_rgba(0xf9fafe, 0.90),
@@ -285,6 +355,8 @@ fn build_palette(state: &AppState) -> Palette {
         // reserving optical Liquid Glass strictly for floating chrome!
         Palette {
             is_light: false,
+            flat: false,
+            on_accent: color_rgba(0xffffff, 1.0),
             alpha: 1.0,
             shell_tint: color_rgba(0x0b0b0f, 0.44),
             frame_bg: color_rgba(0x121218, 0.86),
@@ -347,6 +419,8 @@ pub struct UiFrame {
     pub main_stage_rect: RectF,
     pub sidebar_scroll_rect: RectF,
     pub lyrics_rect: RectF,
+    /// Name of the hovered control and the control it belongs to.
+    tooltip: Option<(RectF, String)>,
 }
 
 impl Default for UiFrame {
@@ -359,6 +433,7 @@ impl Default for UiFrame {
             main_stage_rect: RectF::default(),
             sidebar_scroll_rect: RectF::default(),
             lyrics_rect: RectF::default(),
+            tooltip: None,
         }
     }
 }
@@ -507,179 +582,63 @@ pub fn render_frame(
     // whenever a Forward / Back / Tab navigation begins!
     if state.need_stage_snapshot {
         state.need_stage_snapshot = false;
+        state.stage_snap_rect = state.stage_rect;
         gpu.freeze_stage_snapshot();
     }
 
     let w = gpu.width_dip();
     let h = gpu.height_dip();
+    if state.is_moon() && !state.mini_mode && state.begin_song_wipe() {
+        state.stage_snap_rect = RectF::new(0.0, 0.0, w, h);
+        gpu.freeze_stage_snapshot();
+    }
     let pal = build_palette(state);
+    gpu.flat_panel = pal.flat.then(|| Shades::new(state.tone, pal.is_light).panel);
     let mut frame = UiFrame::default();
+    state.begin_hover_frame();
 
     let np_art = state.current_art_url();
     if !np_art.is_empty() {
         state.ensure_art_loaded(&np_art);
     }
 
-    // ---- LAYER 0: 30Hz FP16 Living Multi-Current Rotating Aurora + TPDF Dither + Borderless Window Squircle ----
-    let win_r = if is_maximized { 0.0 } else { 14.0 };
-    gpu.render_aurora_backdrop(
-        &np_art,
-        state.fluid_phase,
-        pal.is_light,
-        state.settings.ambient_glow,
-        state.cinema_anim,
-        state.accent_solid_cur,
-        state.orb2_cur,
-        win_r,
-    );
-
-    // ---- LAYER 1: Unified Translucent Shell (Sidebar + Topbar + Floating Obsidian .page-frame) ----
-    // Staggered non-overlapping Cinema transition: Shell exits cleanly over cinema_anim [0.0..0.42]
-    let shell_alpha = smoothstep01(1.0 - state.cinema_anim / 0.42);
-    if shell_alpha > 0.005 {
-        let shell_pal = pal.scaled(shell_alpha);
-        let mut shell_tint = pal.shell_tint;
-        shell_tint.a *= shell_alpha;
-        gpu.fill_squircle(RectF::new(0.0, 0.0, w, h), win_r, shell_tint);
-
-        // Topbar (44px)
-        render_topbar(gpu, state, shell_pal, w, &mut frame, shell_alpha);
-
-        // Left Sidebar (238px, matching Mainline Nyx)
-        let sb_rect = RectF::new(0.0, 0.0, SIDEBAR_W, h);
-        render_sidebar_content(gpu, state, shell_pal, sb_rect, &mut frame, shell_alpha);
-
-        // Floating Apple-Squircle Page Frame (`.page-frame`, mr=12, mb=12, rounded=20)
-        let frame_rect = RectF::new(
-            SIDEBAR_W + 2.0,
-            TOPBAR_H,
-            (w - SIDEBAR_W - 14.0).max(200.0),
-            (h - TOPBAR_H - 12.0).max(200.0),
-        );
-        frame.main_stage_rect = frame_rect;
-
-        // Subtle elevation shadow under .page-frame
-        gpu.draw_directional_shadow(frame_rect, 20.0, 0.90, pal.is_light, None, 0.72 * shell_alpha);
-
-        // Non-overlapping Immersive choreography:
-        // - Main Stage fades & glides out cleanly over imm_anim [0.0..0.38] (100% gone before lyrics appear!)
-        // - Immersive content fades & glides in cleanly over imm_anim [0.34..1.00]
-        let stage_imm_vis = smoothstep01(1.0 - state.imm_anim / 0.38);
-        let imm_content_vis = smoothstep01((state.imm_anim - 0.34) / 0.66);
-
-        // Opaque high-contrast obsidian content surface smoothly clears out as Immersive opens
-        let stage_bg_a = stage_imm_vis * shell_alpha;
-        if stage_bg_a > 0.01 {
-            let mut bg = pal.frame_bg;
-            bg.a *= stage_bg_a;
-            gpu.fill_squircle(frame_rect, 20.0, bg);
-        }
-
-        // Clip inside .page-frame cleanly via auto-reapplied D2D clip stack
-        gpu.push_clip(frame_rect);
-
-        // Main Stage (Home / Discover / Search / Library / Detail / Settings)
-        // with smooth GPU-snapshot bidirectional page transitions (Forward / Back / Tab)!
-        if stage_imm_vis > 0.005 {
-            let pt = state.page_trans_anim.clamp(0.0, 1.0);
-            let imm_push_y = (1.0 - stage_imm_vis) * 14.0;
-
-            if pt < 0.995 {
-                // Departing page snapshot fades cleanly over pt [0.0..0.44] (zero overlap with incoming!)
-                let out_a = smoothstep01(1.0 - pt / 0.44) * stage_imm_vis * shell_alpha;
-                if out_a > 0.01 {
-                    let (sc, dx, dy) = match state.page_trans_dir {
-                        PageTransitionDir::Forward => (1.0 - 0.03 * pt, -14.0 * pt, imm_push_y),
-                        PageTransitionDir::Back => (1.0 - 0.02 * pt, 34.0 * pt, 4.0 * pt + imm_push_y),
-                        PageTransitionDir::Tab => (1.0, 0.0, -8.0 * pt + imm_push_y),
-                    };
-                    gpu.draw_stage_snapshot(frame_rect, out_a, sc, dx, dy);
-                }
-
-                // Incoming page enters cleanly over pt [0.28..1.00]
-                let in_a = smoothstep01((pt - 0.28) / 0.72) * stage_imm_vis * shell_alpha;
-                // Always pre-compute Detail hero rect on frame 0 so ArtworkFlight knows exact target!
-                if state.active_view == ActiveView::Detail {
-                    let base_y = frame_rect.y + 26.0 - state.page_scroll.pos;
-                    state.rect_detail_hero = Some(RectF::new(frame_rect.x + 30.0, base_y, 210.0, 210.0));
-                }
-                if in_a > 0.01 {
-                    let (dx, dy) = match state.page_trans_dir {
-                        PageTransitionDir::Forward => ((1.0 - in_a) * 18.0, (1.0 - in_a) * 8.0 + imm_push_y),
-                        PageTransitionDir::Back => (-(1.0 - in_a) * 18.0, imm_push_y),
-                        PageTransitionDir::Tab => (0.0, (1.0 - in_a) * 10.0 + imm_push_y),
-                    };
-                    let shifted = RectF::new(frame_rect.x + dx, frame_rect.y + dy, frame_rect.w, frame_rect.h);
-                    render_main_stage(gpu, state, pal.scaled(in_a), shifted, &mut frame);
-                }
-            } else {
-                let stage_a = stage_imm_vis * shell_alpha;
-                let shifted = RectF::new(frame_rect.x, frame_rect.y + imm_push_y, frame_rect.w, frame_rect.h);
-                render_main_stage(gpu, state, pal.scaled(stage_a), shifted, &mut frame);
-            }
-        }
-
-        // Immersive Lyrics & Queue Overlay (inside .page-frame, staggered cleanly after Main Stage exits!)
-        if state.imm_anim > 0.005 {
-            render_immersive_overlay(
-                gpu,
-                state,
-                pal,
-                frame_rect,
-                imm_content_vis * shell_alpha,
-                &mut frame,
-            );
-        }
-
-        gpu.pop_clip();
-
-        // Crisp 1px border around .page-frame
-        let mut fb = pal.frame_border;
-        fb.a *= shell_alpha;
-        gpu.stroke_squircle(frame_rect, 20.0, fb, 1.0);
-
-        // ---- TRUE OPTICAL LIQUID GLASS PASS ----
-        // Capture live rendered frame (scrolling cards / lyrics / aurora!) & blur at half-res!
-        gpu.capture_and_blur_backdrop();
-
-        // 1. Bottom-left Optical Liquid Glass User Pill (Sidebar)
-        if shell_alpha > 0.15 {
-            render_sidebar_user_pill(gpu, state, shell_pal, sb_rect, &mut frame);
-        }
-
-        // 2. Immersive Floating Liquid Glass Top Pills (ONLY after Main Stage has exited -> zero overlap!)
-        if imm_content_vis * shell_alpha > 0.08 {
-            render_immersive_glass_chrome(
-                gpu,
-                state,
-                pal.scaled(imm_content_vis * shell_alpha),
-                frame_rect,
-                &mut frame,
-            );
-        }
-
-        // 3. Centered Floating Optical Liquid Glass Playbar Capsule (880x70, refracting live scrolling cards!)
-        if shell_alpha > 0.15 {
-            render_playbar_capsule(gpu, state, shell_pal, frame_rect, &mut frame);
-        }
+    if state.mini_mode {
+        // No picture of the song page to change over from once the window is large again.
+        state.song_shown.clear();
+        mini::render_mini_player(gpu, state, pal, &np_art, &mut frame);
+        return frame;
     }
 
-    // ---- LAYER 2: Edge-to-Edge Full-Screen Cinema Mode Overlay ----
-    if state.cinema_anim > 0.005 {
-        render_cinema_overlay(gpu, state, pal, w, h, &mut frame);
+    let win_r = if is_maximized { 0.0 } else { 14.0 };
+    if pal.flat {
+        moon::render_moon_shell(gpu, state, pal, win_r, &mut frame);
+    } else {
+        render_glass_shell(gpu, state, pal, &np_art, win_r, &mut frame);
     }
 
     // ---- LAYER 3: 1:1 Shared-Element FLIP Flying Artwork ----
     render_artwork_flight(gpu, state, pal);
 
     // ---- LAYER 3.5: True Frosted Optical Liquid Glass Floating Menus & Modals ----
-    if state.track_menu.is_some()
+    let menu_open = state.track_menu.is_some()
         || state.playlist_menu.is_some()
         || state.playlist_modal.is_some()
         || state.spotify_device_menu_open
         || state.lyrics_source_menu.is_some()
-    {
+        || state.sleep_menu.is_some();
+    if menu_open {
         gpu.capture_and_blur_backdrop();
+    }
+    let untimed = state.spotify_device_menu_open || state.lyrics_source_menu.is_some() || state.sleep_menu.is_some();
+    state.menu_shown_at = if untimed && !pal.flat { state.menu_shown_at.or(Some(Instant::now())) } else { None };
+    let opened = (state.track_menu.as_ref().map(|m| (m.opened_at, 0.18)))
+        .or(state.playlist_menu.as_ref().map(|m| (m.opened_at, 0.18)))
+        .or(state.playlist_modal.as_ref().map(|m| (m.opened_at, 0.22)))
+        .or(state.menu_shown_at.map(|at| (at, 0.24)));
+    let menu_t = opened.map_or(1.0, |(at, dur)| state.menu_progress(at, dur));
+    let fading = !pal.flat && menu_t < 0.99;
+    if fading {
+        gpu.push_fade(RectF::new(0.0, 0.0, w, h), menu_t);
     }
     if state.track_menu.is_some() {
         render_track_context_menu(gpu, state, pal, w, h, &mut frame);
@@ -696,48 +655,274 @@ pub fn render_frame(
     if state.lyrics_source_menu.is_some() {
         render_lyrics_source_menu(gpu, state, pal, w, h, &mut frame);
     }
+    if state.sleep_menu.is_some() {
+        render_sleep_menu(gpu, state, pal, w, h, &mut frame);
+    }
+    if fading {
+        gpu.pop_clip();
+    }
+
+    if let Some((anchor, text)) = frame.tooltip.take() {
+        if !menu_open && state.cinema_anim < 0.005 {
+            render_tooltip(gpu, pal, anchor, &text);
+        }
+    }
 
     // ---- LAYER 4: Toast Notification ----
-    if let Some((ref msg, is_err, started, until)) = state.toast {
-        let now = Instant::now();
-        let enter = crate::physics::nyx_spring(now.duration_since(started).as_secs_f32() / 0.28);
-        let exit = (until.saturating_duration_since(now).as_secs_f32() / 0.28).clamp(0.0, 1.0);
-        let op = enter.min(exit);
-        let tr = RectF::new(w - 310.0, 54.0 + (1.0 - enter) * -10.0, 286.0, 40.0);
-        let bg = if is_err {
-            color_rgba(if pal.is_light { 0xfef2f2 } else { 0x3b151e }, 0.94 * op)
-        } else {
-            color_rgba(if pal.is_light { 0xecfdf5 } else { 0x142420 }, 0.94 * op)
-        };
-        let bd = color_rgba(if is_err { RED_ERR } else { GREEN_OK }, 0.85 * op);
-        gpu.fill_squircle(tr, 12.0, bg);
-        gpu.stroke_squircle(tr, 12.0, bd, 1.0);
-        let mut tc = pal.text_primary;
-        tc.a *= op;
-        gpu.draw_text(
-            msg,
-            tr.inset(14.0, 4.0),
-            13.0,
-            500,
-            tc,
-            false,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            false,
-        );
-        frame.push_hit(tr, UiAction::Occlude, false);
-    }
+    render_toast(gpu, state, pal, RectF::new(w - 310.0, 54.0, 286.0, 40.0), &mut frame);
 
     // Subtle 1px outer window squircle hairline
     if !is_maximized {
-        gpu.stroke_squircle(
-            RectF::new(0.5, 0.5, w - 1.0, h - 1.0),
-            win_r,
-            color_rgba(if pal.is_light { 0x0f172a } else { 0xffffff }, if pal.is_light { 0.12 } else { 0.14 }),
-            1.0,
-        );
+        stroke_window_edge(gpu, pal, win_r);
     }
 
     frame
+}
+
+/// Everything below the menus in the glass style: aurora, sidebar, page, playbar and cinema mode.
+fn render_glass_shell(
+    gpu: &mut GpuEngine,
+    state: &mut AppState,
+    pal: Palette,
+    np_art: &str,
+    win_r: f32,
+    frame: &mut UiFrame,
+) {
+    let (w, h) = (gpu.width_dip(), gpu.height_dip());
+    // ---- LAYER 0: 30Hz FP16 Living Multi-Current Rotating Aurora + TPDF Dither + Borderless Window Squircle ----
+    gpu.render_aurora_backdrop(
+        np_art,
+        state.fluid_phase,
+        pal.is_light,
+        state.settings.ambient_glow,
+        state.cinema_anim,
+        state.accent_solid_cur,
+        state.orb2_cur,
+        win_r,
+    );
+
+    let window = RectF::new(0.0, 0.0, w, h);
+    let imm = state.imm_anim.clamp(0.0, 1.0);
+    let cin = state.cinema_anim.clamp(0.0, 1.0);
+    let imm_moving = imm > 0.005 && imm < 0.995;
+    let cin_moving = cin > 0.005 && cin < 0.995;
+    if imm_moving || cin_moving {
+        // Panels that are still growing bring their own background with them.
+        gpu.keep_base();
+    }
+
+    // Sidebar, top bar, page area and playbar. Cinema mode covers all of it.
+    let mut song_panel = window;
+    if cin < 0.995 {
+        gpu.fill_squircle(window, win_r, pal.shell_tint);
+        render_topbar(gpu, state, pal, w, frame, 1.0);
+        let sb_w = sidebar_w(state);
+        let sb_rect = RectF::new(0.0, 0.0, sb_w, h);
+        render_sidebar_content(gpu, state, pal, sb_rect, frame, 1.0);
+
+        // Floating Apple-Squircle Page Frame (`.page-frame`, mr=12, mb=12, rounded=20)
+        let frame_rect = RectF::new(
+            sb_w + 2.0,
+            TOPBAR_H,
+            (w - sb_w - 14.0).max(200.0),
+            (h - TOPBAR_H - 12.0).max(200.0),
+        );
+        frame.main_stage_rect = frame_rect;
+        state.stage_rect = frame_rect;
+        // The song page grows out of the playbar, over the page that is open.
+        song_panel = RectF::lerp(playbar_rect(frame_rect), frame_rect, imm);
+        let song_radius = lerp(22.0, 20.0, imm);
+
+        gpu.draw_directional_shadow(frame_rect, 20.0, 0.90, pal.is_light, None, 0.72);
+        if imm < 0.995 {
+            gpu.fill_squircle(frame_rect, 20.0, pal.frame_bg);
+        }
+
+        gpu.push_clip(frame_rect);
+        if imm < 0.995 {
+            render_page(gpu, state, pal, frame_rect, frame);
+            if imm_moving {
+                let dim = if pal.is_light { 0.10 } else { 0.38 };
+                gpu.fill_squircle(frame_rect, 20.0, color_rgba(0x05060c, dim * smoothstep01(imm / 0.7)));
+            }
+        }
+
+        let song_a = smoothstep01((imm - 0.20) / 0.62) * smoothstep01(1.0 - cin / 0.60);
+        if imm > 0.005 {
+            // Clear glass at first, then the background of the song page.
+            let solid = smoothstep01(imm / 0.60);
+            if imm_moving {
+                gpu.capture_and_blur_backdrop();
+                gpu.draw_directional_shadow(song_panel, song_radius, 0.90, pal.is_light, None, 0.90);
+                gpu.draw_liquid_glass(GlassParams {
+                    rect: song_panel,
+                    radius: song_radius,
+                    is_light: pal.is_light,
+                    tint_rgb: pal.glass_tint_rgb,
+                    tint_strength: if pal.is_light { 0.46 } else { 0.54 },
+                    refraction_px: 14.0,
+                    dispersion_px: 1.8,
+                    accent_rgb: pal.accent_solid_rgb,
+                    accent_mix: 0.30,
+                    extra_glow: 0.15,
+                });
+                gpu.fill_with_base(song_panel, song_radius, solid);
+                let mut tint = pal.shell_tint;
+                tint.a *= solid;
+                gpu.fill_squircle(song_panel, song_radius, tint);
+                gpu.push_clip(song_panel);
+            }
+            render_immersive_overlay(gpu, state, pal, frame_rect, (song_panel, song_radius, solid), song_a, frame);
+            if imm_moving {
+                gpu.pop_clip();
+                gpu.stroke_squircle(song_panel, song_radius, pal.frame_border, 1.0);
+            }
+        }
+        gpu.pop_clip();
+        gpu.stroke_squircle(frame_rect, 20.0, pal.frame_border, 1.0);
+
+        // Capture the live frame (scrolling cards, lyrics, aurora) for the glass on top of it.
+        gpu.capture_and_blur_backdrop();
+        render_sidebar_user_pill(gpu, state, pal, sb_rect, frame);
+        if song_a > 0.02 {
+            // The buttons at the top ride on the edge of the panel.
+            if song_a < 0.99 {
+                gpu.push_fade(RectF::new(song_panel.x, song_panel.y, song_panel.w, 70.0), song_a);
+            }
+            render_immersive_glass_chrome(gpu, state, pal, song_panel, frame);
+            if song_a < 0.99 {
+                gpu.pop_clip();
+            }
+        }
+        render_playbar_capsule(gpu, state, pal, frame_rect, frame);
+    }
+
+    // Cinema mode: the song page opens up to the edges of the window.
+    if cin > 0.005 {
+        let panel = RectF::lerp(song_panel, window, cin);
+        let radius = lerp(20.0, win_r, cin);
+        let solid = smoothstep01(cin / 0.55);
+        if cin_moving {
+            gpu.draw_directional_shadow(panel, radius, 1.0, pal.is_light, None, 0.9 * solid * (1.0 - cin));
+            gpu.fill_with_base(panel, radius, solid);
+            gpu.push_clip(panel);
+        }
+        render_cinema_overlay(gpu, state, pal, (panel, radius, solid), frame);
+        if cin_moving {
+            gpu.pop_clip();
+            gpu.stroke_squircle(panel, radius, pal.scaled(1.0 - cin).frame_border, 1.0);
+        }
+    }
+}
+
+/// The page picked in the sidebar. During a page change the old one stays behind it as a
+/// picture that goes out of focus, so there is never a moment with nothing to see.
+fn render_page(
+    gpu: &mut GpuEngine,
+    state: &mut AppState,
+    pal: Palette,
+    stage: RectF,
+    frame: &mut UiFrame,
+) {
+    let pt = state.page_trans_anim.clamp(0.0, 1.0);
+    if pt >= 0.995 {
+        render_main_stage(gpu, state, pal, stage, frame);
+        return;
+    }
+    let up = state.page_trans_sign;
+    let (scale, out_dx, out_dy, in_dx, in_dy) = match state.page_trans_dir {
+        PageTransitionDir::Forward => (1.0 - 0.05 * pt, -26.0 * pt, 0.0, 34.0, 0.0),
+        PageTransitionDir::Back => (1.0 + 0.04 * pt, 30.0 * pt, 0.0, -26.0, 0.0),
+        PageTransitionDir::Tab => (1.0 - 0.02 * pt, 0.0, -26.0 * pt * up, 0.0, 22.0 * up),
+    };
+    // Going back, the cover flies out of the old page, so its picture has to make way sooner.
+    let hold = if state.page_trans_dir == PageTransitionDir::Back { 0.45 } else { 0.62 };
+    let out_a = smoothstep01(1.0 - (pt - 0.06) / hold);
+    let blur = smoothstep01(pt / 0.40);
+    gpu.draw_stage_defocused(state.stage_snap_rect, out_a, blur, scale, out_dx, out_dy);
+
+    // Know where the cover lands from the first frame on, for the flight towards it.
+    if state.active_view == ActiveView::Detail {
+        let base_y = stage.y + 26.0 - state.page_scroll.pos;
+        state.rect_detail_hero = Some(RectF::new(stage.x + 30.0, base_y, 210.0, 210.0));
+    }
+    let in_a = smoothstep01((pt - 0.14) / 0.56);
+    if in_a > 0.01 {
+        let rest = 1.0 - pt;
+        let moved = RectF::new(stage.x + in_dx * rest, stage.y + in_dy * rest, stage.w, stage.h);
+        render_main_stage(gpu, state, pal.scaled(in_a), moved, frame);
+    }
+}
+
+
+fn stroke_window_edge(gpu: &mut GpuEngine, pal: Palette, radius: f32) {
+    let (w, h) = (gpu.width_dip(), gpu.height_dip());
+    let (rgb, a) = if pal.is_light { (0x0f172a, 0.12) } else { (0xffffff, 0.14) };
+    gpu.stroke_squircle(RectF::new(0.5, 0.5, w - 1.0, h - 1.0), radius, color_rgba(rgb, a), 1.0);
+}
+
+fn sidebar_w(state: &AppState) -> f32 {
+    lerp(SIDEBAR_W, SIDEBAR_RAIL_W, state.sidebar_anim)
+}
+
+/// Small label to the right of `anchor`.
+fn render_tooltip(gpu: &mut GpuEngine, pal: Palette, anchor: RectF, text: &str) {
+    let tw = gpu.measure_text(text, 12.0, 600).min(260.0);
+    let r = RectF::new(anchor.right() + 10.0, anchor.y + anchor.h * 0.5 - 14.0, tw + 22.0, 28.0);
+    gpu.draw_directional_shadow(r, 9.0, 0.45, pal.is_light, None, 0.8);
+    let bg = gpu
+        .flat_panel
+        .unwrap_or(color_rgba(if pal.is_light { 0xffffff } else { 0x26262e }, 0.98));
+    gpu.fill_squircle(r, 9.0, bg);
+    gpu.stroke_squircle(r, 9.0, pal.border_bright, 1.0);
+    gpu.draw_text(
+        text,
+        RectF::new(r.x + 11.0, r.y, tw + 2.0, r.h),
+        12.0,
+        600,
+        pal.text_primary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+}
+
+fn render_toast(
+    gpu: &mut GpuEngine,
+    state: &AppState,
+    pal: Palette,
+    rest: RectF,
+    frame: &mut UiFrame,
+) {
+    let Some((ref msg, is_err, started, until)) = state.toast else {
+        return;
+    };
+    let now = Instant::now();
+    let enter = crate::physics::nyx_spring(now.duration_since(started).as_secs_f32() / 0.28);
+    let exit = (until.saturating_duration_since(now).as_secs_f32() / 0.28).clamp(0.0, 1.0);
+    let op = enter.min(exit);
+    let tr = RectF::new(rest.x, rest.y + (1.0 - enter) * -10.0, rest.w, rest.h);
+    let bg = if is_err {
+        color_rgba(if pal.is_light { 0xfef2f2 } else { 0x3b151e }, 0.94 * op)
+    } else {
+        color_rgba(if pal.is_light { 0xecfdf5 } else { 0x142420 }, 0.94 * op)
+    };
+    let bd = color_rgba(if is_err { RED_ERR } else { GREEN_OK }, 0.85 * op);
+    gpu.fill_squircle(tr, 12.0, bg);
+    gpu.stroke_squircle(tr, 12.0, bd, 1.0);
+    let mut tc = pal.text_primary;
+    tc.a *= op;
+    gpu.draw_text(
+        msg,
+        tr.inset(14.0, 4.0),
+        13.0,
+        500,
+        tc,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    frame.push_hit(tr, UiAction::Occlude, false);
 }
 
 #[allow(clippy::too_many_arguments)]

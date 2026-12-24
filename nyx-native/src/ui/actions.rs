@@ -53,6 +53,10 @@ pub fn handle_action(
             _ => state.song_order = order,
         },
         UiAction::ClearLibraryFilter => state.library_filter.clear(),
+        UiAction::ClearSearch => {
+            state.reset_search();
+            state.focused_input = InputField::Search;
+        }
         UiAction::Back => state.navigate_back(),
         UiAction::FocusInput(f) => {
             if state.focused_input != f {
@@ -67,6 +71,7 @@ pub fn handle_action(
         }
         UiAction::PlayCollection(ct, id) => {
             state.playlist_menu = None;
+            state.mosaic.played = id.clone();
             state.play_collection_now(ct, id);
         }
         UiAction::PlayTrack {
@@ -192,10 +197,33 @@ pub fn handle_action(
         UiAction::WinClose => unsafe {
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, Default::default(), Default::default());
         },
+        UiAction::ToggleSidebar => state.toggle_sidebar(),
+        UiAction::SetMiniMode(on) => state.set_mini_mode(on),
+        UiAction::ToggleSleepMenu(x, y) => {
+            state.sleep_menu = if state.sleep_menu.is_some() { None } else { Some((x, y)) };
+        }
+        UiAction::CloseSleepMenu => state.sleep_menu = None,
+        UiAction::SetSleepMinutes(minutes) => state.set_sleep_minutes(minutes),
+        UiAction::SetSleepEndOfTrack => state.set_sleep_end_of_track(),
+        UiAction::CancelSleepTimer => state.cancel_sleep_timer(),
+        UiAction::AdjustLyricsOffset(delta) => state.adjust_lyrics_offset(delta),
+        UiAction::FollowSystemTheme => {
+            state.settings.follow_system_theme = true;
+            if !state.sync_system_theme() {
+                state.save_settings();
+            }
+        }
+        UiAction::ToggleAutostart => state.toggle_autostart(),
         UiAction::SetLightTheme(light) => {
+            state.settings.follow_system_theme = false;
             state.settings.light_theme = light;
             state.clear_blur_lyrics_flag = true;
             state.save_settings();
+        }
+        UiAction::SetStyle(style) => state.set_style(style),
+        UiAction::PlayStrip(idx, from) => {
+            state.strip_clicked = Some((from, Instant::now()));
+            handle_action(state, UiAction::PlayQueueIdx(idx), mouse_x, mouse_y, hwnd);
         }
         UiAction::ToggleDynamicAccent => {
             state.settings.dynamic_accent = !state.settings.dynamic_accent;
