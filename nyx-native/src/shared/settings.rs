@@ -47,6 +47,38 @@ pub struct GpuiSettings {
     pub active_platform: String,
     #[serde(default)]
     pub spotify_client_id: String,
+    /// Most recent first, shown on the empty search page.
+    #[serde(default)]
+    pub recent_searches: Vec<String>,
+}
+
+const MAX_RECENT_SEARCHES: usize = 8;
+
+/// Moves `term` to the front, dropping an earlier entry that differs only in letter case.
+pub fn remember_search(recent: &mut Vec<String>, term: &str) {
+    let folded = term.to_lowercase();
+    recent.retain(|t| t.to_lowercase() != folded);
+    recent.insert(0, term.to_string());
+    recent.truncate(MAX_RECENT_SEARCHES);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_searches_are_deduplicated_and_capped() {
+        let mut recent = Vec::new();
+        for t in ["Ado", "Kalafina", "ado"] {
+            remember_search(&mut recent, t);
+        }
+        assert_eq!(recent, ["ado", "Kalafina"]);
+        for i in 0..20 {
+            remember_search(&mut recent, &format!("term {i}"));
+        }
+        assert_eq!(recent.len(), MAX_RECENT_SEARCHES);
+        assert_eq!(recent[0], "term 19");
+    }
 }
 
 fn default_platform() -> String {
@@ -108,6 +140,7 @@ impl Default for GpuiSettings {
             close_to_tray: true,
             active_platform: default_platform(),
             spotify_client_id: String::new(),
+            recent_searches: Vec::new(),
         }
     }
 }

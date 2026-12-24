@@ -13,9 +13,6 @@ pub(super) fn render_main_stage(
     let pad_x = 30.0;
     let content_w = (stage.w - pad_x * 2.0).max(200.0);
     let mut y = stage.y + 26.0 - state.page_scroll.pos;
-    if !state.nav_history.is_empty() {
-        y += 34.0;
-    }
 
     if state.active_platform == ActivePlatform::AppleMusic
         && !am_api::is_authorized()
@@ -70,7 +67,7 @@ pub(super) fn render_main_stage(
                 let detail_msg = state
                     .spotify_error
                     .as_deref()
-                    .unwrap_or("Spotify 原生連線尚未就緒或未回傳曲庫。請點選「重新整理」或重新登入 Spotify 帳戶。");
+                    .unwrap_or("可能是連線還沒完成。請按「重新整理」，或重新登入 Spotify。");
                 gpu.draw_text(
                     detail_msg,
                     RectF::new(cr.x + 24.0, cr.y + 58.0, cr.w - 48.0, 114.0),
@@ -142,8 +139,9 @@ pub(super) fn render_main_stage(
             }
         }
         ActiveView::Discover => {
+            let (page_label, albums_label, songs_label) = discover_labels(state.active_platform);
             gpu.draw_text(
-                "新發現與排行",
+                page_label,
                 RectF::new(stage.x + pad_x, y, content_w, 34.0),
                 24.0,
                 700,
@@ -156,7 +154,7 @@ pub(super) fn render_main_stage(
             let albums = state.top_albums.clone();
             if !albums.is_empty() {
                 gpu.draw_text(
-                    "熱門專輯",
+                    albums_label,
                     RectF::new(stage.x + pad_x, y, content_w, 26.0),
                     17.5,
                     700,
@@ -169,10 +167,10 @@ pub(super) fn render_main_stage(
                 y = render_card_grid(gpu, state, pal, "disc-al", &albums, stage.x + pad_x, y, content_w, stage, frame);
                 y += 22.0;
             }
-            let songs = state.top_songs.clone();
+            let songs = Arc::new(state.top_songs.clone());
             if !songs.is_empty() {
                 gpu.draw_text(
-                    "熱門單曲",
+                    songs_label,
                     RectF::new(stage.x + pad_x, y, content_w, 26.0),
                     17.5,
                     700,
@@ -186,15 +184,27 @@ pub(super) fn render_main_stage(
             }
         }
         ActiveView::Search => {
-            let heading = if state.search_term_shown.is_empty() {
-                "在左側搜尋欄輸入關鍵字後按 Enter".to_string()
+            let term = state.search_term_shown.as_str();
+            let no_results = state.search_songs.is_empty()
+                && state.search_artists.is_empty()
+                && state.search_albums.is_empty()
+                && state.search_playlists.is_empty();
+            let (heading, hint) = if term.is_empty() {
+                ("搜尋".to_string(), "在左上角輸入歌名、藝人或專輯，按 Enter 開始搜尋")
             } else {
-                format!("「{}」的搜尋結果", state.search_term_shown)
+                match state.search_status {
+                    SearchStatus::Loading => (format!("正在搜尋「{term}」…"), ""),
+                    SearchStatus::Failed => (format!("無法搜尋「{term}」"), "請檢查網路連線，稍後再試一次"),
+                    SearchStatus::Done if no_results => {
+                        (format!("找不到「{term}」"), "試試其他關鍵字，或縮短搜尋內容")
+                    }
+                    SearchStatus::Done => (format!("「{term}」的搜尋結果"), ""),
+                }
             };
             gpu.draw_text(
                 &heading,
                 RectF::new(stage.x + pad_x, y, content_w, 34.0),
-                22.0,
+                24.0,
                 700,
                 pal.text_primary,
                 false,
@@ -202,6 +212,22 @@ pub(super) fn render_main_stage(
                 false,
             );
             y += 46.0;
+            if !hint.is_empty() {
+                gpu.draw_text(
+                    hint,
+                    RectF::new(stage.x + pad_x, y - 6.0, content_w, 22.0),
+                    13.5,
+                    400,
+                    pal.text_secondary,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                );
+                y += 34.0;
+            }
+            if state.search_term_shown.is_empty() {
+                y = render_search_start(gpu, state, pal, stage.x + pad_x, y, content_w, stage, frame);
+            }
             let artists = state.search_artists.clone();
             if !artists.is_empty() {
                 gpu.draw_text(
@@ -218,7 +244,7 @@ pub(super) fn render_main_stage(
                 y = render_artist_cards(gpu, state, pal, &artists, stage.x + pad_x, y, content_w, stage, frame);
                 y += 20.0;
             }
-            let songs = state.search_songs.clone();
+            let songs = Arc::new(state.search_songs.clone());
             if !songs.is_empty() {
                 gpu.draw_text(
                     "歌曲",
@@ -248,36 +274,34 @@ pub(super) fn render_main_stage(
                 );
                 y += 34.0;
                 y = render_card_grid(gpu, state, pal, "srch-al", &albums, stage.x + pad_x, y, content_w, stage, frame);
+                y += 20.0;
+            }
+            let playlists = state.search_playlists.clone();
+            if !playlists.is_empty() {
+                gpu.draw_text(
+                    "播放列表",
+                    RectF::new(stage.x + pad_x, y, content_w, 26.0),
+                    17.5,
+                    700,
+                    pal.text_primary,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                );
+                y += 34.0;
+                y = render_card_grid(gpu, state, pal, "srch-pl", &playlists, stage.x + pad_x, y, content_w, stage, frame);
             }
         }
         ActiveView::Albums => {
-            gpu.draw_text(
-                "資料庫專輯",
-                RectF::new(stage.x + pad_x, y, content_w, 34.0),
-                24.0,
-                700,
-                pal.text_primary,
-                false,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                false,
-            );
-            y += 48.0;
-            let albums = state.lib_albums.clone();
+            let source = Arc::clone(&state.lib_albums);
+            let albums = state.album_view.get(&source, &state.library_filter, state.album_order);
+            y = render_library_header(gpu, state, pal, "專輯", "張", source.len(), albums.len(), stage.x + pad_x, y, content_w, stage, frame);
             y = render_card_grid(gpu, state, pal, "lib-al", &albums, stage.x + pad_x, y, content_w, stage, frame);
         }
         ActiveView::Songs => {
-            gpu.draw_text(
-                "資料庫歌曲",
-                RectF::new(stage.x + pad_x, y, content_w, 34.0),
-                24.0,
-                700,
-                pal.text_primary,
-                false,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                false,
-            );
-            y += 48.0;
-            let songs = state.lib_songs.clone();
+            let source = Arc::clone(&state.lib_songs);
+            let songs = state.song_view.get(&source, &state.library_filter, state.song_order);
+            y = render_library_header(gpu, state, pal, "歌曲", "首", source.len(), songs.len(), stage.x + pad_x, y, content_w, stage, frame);
             y = render_track_rows(gpu, state, pal, &songs, stage.x + pad_x, y, content_w, stage, frame);
         }
         ActiveView::Recent => {
@@ -292,7 +316,15 @@ pub(super) fn render_main_stage(
                 false,
             );
             y += 48.0;
-            let songs = state.recent_tracks.clone();
+            let songs = Arc::clone(&state.recent_tracks);
+            if songs.is_empty() {
+                let (heading, hint) = match state.library_status {
+                    LibraryStatus::Loading => ("正在載入…", ""),
+                    LibraryStatus::Failed => ("無法載入最近播放", "請檢查網路連線，再重新開啟 Nyx"),
+                    _ => ("還沒有最近播放的歌曲", "播放過的歌曲會出現在這裡"),
+                };
+                y = render_empty_note(gpu, pal, heading, hint, stage.x + pad_x, y, content_w);
+            }
             y = render_track_rows(gpu, state, pal, &songs, stage.x + pad_x, y, content_w, stage, frame);
         }
         ActiveView::Detail => {
@@ -430,7 +462,36 @@ pub(super) fn render_main_stage(
                     true,
                 );
 
-                if !detail.col_type.starts_with("library-") && !detail.id.is_empty() {
+                if let Some(card) = state.detail_playlist().cloned() {
+                    let btn_more = RectF::new(btn_shuf.right() + 12.0, y + 154.0, 38.0, 38.0);
+                    let hov = stage.contains(state.mouse_x, state.mouse_y)
+                        && btn_more.contains(state.mouse_x, state.mouse_y);
+                    gpu.fill_squircle(btn_more, 19.0, if hov { pal.card_hover } else { pal.card_bg });
+                    gpu.stroke_squircle(btn_more, 19.0, pal.border_bright, 1.0);
+                    gpu.set_brush(pal.text_primary);
+                    draw_icon(
+                        &gpu.dc,
+                        &gpu.d2d_factory,
+                        &gpu.round_stroke,
+                        Icon::More,
+                        btn_more.x + 19.0,
+                        btn_more.y + 19.0,
+                        16.0,
+                        &gpu.brush.clone().into(),
+                    );
+                    frame.push_hit(
+                        btn_more,
+                        UiAction::OpenPlaylistMenu(card, btn_more.x + 180.0, btn_more.bottom() + 6.0),
+                        true,
+                    );
+                }
+
+                let already_saved = state
+                    .playlists
+                    .iter()
+                    .chain(state.lib_albums.iter())
+                    .any(|c| c.id == detail.id);
+                if !detail.col_type.starts_with("library-") && !detail.id.is_empty() && !already_saved {
                     let btn_lib = RectF::new(btn_shuf.right() + 12.0, y + 154.0, 118.0, 38.0);
                     let lib_hov = stage.contains(state.mouse_x, state.mouse_y)
                         && btn_lib.contains(state.mouse_x, state.mouse_y);
@@ -471,17 +532,12 @@ pub(super) fn render_main_stage(
 
                 y += 238.0;
                 if detail.tracks.is_empty() {
-                    gpu.draw_text(
-                        "正在載入曲目列表…",
-                        RectF::new(stage.x + pad_x, y, content_w, 28.0),
-                        14.0,
-                        400,
-                        pal.text_muted,
-                        false,
-                        DWRITE_TEXT_ALIGNMENT_LEADING,
-                        false,
-                    );
-                    y += 36.0;
+                    let note = if state.loading_text.is_some() {
+                        "正在載入曲目列表…"
+                    } else {
+                        "這裡還沒有歌曲"
+                    };
+                    y = render_empty_note(gpu, pal, note, "", stage.x + pad_x, y, content_w);
                 } else {
                     y = render_track_rows(
                         gpu,
@@ -586,7 +642,7 @@ pub(super) fn render_main_stage(
                     frame.push_hit(
                         btn_play,
                         UiAction::PlayTrack {
-                            tracks: artist.top_songs.clone(),
+                            tracks: Arc::new(artist.top_songs.clone()),
                             idx: 0,
                             shuffle: false,
                         },
@@ -621,7 +677,7 @@ pub(super) fn render_main_stage(
                     frame.push_hit(
                         btn_shuf,
                         UiAction::PlayTrack {
-                            tracks: artist.top_songs.clone(),
+                            tracks: Arc::new(artist.top_songs.clone()),
                             idx: 0,
                             shuffle: true,
                         },
@@ -692,7 +748,7 @@ pub(super) fn render_main_stage(
                             gpu,
                             state,
                             pal,
-                            &artist.top_songs,
+                            &Arc::new(artist.top_songs.clone()),
                             stage.x + pad_x,
                             y,
                             content_w,
@@ -762,6 +818,381 @@ pub(super) fn render_main_stage(
 
     let content_total_h = (y + state.page_scroll.pos) - stage.y + 118.0;
     state.page_scroll_max = (content_total_h - stage.h).max(0.0);
+}
+
+/// Search page before anything was searched: recent searches, then albums to browse.
+#[allow(clippy::too_many_arguments)]
+fn render_search_start(
+    gpu: &mut GpuEngine,
+    state: &mut AppState,
+    pal: Palette,
+    x0: f32,
+    mut y: f32,
+    avail_w: f32,
+    clip_stage: RectF,
+    frame: &mut UiFrame,
+) -> f32 {
+    let mx = state.mouse_x;
+    let my = state.mouse_y;
+    let in_stage = clip_stage.contains(mx, my);
+
+    let recent = state.settings.recent_searches.clone();
+    if !recent.is_empty() {
+        let title_w = gpu.measure_text("最近搜尋", 17.5, 700);
+        gpu.draw_text(
+            "最近搜尋",
+            RectF::new(x0, y, title_w, 26.0),
+            17.5,
+            700,
+            pal.text_primary,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        let clear_r = RectF::new(x0 + title_w + 8.0, y + 1.0, 44.0, 24.0);
+        let clear_hov = in_stage && clear_r.contains(mx, my);
+        if clear_hov {
+            gpu.fill_squircle(clear_r, 8.0, pal.hover_wash);
+        }
+        gpu.draw_text(
+            "清除",
+            clear_r,
+            12.0,
+            500,
+            if clear_hov { pal.text_primary } else { pal.text_muted },
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(clear_r, UiAction::ClearRecentSearches, true);
+        y += 36.0;
+
+        let chip_h = 32.0;
+        let mut x = x0;
+        for term in recent {
+            let chip_w = (gpu.measure_text(&term, 13.0, 500) + 28.0).min(avail_w.min(280.0));
+            if x > x0 && x + chip_w > x0 + avail_w {
+                x = x0;
+                y += chip_h + 8.0;
+            }
+            let chip = RectF::new(x, y, chip_w, chip_h);
+            let hov = in_stage && chip.contains(mx, my);
+            gpu.fill_squircle(chip, 16.0, if hov { pal.card_hover } else { pal.card_bg });
+            gpu.stroke_squircle(
+                chip,
+                16.0,
+                if hov { pal.border_bright } else { pal.border_subtle },
+                1.0,
+            );
+            gpu.draw_text(
+                &term,
+                RectF::new(chip.x + 14.0, chip.y, chip.w - 28.0, chip.h),
+                13.0,
+                500,
+                pal.text_primary,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            );
+            frame.push_hit(chip, UiAction::SearchFor(term), true);
+            x += chip_w + 8.0;
+        }
+        y += chip_h + 26.0;
+    }
+
+    let albums = state.top_albums.clone();
+    if !albums.is_empty() {
+        gpu.draw_text(
+            discover_labels(state.active_platform).1,
+            RectF::new(x0, y, avail_w, 26.0),
+            17.5,
+            700,
+            pal.text_primary,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        y += 34.0;
+        y = render_card_grid(gpu, state, pal, "srch-top", &albums, x0, y, avail_w, clip_stage, frame);
+    }
+    y
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_empty_note(
+    gpu: &mut GpuEngine,
+    pal: Palette,
+    heading: &str,
+    hint: &str,
+    x0: f32,
+    mut y: f32,
+    avail_w: f32,
+) -> f32 {
+    gpu.draw_text(
+        heading,
+        RectF::new(x0, y, avail_w, 26.0),
+        15.0,
+        600,
+        pal.text_secondary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    y += 28.0;
+    if !hint.is_empty() {
+        gpu.draw_text(
+            hint,
+            RectF::new(x0, y, avail_w, 22.0),
+            13.0,
+            400,
+            pal.text_muted,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        y += 26.0;
+    }
+    y
+}
+
+/// Title, item count, sort choices and filter box of a library page.
+#[allow(clippy::too_many_arguments)]
+fn render_library_header(
+    gpu: &mut GpuEngine,
+    state: &AppState,
+    pal: Palette,
+    noun: &str,
+    counter: &str,
+    total: usize,
+    shown: usize,
+    x0: f32,
+    mut y: f32,
+    avail_w: f32,
+    clip_stage: RectF,
+    frame: &mut UiFrame,
+) -> f32 {
+    let (mx, my) = (state.mouse_x, state.mouse_y);
+    let in_stage = clip_stage.contains(mx, my);
+    let title = format!("資料庫{noun}");
+    let title_w = gpu.measure_text(&title, 24.0, 700);
+    gpu.draw_text(
+        &title,
+        RectF::new(x0, y, avail_w, 34.0),
+        24.0,
+        700,
+        pal.text_primary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    let filter = state.library_filter.trim();
+    if total > 0 {
+        let mut count = if filter.is_empty() {
+            format!("{total} {counter}")
+        } else {
+            format!("{shown} / {total} {counter}")
+        };
+        if state.library_status == LibraryStatus::Partial {
+            count.push_str("，繼續載入中…");
+        }
+        gpu.draw_text(
+            &count,
+            RectF::new(x0 + title_w + 12.0, y + 4.0, (avail_w - title_w - 12.0).max(0.0), 30.0),
+            13.0,
+            500,
+            pal.text_muted,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+    }
+    y += 46.0;
+
+    if total == 0 {
+        let (heading, hint) = match state.library_status {
+            LibraryStatus::Loading | LibraryStatus::Partial => (format!("正在載入{noun}…"), ""),
+            LibraryStatus::Failed => {
+                (format!("無法載入{noun}"), "請檢查網路連線，再重新開啟 Nyx")
+            }
+            LibraryStatus::Ready => (
+                format!("資料庫裡還沒有{noun}"),
+                "在歌曲選單或專輯頁面按「加入資料庫」，就會出現在這裡",
+            ),
+        };
+        return render_empty_note(gpu, pal, &heading, hint, x0, y, avail_w);
+    }
+
+    let is_albums = state.active_view == ActiveView::Albums;
+    let order = if is_albums { state.album_order } else { state.song_order };
+    let choices: &[(LibrarySort, &str)] = if is_albums {
+        &[
+            (LibrarySort::Service, "預設"),
+            (LibrarySort::Title, "名稱"),
+            (LibrarySort::Artist, "藝人"),
+        ]
+    } else {
+        &[
+            (LibrarySort::Service, "預設"),
+            (LibrarySort::Title, "歌名"),
+            (LibrarySort::Artist, "藝人"),
+            (LibrarySort::Album, "專輯"),
+            (LibrarySort::Duration, "時長"),
+        ]
+    };
+    const BAR_H: f32 = 32.0;
+    let mut x = x0;
+    for &(key, label) in choices {
+        let active = order.key == key;
+        let text = match (active, order.descending) {
+            (true, false) => format!("{label} ↑"),
+            (true, true) => format!("{label} ↓"),
+            _ => label.to_string(),
+        };
+        // Sized for the arrow so the row does not shift when the choice changes.
+        let chip_w = gpu.measure_text(&format!("{label} ↓"), 12.5, 600) + 24.0;
+        let chip = RectF::new(x, y, chip_w, BAR_H);
+        let hov = in_stage && chip.contains(mx, my);
+        if active {
+            gpu.fill_squircle(chip, 10.0, pal.accent_soft);
+        } else if hov {
+            gpu.fill_squircle(chip, 10.0, pal.hover_wash);
+        }
+        gpu.draw_text(
+            &text,
+            chip,
+            12.5,
+            if active { 600 } else { 500 },
+            if active {
+                pal.accent_ink
+            } else if hov {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            },
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(chip, UiAction::SetLibraryOrder(order.choose(key)), true);
+        x += chip_w + 4.0;
+    }
+
+    let box_w = (avail_w - (x - x0) - 12.0).clamp(120.0, 240.0);
+    let box_r = RectF::new(x0 + avail_w - box_w, y, box_w, BAR_H);
+    let focused = state.focused_input == InputField::LibraryFilter;
+    gpu.fill_squircle(box_r, 10.0, pal.input_bg);
+    gpu.stroke_squircle(
+        box_r,
+        10.0,
+        if focused { pal.accent_ink } else { pal.border_subtle },
+        if focused { 1.4 } else { 1.0 },
+    );
+    gpu.set_brush(pal.text_muted);
+    draw_icon(
+        &gpu.dc,
+        &gpu.d2d_factory,
+        &gpu.round_stroke,
+        Icon::Search,
+        box_r.x + 16.0,
+        box_r.y + BAR_H * 0.5,
+        13.0,
+        &gpu.brush.clone().into(),
+    );
+    let text_r = RectF::new(box_r.x + 30.0, box_r.y, box_r.w - 58.0, box_r.h);
+    let value = &state.library_filter;
+    let value_len = value.encode_utf16().count();
+    let sel_id = fnv1a64("input:library_filter", 1, 0);
+    let selection = if value.is_empty() {
+        None
+    } else if focused && state.input_all_selected {
+        Some((0, value_len))
+    } else {
+        state
+            .text_selection
+            .as_ref()
+            .filter(|s| s.id == sel_id && s.anchor != s.caret)
+            .map(|s| (s.anchor, s.caret))
+    };
+    if let Some((from, to)) = selection {
+        let mut hl = pal.accent_solid;
+        hl.a = if pal.is_light { 0.30 } else { 0.44 };
+        gpu.draw_text_selection_highlight(
+            value,
+            text_r,
+            12.5,
+            400,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            from,
+            to,
+            hl,
+        );
+    }
+    let placeholder = format!("篩選{noun}…");
+    let shown_text = match (value.is_empty(), focused) {
+        (true, true) => "",
+        (true, false) => placeholder.as_str(),
+        (false, _) => value.as_str(),
+    };
+    gpu.draw_text(
+        shown_text,
+        text_r,
+        12.5,
+        400,
+        if value.is_empty() { pal.text_muted } else { pal.text_primary },
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        false,
+    );
+    if focused && !state.input_all_selected {
+        gpu.draw_text_caret(
+            value,
+            text_r,
+            12.5,
+            400,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            value_len,
+            pal.accent_ink,
+        );
+    }
+    frame.push_hit(box_r, UiAction::FocusInput(InputField::LibraryFilter), true);
+    frame.push_selectable(
+        sel_id,
+        text_r,
+        value,
+        12.5,
+        400,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        true,
+    );
+    if !value.is_empty() {
+        let clear_r = RectF::new(box_r.right() - 27.0, box_r.y + 5.0, 22.0, 22.0);
+        let hov = in_stage && clear_r.contains(mx, my);
+        if hov {
+            gpu.fill_squircle(clear_r, 11.0, pal.hover_wash);
+        }
+        gpu.set_brush(if hov { pal.text_primary } else { pal.text_muted });
+        draw_icon(
+            &gpu.dc,
+            &gpu.d2d_factory,
+            &gpu.round_stroke,
+            Icon::WinClose,
+            clear_r.x + 11.0,
+            clear_r.y + 11.0,
+            9.0,
+            &gpu.brush.clone().into(),
+        );
+        frame.push_hit(clear_r, UiAction::ClearLibraryFilter, true);
+    }
+    y += BAR_H + 18.0;
+
+    if shown == 0 {
+        let heading = format!("找不到符合「{filter}」的{noun}");
+        y = render_empty_note(gpu, pal, &heading, "", x0, y, avail_w);
+    }
+    y
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1004,7 +1435,7 @@ fn render_track_rows(
     gpu: &mut GpuEngine,
     state: &mut AppState,
     pal: Palette,
-    tracks: &[AgentTrack],
+    tracks: &Arc<Vec<AgentTrack>>,
     x0: f32,
     y0: f32,
     w: f32,
@@ -1022,6 +1453,12 @@ fn render_track_rows(
         .as_ref()
         .map(|t| t.effective_id().to_string())
         .unwrap_or_default();
+    let origin = match state.detail_playlist() {
+        Some(card) if card.can_edit && state.active_view == ActiveView::Detail => {
+            TrackOrigin::Playlist(card.clone())
+        }
+        _ => TrackOrigin::None,
+    };
 
     for (idx, tr) in tracks.iter().enumerate() {
         let ry = y0 + (idx as f32) * pitch;
@@ -1137,13 +1574,13 @@ fn render_track_rows(
         frame.push_hit(
             rr,
             UiAction::PlayTrack {
-                tracks: tracks.to_vec(),
+                tracks: Arc::clone(tracks),
                 idx,
                 shuffle: false,
             },
             true,
         );
-        frame.push_context_track(rr, tr.clone());
+        frame.push_context(rr, ContextTarget::Track(tr.clone(), origin.clone()));
         if !tr.artist.trim().is_empty() {
             frame.push_hit(
                 artist_r,
@@ -1201,7 +1638,7 @@ fn render_track_rows(
             );
             frame.push_hit(
                 more_r,
-                UiAction::OpenTrackMenu(tr.clone(), more_r.right(), more_r.bottom() + 4.0),
+                UiAction::OpenTrackMenu(tr.clone(), more_r.right(), more_r.bottom() + 4.0, origin.clone()),
                 true,
             );
         }
@@ -1237,7 +1674,7 @@ fn render_apple_login_stage(
     let mut y = card.y + 26.0;
 
     // Apple Red badge pill
-    let badge = RectF::new(px, y, 226.0, 24.0);
+    let badge = RectF::new(px, y, gpu.measure_text("Apple Music", 11.0, 600) + 34.0, 24.0);
     gpu.fill_squircle(
         badge,
         12.0,
@@ -1249,7 +1686,7 @@ fn render_apple_login_stage(
         color_rgba(APPLE_RED, pal.alpha),
     );
     gpu.draw_text(
-        "Apple Music · 按需登入（0 常駐）",
+        "Apple Music",
         RectF::new(badge.x + 22.0, badge.y, badge.w - 28.0, badge.h),
         11.0,
         600,
@@ -1273,7 +1710,7 @@ fn render_apple_login_stage(
     );
     y += 36.0;
     gpu.draw_text(
-        "點擊下方按鈕開啟一次性官方登入視窗；登入完成後 Nyx 會自動擷取憑證、偵測地區並立即銷毀視窗，平時維持 0 WebView2 與原生無損播放。",
+        "會開啟 Apple Music 官方的登入視窗，登入完成後視窗會自動關閉。",
         RectF::new(px, y, pw, 44.0),
         12.5,
         400,
@@ -1319,7 +1756,7 @@ fn render_apple_login_stage(
         if state.apple_manual_token_open {
             "▾ 進階：手動貼上 media-user-token"
         } else {
-            "▸ 進階：手動貼上 media-user-token（免 WebView2 備用）"
+            "▸ 進階：手動貼上 media-user-token"
         },
         tog_r,
         12.0,
@@ -1441,7 +1878,7 @@ fn render_spotify_login_stage(
     let mut y = card.y + 26.0;
 
     // Emerald badge pill
-    let badge = RectF::new(px, y, 224.0, 24.0);
+    let badge = RectF::new(px, y, gpu.measure_text("Spotify", 11.0, 600) + 34.0, 24.0);
     gpu.fill_squircle(
         badge,
         12.0,
@@ -1453,7 +1890,7 @@ fn render_spotify_login_stage(
         color_rgba(SPOTIFY_GREEN, pal.alpha),
     );
     gpu.draw_text(
-        "Spotify 原生引擎 · librespot 320k",
+        "Spotify",
         RectF::new(badge.x + 22.0, badge.y, badge.w - 28.0, badge.h),
         11.0,
         600,
@@ -1477,7 +1914,7 @@ fn render_spotify_login_stage(
     );
     y += 34.0;
     gpu.draw_text(
-        "免開發者設定、免 Client ID，一鍵透過瀏覽器完成一次性授權，即可與 Apple Music 0ms 雙平台切換並直接在 Nyx 內建播放 320kbps 音訊。",
+        "會開啟瀏覽器讓你授權，完成後就能在 Nyx 直接播放 Spotify。",
         RectF::new(px, y, pw, 42.0),
         12.5,
         400,
@@ -1505,7 +1942,7 @@ fn render_spotify_login_stage(
     gpu.fill_squircle(cta_r, 12.0, cta_bg);
     let cta_lbl = match state.sp_engine_status {
         EmbeddedPlayerStatus::Authorizing => "等待瀏覽器完成 Spotify 授權…",
-        EmbeddedPlayerStatus::Connecting => "正在連線至 Spotify 串流伺服器…",
+        EmbeddedPlayerStatus::Connecting => "正在連線到 Spotify…",
         _ => "透過瀏覽器登入 Spotify",
     };
     gpu.draw_text(
@@ -1522,7 +1959,7 @@ fn render_spotify_login_stage(
     y += 54.0;
 
     gpu.draw_text(
-        "支援 Spotify Premium 會員；憑證安全保存於本機，之後啟動將自動靜默連線。",
+        "需要 Spotify Premium。登入資訊保存在這台電腦，下次會自動連線。",
         RectF::new(px, y, pw, 20.0),
         11.0,
         400,

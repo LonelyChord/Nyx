@@ -22,7 +22,37 @@ pub fn handle_action(
     }
     match action {
         UiAction::None | UiAction::Occlude => {}
-        UiAction::Nav(v) => state.navigate_to(v),
+        UiAction::Nav(v) => {
+            // Pressing 搜尋 again while its results are showing starts a new search.
+            if v == ActiveView::Search
+                && state.active_view == ActiveView::Search
+                && !state.immersive_open
+                && !state.search_term_shown.is_empty()
+            {
+                state.reset_search();
+            }
+            if v != state.active_view {
+                state.library_filter.clear();
+            }
+            state.navigate_to(v);
+            // An empty search page is only useful with the search box ready for typing.
+            if v == ActiveView::Search && state.search_term_shown.is_empty() {
+                state.focused_input = InputField::Search;
+            }
+        }
+        UiAction::SearchFor(term) => {
+            state.search_query = term;
+            state.run_search();
+        }
+        UiAction::ClearRecentSearches => {
+            state.settings.recent_searches.clear();
+            state.save_settings();
+        }
+        UiAction::SetLibraryOrder(order) => match state.active_view {
+            ActiveView::Albums => state.album_order = order,
+            _ => state.song_order = order,
+        },
+        UiAction::ClearLibraryFilter => state.library_filter.clear(),
         UiAction::Back => state.navigate_back(),
         UiAction::FocusInput(f) => {
             if state.focused_input != f {
@@ -35,7 +65,10 @@ pub fn handle_action(
             state.track_menu = None;
             state.open_artist(name, id);
         }
-        UiAction::PlayCollection(ct, id) => state.play_collection_now(ct, id),
+        UiAction::PlayCollection(ct, id) => {
+            state.playlist_menu = None;
+            state.play_collection_now(ct, id);
+        }
         UiAction::PlayTrack {
             tracks,
             idx,
@@ -74,7 +107,17 @@ pub fn handle_action(
             state.track_menu = None;
             state.toggle_love_track(track);
         }
-        UiAction::OpenTrackMenu(track, x, y) => state.open_track_menu(track, x, y),
+        UiAction::OpenTrackMenu(track, x, y, origin) => state.open_track_menu(track, x, y, origin),
+        UiAction::OpenPlaylistMenu(card, x, y) => state.open_playlist_menu(card, x, y),
+        UiAction::ClosePlaylistMenu => state.playlist_menu = None,
+        UiAction::EditQueue(edit) => state.edit_queue(edit),
+        UiAction::StartQueueDrag(row) => {
+            state.begin_queue_drag(row, mouse_y);
+            unsafe {
+                SetCapture(hwnd);
+            }
+        }
+        UiAction::RemoveFromPlaylist(card, track) => state.remove_track_from_playlist(card, track),
         UiAction::CloseTrackMenu => state.track_menu = None,
         UiAction::ToggleMenuPlaylists => {
             if let Some(ref mut m) = state.track_menu {
@@ -86,14 +129,9 @@ pub fn handle_action(
             playlist_name,
             track,
         } => state.add_track_to_playlist(playlist_id, playlist_name, track),
-        UiAction::OpenCreatePlaylistModal(pending) => state.open_create_playlist_modal(pending),
-        UiAction::CloseCreatePlaylistModal => {
-            state.create_playlist_modal = None;
-            if state.focused_input == InputField::NewPlaylistName {
-                state.focused_input = InputField::None;
-            }
-        }
-        UiAction::SubmitCreatePlaylist => state.submit_create_playlist(),
+        UiAction::OpenPlaylistModal(kind) => state.open_playlist_modal(kind),
+        UiAction::ClosePlaylistModal => state.close_playlist_modal(),
+        UiAction::SubmitPlaylistModal => state.submit_playlist_modal(),
         UiAction::AddToLibrary {
             col_type,
             id,

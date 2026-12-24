@@ -313,6 +313,7 @@ impl WindowCtx {
             InputField::DisplayName => Some(&self.state.display_name_input),
             InputField::AvatarUrl => Some(&self.state.avatar_url_input),
             InputField::NewPlaylistName => Some(&self.state.new_playlist_input),
+            InputField::LibraryFilter => Some(&self.state.library_filter),
             InputField::SpotifyClientId => Some(&self.state.spotify_client_id_input),
             InputField::AppleToken => Some(&self.state.apple_token_input),
         }
@@ -348,6 +349,7 @@ impl WindowCtx {
             InputField::DisplayName => Some(&mut self.state.display_name_input),
             InputField::AvatarUrl => Some(&mut self.state.avatar_url_input),
             InputField::NewPlaylistName => Some(&mut self.state.new_playlist_input),
+            InputField::LibraryFilter => Some(&mut self.state.library_filter),
             InputField::SpotifyClientId => Some(&mut self.state.spotify_client_id_input),
             InputField::AppleToken => Some(&mut self.state.apple_token_input),
         }
@@ -746,17 +748,16 @@ unsafe extern "system" fn wnd_proc(
         WM_XBUTTONDOWN => {
             let xbtn = ((wparam.0 >> 16) & 0xffff) as u16;
             if xbtn == 1 {
-                if ctx.state.create_playlist_modal.is_some() {
-                    ctx.state.create_playlist_modal = None;
-                    if ctx.state.focused_input == InputField::NewPlaylistName {
-                        ctx.state.focused_input = InputField::None;
-                    }
+                if ctx.state.playlist_modal.is_some() {
+                    ctx.state.close_playlist_modal();
                 } else if ctx.state.spotify_device_menu_open {
                     ctx.state.spotify_device_menu_open = false;
                 } else if ctx.state.lyrics_source_menu.is_some() {
                     ctx.state.lyrics_source_menu = None;
                 } else if ctx.state.track_menu.is_some() {
                     ctx.state.track_menu = None;
+                } else if ctx.state.playlist_menu.is_some() {
+                    ctx.state.playlist_menu = None;
                 } else if ctx.state.cinema_mode {
                     ctx.state.set_cinema(false);
                 } else if ctx.state.immersive_open {
@@ -776,10 +777,17 @@ unsafe extern "system" fn wnd_proc(
             let y = signed_y(lparam) as f32 / ctx.dpr;
             ctx.state.mouse_x = x;
             ctx.state.mouse_y = y;
-            if let Some(tr) = ctx.last_frame.hit_context_track(x, y) {
-                ctx.state.open_track_menu(tr, x + 210.0, y + 4.0);
-            } else {
-                ctx.state.track_menu = None;
+            match ctx.last_frame.hit_context(x, y) {
+                Some(ui::ContextTarget::Track(tr, origin)) => {
+                    ctx.state.open_track_menu(tr, x + 210.0, y + 4.0, origin)
+                }
+                Some(ui::ContextTarget::Playlist(card)) => {
+                    ctx.state.open_playlist_menu(card, x + 190.0, y + 4.0)
+                }
+                None => {
+                    ctx.state.track_menu = None;
+                    ctx.state.playlist_menu = None;
+                }
             }
             ctx.dirty = true;
             LRESULT(0)
@@ -1059,22 +1067,27 @@ unsafe extern "system" fn wnd_proc(
             if vk == VK_ESCAPE.0 {
                 ctx.state.text_selection = None;
                 ctx.state.input_all_selected = false;
-                if ctx.state.create_playlist_modal.is_some() {
-                    ctx.state.create_playlist_modal = None;
-                    if ctx.state.focused_input == InputField::NewPlaylistName {
-                        ctx.state.focused_input = InputField::None;
-                    }
+                if ctx.state.queue_drag.is_some() {
+                    ctx.state.cancel_queue_drag();
+                    let _ = ReleaseCapture();
+                } else if ctx.state.playlist_modal.is_some() {
+                    ctx.state.close_playlist_modal();
                 } else if ctx.state.spotify_device_menu_open {
                     ctx.state.spotify_device_menu_open = false;
                 } else if ctx.state.lyrics_source_menu.is_some() {
                     ctx.state.lyrics_source_menu = None;
                 } else if ctx.state.track_menu.is_some() {
                     ctx.state.track_menu = None;
+                } else if ctx.state.playlist_menu.is_some() {
+                    ctx.state.playlist_menu = None;
                 } else if ctx.state.cinema_mode {
                     ctx.state.set_cinema(false);
                 } else if ctx.state.immersive_open {
                     ctx.state.set_immersive(false);
                 } else {
+                    if ctx.state.focused_input == InputField::LibraryFilter {
+                        ctx.state.library_filter.clear();
+                    }
                     ctx.state.focused_input = InputField::None;
                 }
                 ctx.dirty = true;
@@ -1125,7 +1138,8 @@ unsafe extern "system" fn wnd_proc(
                         InputField::DisplayName | InputField::AvatarUrl => {
                             ui::handle_action(&mut ctx.state, UiAction::ApplyProfile, 0.0, 0.0, hwnd);
                         }
-                        InputField::NewPlaylistName => ctx.state.submit_create_playlist(),
+                        InputField::NewPlaylistName => ctx.state.submit_playlist_modal(),
+                        InputField::LibraryFilter => ctx.state.focused_input = InputField::None,
                         InputField::SpotifyClientId => ctx.state.start_soloist(),
                         InputField::AppleToken => ctx.state.submit_apple_manual_token(),
                         InputField::None => {}

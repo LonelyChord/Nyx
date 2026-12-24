@@ -106,11 +106,20 @@ impl AppState {
                     };
                     let rgba = img.to_rgba8();
                     let (w, h) = rgba.dimensions();
+                    let mut mips = Vec::new();
+                    let (mut mw, mut mh) = (w / 2, h / 2);
+                    while mw.min(mh) >= 32 {
+                        let small = image::imageops::thumbnail(&rgba, mw, mh);
+                        mips.push((mw, mh, small.into_raw()));
+                        mw /= 2;
+                        mh /= 2;
+                    }
                     Some(DecodedArt {
                         url: key_c,
                         width: w,
                         height: h,
                         rgba: rgba.into_raw(),
+                        mips,
                     })
                 })
                 .await
@@ -287,6 +296,10 @@ impl AppState {
             active = true;
         }
 
+        if self.step_queue_drag(dt) {
+            active = true;
+        }
+
         // Tactile Play/Pause press spring
         self.play_press_spring
             .set_target(if self.play_pressed { 0.92 } else { 1.0 });
@@ -348,7 +361,12 @@ impl AppState {
                 active = true;
             }
         }
-        if let Some(ref m) = self.create_playlist_modal {
+        if let Some(ref m) = self.playlist_menu {
+            if now.duration_since(m.opened_at).as_secs_f32() < 0.24 {
+                active = true;
+            }
+        }
+        if let Some(ref m) = self.playlist_modal {
             if now.duration_since(m.opened_at).as_secs_f32() < 0.24 {
                 active = true;
             }
@@ -389,6 +407,7 @@ impl AppState {
                 InputField::DisplayName => self.display_name_input.as_str(),
                 InputField::AvatarUrl => self.avatar_url_input.as_str(),
                 InputField::NewPlaylistName => self.new_playlist_input.as_str(),
+                InputField::LibraryFilter => self.library_filter.as_str(),
                 InputField::SpotifyClientId => self.spotify_client_id_input.as_str(),
                 InputField::AppleToken => self.apple_token_input.as_str(),
                 InputField::None => "",
@@ -643,7 +662,7 @@ impl AppState {
             DragTarget::DockVol => self.rect_dock_vol,
             DragTarget::CinemaSeek => self.rect_cin_seek,
             DragTarget::CinemaVol => self.rect_cin_vol,
-            DragTarget::LyricsScroll | DragTarget::None => None,
+            DragTarget::LyricsScroll | DragTarget::QueueRow | DragTarget::None => None,
         };
         let Some(r) = rect else { return; };
         if r.w <= 1.0 {
@@ -666,7 +685,118 @@ impl AppState {
                     self.send_control("volume", Some(frac));
                 }
             }
-            DragTarget::LyricsScroll | DragTarget::None => {}
+            DragTarget::LyricsScroll | DragTarget::QueueRow | DragTarget::None => {}
+        }
+    }
+
+    // ---- Queue reordering ----
+
+    pub fn begin_queue_drag(&mut self, row: usize, mouse_y: f32) {
+        let (Some(area), Some(item)) = (self.rect_queue_area, self.snap.queue.get(row)) else {
+            return;
+        };
+        let row_y = area.y + QUEUE_TOP + row as f32 * QUEUE_PITCH - self.queue_scroll.pos;
+        self.queue_settle = None;
+        self.queue_drag = Some(QueueDrag {
+            from: row,
+            to: row,
+            id: item.track.effective_id().to_string(),
+            grab_dy: mouse_y - row_y,
+            shifts: vec![0.0; self.snap.queue.len()],
+        });
+        self.drag_target = DragTarget::QueueRow;
+    }
+
+    pub fn cancel_queue_drag(&mut self) {
+        self.queue_drag = None;
+        if self.drag_target == DragTarget::QueueRow {
+            self.drag_target = DragTarget::None;
+        }
+    }
+
+    /// Top of the dragged row, kept within the upcoming songs.
+    pub fn dragged_row_y(&self) -> Option<f32> {
+        let (d, area) = (self.queue_drag.as_ref()?, self.rect_queue_area?);
+        let first = self.first_upcoming_row() as f32;
+        let last = self.snap.queue.len().saturating_sub(1) as f32;
+        let top = area.y + QUEUE_TOP - self.queue_scroll.pos;
+        let y = self.mouse_y - d.grab_dy;
+        Some(y.min(top + last * QUEUE_PITCH).max(top + first * QUEUE_PITCH))
+    }
+
+    pub fn first_upcoming_row(&self) -> usize {
+        self.snap.queue.iter().position(|q| q.is_current).map_or(0, |i| i + 1)
+    }
+
+    /// Follows the pointer, scrolls near the edges and eases the other rows aside.
+    fn step_queue_drag(&mut self, dt: f32) -> bool {
+        let ease = 1.0 - (-24.0 * dt).exp();
+        if let Some((_, ref mut offset)) = self.queue_settle {
+            *offset -= *offset * ease;
+            if offset.abs() < 0.4 {
+                self.queue_settle = None;
+            }
+        }
+        let first = self.first_upcoming_row();
+        let count = self.snap.queue.len();
+        let Some(ref mut d) = self.queue_drag else {
+            return self.queue_settle.is_some();
+        };
+        // The queue may have moved on under the pointer.
+        let row = (first..count)
+            .filter(|&i| self.snap.queue[i].track.effective_id() == d.id)
+            .min_by_key(|&i| i.abs_diff(d.from));
+        let (Some(row), Some(area)) = (row, self.rect_queue_area) else {
+            self.cancel_queue_drag();
+            return true;
+        };
+        if d.shifts.len() != count || d.from != row {
+            d.from = row;
+            d.shifts = vec![0.0; count];
+        }
+
+        const EDGE: f32 = 44.0;
+        let over_top = (area.y + EDGE - self.mouse_y).max(0.0);
+        let over_bottom = (self.mouse_y - (area.bottom() - EDGE)).max(0.0);
+        let speed = ((over_bottom - over_top) / EDGE).clamp(-1.6, 1.6) * 520.0;
+        if speed != 0.0 {
+            let next = (self.queue_scroll.pos + speed * dt).clamp(0.0, self.queue_scroll_max);
+            self.queue_scroll.snap(next);
+        }
+
+        let y = self.mouse_y - d.grab_dy;
+        let top = area.y + QUEUE_TOP - self.queue_scroll.pos;
+        d.to = (((y - top) / QUEUE_PITCH).round().max(0.0) as usize).clamp(first, count - 1);
+        for (i, shift) in d.shifts.iter_mut().enumerate() {
+            let target = if i > d.from && i <= d.to {
+                -QUEUE_PITCH
+            } else if i < d.from && i >= d.to {
+                QUEUE_PITCH
+            } else {
+                0.0
+            };
+            *shift += (target - *shift) * ease;
+        }
+        true
+    }
+
+    fn drop_queue_row(&mut self) {
+        let y = self.dragged_row_y();
+        let (Some(d), Some(area), Some(y)) = (self.queue_drag.take(), self.rect_queue_area, y) else {
+            return;
+        };
+        let Some(item) = self.snap.queue.get(d.from) else {
+            return;
+        };
+        let slot_y = area.y + QUEUE_TOP + d.to as f32 * QUEUE_PITCH - self.queue_scroll.pos;
+        self.queue_settle = Some((d.to, y - slot_y));
+        if d.to != d.from {
+            let from = item.queue_index;
+            self.edit_queue(QueueEdit::Move {
+                from,
+                to: (from + d.to).saturating_sub(d.from),
+                id: d.id,
+            });
         }
     }
 
@@ -694,6 +824,7 @@ impl AppState {
             DragTarget::LyricsScroll => {
                 self.manual_lyrics_scroll_until = Some(Instant::now() + Duration::from_secs(4));
             }
+            DragTarget::QueueRow => self.drop_queue_row(),
             DragTarget::None => {}
         }
     }

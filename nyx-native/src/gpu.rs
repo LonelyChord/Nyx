@@ -57,7 +57,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
+    DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -266,7 +267,8 @@ pub struct GpuEngine {
 
     // Caches
     pub art_bitmaps: HashMap<String, ID2D1Bitmap1>,
-    pub art_brushes: HashMap<String, ID2D1BitmapBrush1>,
+    /// Cover brushes per URL, largest first, each half the size of the previous one.
+    pub art_brushes: HashMap<String, Vec<(ID2D1Bitmap1, ID2D1BitmapBrush1)>>,
     pub art_srvs: HashMap<String, ID3D11ShaderResourceView>,
     art_lru: HashMap<String, u64>,
     art_clock: u64,
@@ -1079,7 +1081,14 @@ impl GpuEngine {
 
     /// Uploads a decoded RGBA8 image (converted to premultiplied BGRA8) to BOTH Direct2D and D3D11 SRV.
     /// Uses LRU eviction and returns evicted keys so the caller can drop them from `art_decode_requested`.
-    pub fn upload_art_rgba(&mut self, key: String, w: u32, h: u32, rgba: &[u8]) -> Vec<String> {
+    pub fn upload_art_rgba(
+        &mut self,
+        key: String,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        mips: &[(u32, u32, Vec<u8>)],
+    ) -> Vec<String> {
         const MAX_GPU_ART: usize = 260;
         const EVICT_GPU_ART_BATCH: usize = 48;
 
@@ -1098,41 +1107,22 @@ impl GpuEngine {
         }
         self.art_clock = self.art_clock.wrapping_add(1);
         self.art_lru.insert(key.clone(), self.art_clock);
-        let mut bgra = vec![0u8; (w * h * 4) as usize];
-        for (src, dst) in rgba.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
-            let a = src[3] as u32;
-            dst[0] = ((src[2] as u32 * a) / 255) as u8;
-            dst[1] = ((src[1] as u32 * a) / 255) as u8;
-            dst[2] = ((src[0] as u32 * a) / 255) as u8;
-            dst[3] = src[3];
-        }
-
-        let props = D2D1_BITMAP_PROPERTIES1 {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            ..Default::default()
-        };
-        if let Ok(bmp) = unsafe {
-            self.dc.CreateBitmap(
-                D2D_SIZE_U { width: w, height: h },
-                Some(bgra.as_ptr() as *const c_void),
-                w * 4,
-                &props,
-            )
-        } {
-            let bprops = D2D1_BITMAP_BRUSH_PROPERTIES1 {
-                extendModeX: D2D1_EXTEND_MODE_CLAMP,
-                extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
-            };
-            if let Ok(brush) = unsafe { self.dc.CreateBitmapBrush(&bmp, Some(&bprops), None) } {
-                self.art_brushes.insert(key.clone(), brush);
+        let bgra = premultiplied_bgra(w, h, rgba);
+        let mut levels = Vec::with_capacity(1 + mips.len());
+        if let Some((bmp, brush)) = self.create_art_brush(w, h, &bgra) {
+            self.art_bitmaps.insert(key.clone(), bmp.clone());
+            levels.push((bmp, brush));
+            for (mw, mh, mip) in mips {
+                if mip.len() < (mw * mh * 4) as usize {
+                    break;
+                }
+                let mip_bgra = premultiplied_bgra(*mw, *mh, mip);
+                let Some(level) = self.create_art_brush(*mw, *mh, &mip_bgra) else {
+                    break;
+                };
+                levels.push(level);
             }
-            self.art_bitmaps.insert(key.clone(), bmp);
+            self.art_brushes.insert(key.clone(), levels);
         }
 
         // Also upload as D3D11 SRV for FP16 Aurora shader
@@ -1168,6 +1158,41 @@ impl GpuEngine {
             }
         }
         evicted
+    }
+
+    fn create_art_brush(
+        &self,
+        w: u32,
+        h: u32,
+        bgra: &[u8],
+    ) -> Option<(ID2D1Bitmap1, ID2D1BitmapBrush1)> {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let bprops = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+        };
+        unsafe {
+            let bmp = self
+                .dc
+                .CreateBitmap(
+                    D2D_SIZE_U { width: w, height: h },
+                    Some(bgra.as_ptr() as *const c_void),
+                    w * 4,
+                    &props,
+                )
+                .ok()?;
+            let brush = self.dc.CreateBitmapBrush(&bmp, Some(&bprops), None).ok()?;
+            Some((bmp, brush))
+        }
     }
 
     /// Updates the 384x384 FP16 living rotating aurora at 30 Hz (AM-Light architecture)
@@ -1549,12 +1574,20 @@ impl GpuEngine {
         opacity: f32,
     ) {
         self.begin_d2d();
-        let brush_and_bmp = self
-            .art_brushes
-            .get(art_url)
-            .cloned()
-            .zip(self.art_bitmaps.get(art_url).cloned());
-        if brush_and_bmp.is_some() {
+        // Smallest level that still covers the target in physical pixels.
+        let target_px = rect.w.max(rect.h) * self.dpr;
+        let art_level = self.art_brushes.get(art_url).and_then(|levels| {
+            levels
+                .iter()
+                .rev()
+                .find(|(bmp, _)| {
+                    let sz = unsafe { bmp.GetSize() };
+                    sz.width.min(sz.height) >= target_px
+                })
+                .or_else(|| levels.first())
+                .cloned()
+        });
+        if art_level.is_some() {
             self.art_clock = self.art_clock.wrapping_add(1);
             if let Some(slot) = self.art_lru.get_mut(art_url) {
                 *slot = self.art_clock;
@@ -1567,7 +1600,7 @@ impl GpuEngine {
             let mut prev = Matrix3x2::default();
             self.dc.GetTransform(&mut prev);
             self.dc.SetTransform(&Matrix3x2::translation(rect.x, rect.y));
-            if let Some((brush, bmp)) = brush_and_bmp {
+            if let Some((bmp, brush)) = art_level {
                 let bsz = bmp.GetSize();
                 let scale = (rect.w / bsz.width.max(1.0)).max(rect.h / bsz.height.max(1.0));
                 let tx = (rect.w - bsz.width * scale) * 0.5;
@@ -1928,6 +1961,25 @@ impl GpuEngine {
         let res = (layout, metrics.widthIncludingTrailingWhitespace, metrics.height);
         self.text_layouts.insert(key, res.clone());
         Some(res)
+    }
+
+    /// Width in DIPs of a single line of text, rounded up so a box of this width never trims it.
+    pub fn measure_text(&mut self, text: &str, size_px: f32, weight: u32) -> f32 {
+        self.get_text_layout(
+            text,
+            4096.0,
+            64.0,
+            size_px,
+            weight,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        )
+        .and_then(|l| {
+            let mut m = DWRITE_TEXT_METRICS::default();
+            unsafe { l.GetMetrics(&mut m).ok().map(|_| m) }
+        })
+        .map_or(0.0, |m| m.widthIncludingTrailingWhitespace.ceil() + 1.0)
     }
 
     /// Gets or creates a cached DirectWrite `IDWriteTextLayout` matching `draw_text` parameters.
@@ -2331,6 +2383,18 @@ impl Drop for GpuEngine {
             }
         }
     }
+}
+
+fn premultiplied_bgra(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for (src, dst) in rgba.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+        let a = src[3] as u32;
+        dst[0] = ((src[2] as u32 * a) / 255) as u8;
+        dst[1] = ((src[1] as u32 * a) / 255) as u8;
+        dst[2] = ((src[0] as u32 * a) / 255) as u8;
+        dst[3] = src[3];
+    }
+    bgra
 }
 
 fn select_lru_evictions(

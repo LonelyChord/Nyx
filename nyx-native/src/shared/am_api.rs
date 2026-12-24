@@ -119,6 +119,10 @@ pub fn load_auth_from_disk() {
 }
 
 fn save_auth_to_disk(store: &AuthStore) {
+    // Tests start signed out: saving would wipe the real sign-in.
+    if cfg!(test) {
+        return;
+    }
     let Some(path) = auth_file_path() else {
         return;
     };
@@ -605,6 +609,7 @@ fn normalize_collection(arr: Option<&Vec<Value>>, default_type: &str) -> Vec<Val
                 "name": attr.get("name").and_then(Value::as_str).unwrap_or(""),
                 "subtitle": subtitle,
                 "artwork": format_artwork(attr.get("artwork"), 320),
+                "canEdit": attr.get("canEdit").and_then(Value::as_bool).unwrap_or(false),
                 "trackCount": attr.get("trackCount").and_then(Value::as_u64).unwrap_or(0),
                 "playParams": attr.get("playParams").cloned().unwrap_or(Value::Null),
             })
@@ -1162,7 +1167,83 @@ pub async fn rpc_search(params: &Value) -> Result<Value, String> {
     }))
 }
 
-pub async fn rpc_get_library() -> Result<Value, String> {
+const LIBRARY_PAGE: usize = 100;
+/// Guards against a runaway loop; far above any real library.
+const MAX_LIBRARY_ITEMS: usize = 50_000;
+
+/// Offsets of the pages after the first, for a list of `total` items.
+fn remaining_offsets(first_len: usize, total: usize) -> Vec<usize> {
+    if first_len == 0 {
+        return Vec::new();
+    }
+    (first_len..total.min(MAX_LIBRARY_ITEMS)).step_by(first_len).collect()
+}
+
+async fn library_page(path: &str, limit: usize, offset: usize) -> Result<Value, String> {
+    let q = [("limit", limit.to_string()), ("offset", offset.to_string())];
+    let mut attempt = 0;
+    loop {
+        match api_request(Method::GET, path, &q, None, true).await {
+            Ok(v) => return Ok(v),
+            Err(e) if attempt == 2 => return Err(e),
+            Err(_) => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(400 * attempt)).await;
+            }
+        }
+    }
+}
+
+fn page_items(page: &Value) -> Vec<Value> {
+    page.get("data").and_then(Value::as_array).cloned().unwrap_or_default()
+}
+
+fn has_next_page(page: &Value) -> bool {
+    page.get("next").and_then(Value::as_str).is_some_and(|n| !n.is_empty())
+}
+
+/// Loads the pages after `first`. The flag is false when a page could not be loaded.
+async fn library_rest(path: &str, first: &Value) -> (Vec<Value>, bool) {
+    use futures_util::StreamExt;
+
+    let mut items = page_items(first);
+    let step = items.len();
+    if step == 0 || !has_next_page(first) {
+        return (items, true);
+    }
+    let mut complete = true;
+    if let Some(total) = first.pointer("/meta/total").and_then(Value::as_u64) {
+        let pages: Vec<Result<Value, String>> =
+            futures_util::stream::iter(remaining_offsets(step, total as usize))
+                .map(|offset| library_page(path, step, offset))
+                .buffered(4)
+                .collect()
+                .await;
+        for page in pages {
+            match page {
+                Ok(p) => items.extend(page_items(&p)),
+                Err(_) => complete = false,
+            }
+        }
+        return (items, complete);
+    }
+    while items.len() < MAX_LIBRARY_ITEMS {
+        let Ok(page) = library_page(path, step, items.len()).await else {
+            complete = false;
+            break;
+        };
+        let more = page_items(&page);
+        let done = more.is_empty() || !has_next_page(&page);
+        items.extend(more);
+        if done {
+            break;
+        }
+    }
+    (items, complete)
+}
+
+/// Loads the whole library. `on_first` gets the first page of every list when more follow.
+pub async fn rpc_get_library(on_first: impl Fn(Value)) -> Result<Value, String> {
     if !is_authorized() {
         return Ok(json!({
             "ok": true,
@@ -1172,28 +1253,41 @@ pub async fn rpc_get_library() -> Result<Value, String> {
             "recentTracks": [],
         }));
     }
-    let q_pl = [("limit", "50".to_string())];
-    let q_al = [("limit", "40".to_string())];
-    let q_sg = [("limit", "60".to_string())];
+    const PLAYLISTS: &str = "/v1/me/library/playlists";
+    const ALBUMS: &str = "/v1/me/library/albums";
+    const SONGS: &str = "/v1/me/library/songs";
     let q_rc = [("limit", "30".to_string())];
     let (pl, al, sg, rc) = tokio::join!(
-        api_request(Method::GET, "/v1/me/library/playlists", &q_pl, None, true),
-        api_request(Method::GET, "/v1/me/library/albums", &q_al, None, true),
-        api_request(Method::GET, "/v1/me/library/songs", &q_sg, None, true),
+        library_page(PLAYLISTS, LIBRARY_PAGE, 0),
+        library_page(ALBUMS, LIBRARY_PAGE, 0),
+        library_page(SONGS, LIBRARY_PAGE, 0),
         api_request(Method::GET, "/v1/me/recent/played/tracks", &q_rc, None, true),
     );
-    let pl_v = pl.unwrap_or_else(|_| json!({ "data": [] }));
-    let al_v = al.unwrap_or_else(|_| json!({ "data": [] }));
-    let sg_v = sg.unwrap_or_else(|_| json!({ "data": [] }));
-    let rc_v = rc.unwrap_or_else(|_| json!({ "data": [] }));
-
-    Ok(json!({
-        "ok": true,
-        "playlists": normalize_collection(pl_v.get("data").and_then(Value::as_array), "library-playlists"),
-        "albums": normalize_collection(al_v.get("data").and_then(Value::as_array), "library-albums"),
-        "songs": normalize_songs_json(sg_v.get("data").and_then(Value::as_array)),
-        "recentTracks": normalize_songs_json(rc_v.get("data").and_then(Value::as_array)),
-    }))
+    if let (Err(e), Err(_), Err(_)) = (&pl, &al, &sg) {
+        return Err(e.clone());
+    }
+    let first_ok = pl.is_ok() && al.is_ok() && sg.is_ok();
+    let [pl, al, sg, rc] = [pl, al, sg, rc].map(|r| r.unwrap_or_else(|_| json!({ "data": [] })));
+    let recent = normalize_songs_json(Some(&page_items(&rc)));
+    let bundle = |pl: &Vec<Value>, al: &Vec<Value>, sg: &Vec<Value>, complete: bool| {
+        json!({
+            "ok": true,
+            "complete": complete,
+            "playlists": normalize_collection(Some(pl), "library-playlists"),
+            "albums": normalize_collection(Some(al), "library-albums"),
+            "songs": normalize_songs_json(Some(sg)),
+            "recentTracks": recent,
+        })
+    };
+    if [&pl, &al, &sg].into_iter().any(has_next_page) {
+        on_first(bundle(&page_items(&pl), &page_items(&al), &page_items(&sg), true));
+    }
+    let ((pl, pl_ok), (al, al_ok), (sg, sg_ok)) = tokio::join!(
+        library_rest(PLAYLISTS, &pl),
+        library_rest(ALBUMS, &al),
+        library_rest(SONGS, &sg),
+    );
+    Ok(bundle(&pl, &al, &sg, first_ok && pl_ok && al_ok && sg_ok))
 }
 
 pub async fn rpc_get_recent_tracks(params: &Value) -> Result<Value, String> {
@@ -1212,6 +1306,9 @@ pub async fn rpc_get_recent_tracks(params: &Value) -> Result<Value, String> {
         "tracks": normalize_songs_json(rc.get("data").and_then(Value::as_array)),
     }))
 }
+
+/// Follow-up pages read for one album or playlist.
+pub const MAX_TRACK_PAGES: usize = 50;
 
 pub async fn fetch_collection_tracks(
     col_type: &str,
@@ -1276,7 +1373,7 @@ pub async fn rpc_get_collection_detail(params: &Value) -> Result<Value, String> 
     let col_type = params.get("type").and_then(Value::as_str).unwrap_or("playlists");
     let col_id = params.get("id").and_then(Value::as_str).unwrap_or("");
     let lang = params.get("lang").and_then(Value::as_str);
-    let (obj, tracks) = fetch_collection_tracks(col_type, col_id, lang, 5).await?;
+    let (obj, tracks) = fetch_collection_tracks(col_type, col_id, lang, MAX_TRACK_PAGES).await?;
     let attr = obj.get("attributes").unwrap_or(&Value::Null);
     let tracks_json: Vec<Value> = tracks
         .into_iter()
@@ -1616,6 +1713,40 @@ pub async fn rpc_create_playlist(params: &Value) -> Result<Value, String> {
         .map(|v| normalize_collection(Some(&vec![v.clone()]), "library-playlists").into_iter().next())
         .flatten();
     Ok(json!({ "ok": true, "playlist": pl }))
+}
+
+fn playlist_path(id: &str) -> Result<String, String> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+        return Err("播放列表識別碼無效".to_string());
+    }
+    Ok(format!("/v1/me/library/playlists/{id}"))
+}
+
+pub async fn rename_playlist(id: &str, name: &str) -> Result<(), String> {
+    let body = json!({ "attributes": { "name": name } });
+    api_request(Method::PATCH, &playlist_path(id)?, &[], Some(body), true)
+        .await
+        .map(|_| ())
+}
+
+pub async fn delete_playlist(id: &str) -> Result<(), String> {
+    api_request(Method::DELETE, &playlist_path(id)?, &[], None, true)
+        .await
+        .map(|_| ())
+}
+
+/// Removes every occurrence of a song; `track_id` is its id inside the library (`i.…`).
+pub async fn remove_track_from_playlist(id: &str, track_id: &str) -> Result<(), String> {
+    if !track_id.starts_with("i.") {
+        return Err("這首歌還沒有同步到資料庫，請稍後再試".to_string());
+    }
+    let q = [
+        ("ids[library-songs]", track_id.to_string()),
+        ("mode", "all".to_string()),
+    ];
+    api_request(Method::DELETE, &format!("{}/tracks", playlist_path(id)?), &q, None, true)
+        .await
+        .map(|_| ())
 }
 
 pub async fn rpc_add_to_library(params: &Value) -> Result<Value, String> {
@@ -1961,6 +2092,16 @@ pub async fn fetch_user_profile() -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_paging_covers_every_item_once() {
+        assert_eq!(remaining_offsets(100, 250), [100, 200]);
+        assert_eq!(remaining_offsets(100, 200), [100]);
+        assert_eq!(remaining_offsets(25, 60), [25, 50]);
+        assert!(remaining_offsets(5, 5).is_empty());
+        assert!(remaining_offsets(0, 5).is_empty());
+        assert_eq!(remaining_offsets(100, usize::MAX).len(), MAX_LIBRARY_ITEMS / 100 - 1);
+    }
 
     #[test]
     fn normalize_user_token_variants() {

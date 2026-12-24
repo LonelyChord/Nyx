@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use crate::am_agent::{self, AgentTrack, NativePlaybackSnapshot};
+use crate::am_agent::{self, AgentTrack, NativePlaybackSnapshot, QueueEdit};
 use crate::am_api::{self, LyricLine};
 use crate::art_cache;
 use crate::discord_rpc::{DiscordActivityPayload, DiscordRpcState, DEFAULT_DISCORD_APP_ID};
@@ -26,10 +26,12 @@ use std::time::{Duration, Instant};
 
 mod actions;
 mod animation;
+mod library;
 mod platform;
 mod playback_queue;
 mod polling;
 
+pub use library::{LibrarySort, LibraryStatus, LibraryView, SortOrder};
 pub(crate) use playback_queue::PlaybackCmd;
 use playback_queue::{next_playback_seq, run_playback_queue};
 use polling::{parse_card, parse_track};
@@ -47,9 +49,10 @@ pub struct PlatformCache {
     pub top_playlists: Vec<CollectionCard>,
     pub top_songs: Vec<AgentTrack>,
     pub playlists: Vec<CollectionCard>,
-    pub lib_albums: Vec<CollectionCard>,
-    pub lib_songs: Vec<AgentTrack>,
-    pub recent_tracks: Vec<AgentTrack>,
+    pub lib_albums: Arc<Vec<CollectionCard>>,
+    pub lib_songs: Arc<Vec<AgentTrack>>,
+    pub recent_tracks: Arc<Vec<AgentTrack>>,
+    pub library_status: LibraryStatus,
     pub loaded: bool,
 }
 
@@ -79,6 +82,7 @@ pub enum InputField {
     DisplayName,
     AvatarUrl,
     NewPlaylistName,
+    LibraryFilter,
     SpotifyClientId,
     AppleToken,
 }
@@ -91,6 +95,23 @@ pub enum DragTarget {
     CinemaSeek,
     CinemaVol,
     LyricsScroll,
+    QueueRow,
+}
+
+/// Height of a queue row including its gap, and the space above the first row.
+pub const QUEUE_PITCH: f32 = 58.0;
+pub const QUEUE_TOP: f32 = 12.0;
+
+/// A queue row being dragged to a new place. Rows are indices into `snap.queue`.
+#[derive(Clone, Debug)]
+pub struct QueueDrag {
+    pub from: usize,
+    pub to: usize,
+    pub id: String,
+    /// Pointer distance from the top of the row.
+    pub grab_dy: f32,
+    /// Eased offsets of the other rows making room.
+    pub shifts: Vec<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,6 +147,16 @@ pub struct CollectionCard {
     pub name: String,
     pub subtitle: String,
     pub artwork: String,
+    /// The user may rename this playlist and change its songs.
+    pub can_edit: bool,
+}
+
+/// State of the search for `search_term_shown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchStatus {
+    Loading,
+    Done,
+    Failed,
 }
 
 #[derive(Clone, Debug)]
@@ -141,7 +172,7 @@ pub struct CollectionDetail {
     pub name: String,
     pub subtitle: String,
     pub artwork: String,
-    pub tracks: Vec<AgentTrack>,
+    pub tracks: Arc<Vec<AgentTrack>>,
 }
 
 #[derive(Clone, Debug)]
@@ -171,13 +202,45 @@ pub struct TrackMenuState {
     pub x: f32,
     pub y: f32,
     pub show_playlists: bool,
+    pub origin: TrackOrigin,
+    pub opened_at: Instant,
+}
+
+/// The list a track menu was opened from, when songs can be removed from it.
+#[derive(Clone, Debug, Default)]
+pub enum TrackOrigin {
+    #[default]
+    None,
+    Queue(usize),
+    Playlist(CollectionCard),
+}
+
+#[derive(Clone, Debug)]
+pub struct PlaylistMenuState {
+    pub card: CollectionCard,
+    pub x: f32,
+    pub y: f32,
     pub opened_at: Instant,
 }
 
 #[derive(Clone, Debug)]
-pub struct CreatePlaylistModal {
-    pub pending_track: Option<AgentTrack>,
+pub enum PlaylistModalKind {
+    Create { pending_track: Option<AgentTrack> },
+    Rename(CollectionCard),
+    Delete(CollectionCard),
+}
+
+#[derive(Clone, Debug)]
+pub struct PlaylistModal {
+    pub kind: PlaylistModalKind,
     pub opened_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub enum PlaylistChange {
+    Renamed(String),
+    Deleted,
+    TrackRemoved(String),
 }
 
 pub struct DecodedArt {
@@ -185,6 +248,9 @@ pub struct DecodedArt {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// Successively halved copies (`width`, `height`, `rgba`), largest first, so small covers
+    /// are never minified straight from the full-size bitmap.
+    pub mips: Vec<(u32, u32, Vec<u8>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -211,6 +277,11 @@ pub enum UiMsg {
         albums: Vec<CollectionCard>,
         songs: Vec<AgentTrack>,
         recent: Vec<AgentTrack>,
+        status: LibraryStatus,
+    },
+    LibraryFailed {
+        platform: ActivePlatform,
+        message: String,
     },
     SearchLoaded {
         gen: u64,
@@ -220,6 +291,10 @@ pub enum UiMsg {
         artists: Vec<CollectionCard>,
         albums: Vec<CollectionCard>,
         playlists: Vec<CollectionCard>,
+    },
+    SearchFailed {
+        gen: u64,
+        message: String,
     },
     SpotifyAuthDone(Result<SpotifyAuth, String>),
     SpotifyPlaybackLoaded {
@@ -265,6 +340,11 @@ pub enum UiMsg {
     PlaylistCreated {
         platform: ActivePlatform,
         card: CollectionCard,
+    },
+    PlaylistChanged {
+        platform: ActivePlatform,
+        id: String,
+        change: PlaylistChange,
     },
     RadioTracksReady {
         platform: ActivePlatform,
@@ -370,14 +450,21 @@ pub struct AppState {
     pub top_playlists: Vec<CollectionCard>,
     pub top_songs: Vec<AgentTrack>,
     pub playlists: Vec<CollectionCard>,
-    pub lib_albums: Vec<CollectionCard>,
-    pub lib_songs: Vec<AgentTrack>,
-    pub recent_tracks: Vec<AgentTrack>,
+    pub lib_albums: Arc<Vec<CollectionCard>>,
+    pub lib_songs: Arc<Vec<AgentTrack>>,
+    pub recent_tracks: Arc<Vec<AgentTrack>>,
+    pub library_status: LibraryStatus,
+    pub library_filter: String,
+    pub album_order: SortOrder,
+    pub song_order: SortOrder,
+    pub album_view: LibraryView<CollectionCard>,
+    pub song_view: LibraryView<AgentTrack>,
     pub search_term_shown: String,
     pub search_songs: Vec<AgentTrack>,
     pub search_artists: Vec<CollectionCard>,
     pub search_albums: Vec<CollectionCard>,
     pub search_playlists: Vec<CollectionCard>,
+    pub search_status: SearchStatus,
     pub detail: Option<CollectionDetail>,
     pub artist_detail: Option<ArtistDetail>,
     // Request generations: only the latest issued request of each kind may
@@ -478,11 +565,16 @@ pub struct AppState {
     pub mouse_x: f32,
     pub mouse_y: f32,
     pub drag_target: DragTarget,
+    pub queue_drag: Option<QueueDrag>,
+    /// Row just dropped and its remaining distance to its place.
+    pub queue_settle: Option<(usize, f32)>,
+    pub rect_queue_area: Option<RectF>,
     pub text_selection: Option<TextSelection>,
     pub input_all_selected: bool,
     pub loved_ids: HashSet<String>,
     pub track_menu: Option<TrackMenuState>,
-    pub create_playlist_modal: Option<CreatePlaylistModal>,
+    pub playlist_menu: Option<PlaylistMenuState>,
+    pub playlist_modal: Option<PlaylistModal>,
 
     // Loved/rating sequencing: each local toggle takes a sequence number
     // recorded per song id, so stale rating fetches and rollbacks from an
@@ -529,6 +621,7 @@ fn empty_playback_snap(volume: f64) -> NativePlaybackSnapshot {
         repeat_mode: 0,
         now_playing: None,
         queue: Vec::new(),
+        queue_rev: 0,
         sample_rate: None,
         bit_depth: None,
         audio_format: None,
@@ -619,14 +712,21 @@ impl AppState {
             top_playlists: Vec::new(),
             top_songs: Vec::new(),
             playlists: Vec::new(),
-            lib_albums: Vec::new(),
-            lib_songs: Vec::new(),
-            recent_tracks: Vec::new(),
+            lib_albums: Arc::default(),
+            lib_songs: Arc::default(),
+            recent_tracks: Arc::default(),
+            library_status: LibraryStatus::default(),
+            library_filter: String::new(),
+            album_order: SortOrder::default(),
+            song_order: SortOrder::default(),
+            album_view: LibraryView::default(),
+            song_view: LibraryView::default(),
             search_term_shown: String::new(),
             search_songs: Vec::new(),
             search_artists: Vec::new(),
             search_albums: Vec::new(),
             search_playlists: Vec::new(),
+            search_status: SearchStatus::Done,
             detail: None,
             artist_detail: None,
             detail_gen: 0,
@@ -706,11 +806,15 @@ impl AppState {
             mouse_x: -1.0,
             mouse_y: -1.0,
             drag_target: DragTarget::None,
+            queue_drag: None,
+            queue_settle: None,
+            rect_queue_area: None,
             text_selection: None,
             input_all_selected: false,
             loved_ids: HashSet::new(),
             track_menu: None,
-            create_playlist_modal: None,
+            playlist_menu: None,
+            playlist_modal: None,
             loved_toggle_counter: 0,
             loved_local_seq: HashMap::new(),
             loved_epoch: 0,
@@ -728,11 +832,7 @@ impl AppState {
             toast: None,
         };
 
-        state.load_home();
         state.ensure_fonts_for_settings(false);
-        if am_api::is_authorized() {
-            state.load_library();
-        }
         state
     }
 

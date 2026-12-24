@@ -37,6 +37,8 @@ pub(crate) enum PlaybackCmd {
     SpotifyQueueIndex {
         idx: usize,
     },
+    SpotifyQueueEdit(QueueEdit),
+    AppleQueueEdit(QueueEdit),
     SpotifyTransfer {
         device_id: String,
         device_name: String,
@@ -222,7 +224,7 @@ pub(super) async fn run_playback_queue(
                 let res: Result<Vec<AgentTrack>, String> = if is_station {
                     am_api::fetch_station_tracks(&id).await
                 } else {
-                    am_api::fetch_collection_tracks(&col_type, &id, Some("zh-TW"), 5)
+                    am_api::fetch_collection_tracks(&col_type, &id, Some("zh-TW"), am_api::MAX_TRACK_PAGES)
                         .await
                         .map(|(_obj, tr)| tr)
                 };
@@ -259,6 +261,31 @@ pub(super) async fn run_playback_queue(
                 if let Err(e) = spotify_soloist::play_queue_index(idx) {
                     let _ = tx.send(UiMsg::Toast {
                         text: format!("切換待播曲目失敗：{e}"),
+                        is_error: true,
+                    });
+                }
+            }
+            PlaybackCmd::SpotifyQueueEdit(edit) => {
+                let notice = match spotify_soloist::edit_queue(edit).await {
+                    Ok(true) => None,
+                    Ok(false) => Some((
+                        "已更新待播清單，但只保留清單上看得到的歌曲".to_string(),
+                        false,
+                    )),
+                    Err(e) => Some((format!("無法更新待播清單：{e}"), true)),
+                };
+                if let Some((text, is_error)) = notice {
+                    let _ = tx.send(UiMsg::Toast { text, is_error });
+                }
+                spawn_spotify_playback_refresh(tx.clone(), Arc::clone(&sp_seq), Duration::ZERO);
+            }
+            PlaybackCmd::AppleQueueEdit(edit) => {
+                let res = tokio::task::spawn_blocking(move || am_agent::edit_queue(edit))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                if let Err(e) = res {
+                    let _ = tx.send(UiMsg::Toast {
+                        text: format!("無法更新待播清單：{e}"),
                         is_error: true,
                     });
                 }

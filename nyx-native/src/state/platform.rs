@@ -17,6 +17,7 @@ impl AppState {
             lib_albums: std::mem::take(&mut self.lib_albums),
             lib_songs: std::mem::take(&mut self.lib_songs),
             recent_tracks: std::mem::take(&mut self.recent_tracks),
+            library_status: std::mem::take(&mut self.library_status),
             loaded: match self.active_platform {
                 ActivePlatform::AppleMusic => self.apple_cache.loaded,
                 ActivePlatform::Spotify => self.spotify_cache.loaded,
@@ -41,6 +42,8 @@ impl AppState {
         self.lib_albums = incoming.lib_albums;
         self.lib_songs = incoming.lib_songs;
         self.recent_tracks = incoming.recent_tracks;
+        self.library_status = incoming.library_status;
+        self.library_filter.clear();
         match target {
             ActivePlatform::AppleMusic => self.apple_cache.loaded = was_loaded,
             ActivePlatform::Spotify => self.spotify_cache.loaded = was_loaded,
@@ -58,7 +61,9 @@ impl AppState {
         self.detail = None;
         self.artist_detail = None;
         self.track_menu = None;
-        self.create_playlist_modal = None;
+        self.playlist_menu = None;
+        self.playlist_modal = None;
+        self.cancel_queue_drag();
         // Loved/lyrics state belongs to the outgoing platform's track;
         // don't let it bleed into the incoming platform.
         self.loved_song_id.clear();
@@ -330,9 +335,10 @@ impl AppState {
             self.top_playlists.clear();
             self.top_songs.clear();
             self.playlists.clear();
-            self.lib_albums.clear();
-            self.lib_songs.clear();
-            self.recent_tracks.clear();
+            self.lib_albums = Arc::default();
+            self.lib_songs = Arc::default();
+            self.recent_tracks = Arc::default();
+            self.library_status = LibraryStatus::default();
             self.loading_text = None;
         }
         let now = Instant::now();
@@ -388,7 +394,7 @@ impl AppState {
         self.sp_engine_status = EmbeddedPlayerStatus::Disconnected;
         let now = Instant::now();
         self.toast = Some((
-            "已停止內建 Spotify 音訊引擎".to_string(),
+            "已停止在這台電腦播放 Spotify".to_string(),
             false,
             now,
             now + Duration::from_secs(3),
@@ -456,7 +462,7 @@ impl AppState {
         };
         let now = Instant::now();
         self.toast = Some((
-            "已停止 Spotify Soloist 音訊引擎".to_string(),
+            "已停止 Soloist".to_string(),
             false,
             now,
             now + Duration::from_secs(3),
@@ -502,9 +508,10 @@ impl AppState {
             self.top_playlists.clear();
             self.top_songs.clear();
             self.playlists.clear();
-            self.lib_albums.clear();
-            self.lib_songs.clear();
-            self.recent_tracks.clear();
+            self.lib_albums = Arc::default();
+            self.lib_songs = Arc::default();
+            self.recent_tracks = Arc::default();
+            self.library_status = LibraryStatus::default();
             self.search_songs.clear();
             self.search_artists.clear();
             self.search_albums.clear();
@@ -513,7 +520,9 @@ impl AppState {
             self.detail = None;
             self.artist_detail = None;
             self.track_menu = None;
-            self.create_playlist_modal = None;
+            self.playlist_menu = None;
+            self.playlist_modal = None;
+            self.cancel_queue_drag();
             self.lyrics_song_id.clear();
             self.lyrics_lines.clear();
             self.lyrics_source.clear();

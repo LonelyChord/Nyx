@@ -5,7 +5,7 @@
 
 #![allow(dead_code)]
 
-use crate::am_agent::AgentTrack;
+use crate::am_agent::{apply_queue_edit, AgentTrack, QueueEdit};
 use crate::spotify_api::{SpotifyDevice, SpotifyPlaybackState};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
@@ -189,6 +189,49 @@ static STATE: Lazy<Mutex<SoloistInner>> = Lazy::new(|| {
     })
 });
 
+/// Songs asked for with `get_queue`.
+const QUEUE_WINDOW: usize = 25;
+/// Upcoming songs shown in the queue panel.
+const MAX_QUEUE_SHOWN: usize = 100;
+
+#[derive(Debug, PartialEq, Eq)]
+enum EngineMove {
+    Follow,
+    PlayOwnNext,
+    Stop,
+}
+
+/// Where to find the songs behind the part of a context queue that Soloist reported.
+#[derive(Clone, Debug)]
+struct ContextRest {
+    uri: Option<String>,
+    shuffle: bool,
+    truncated: bool,
+    own_id: String,
+    /// Played or already listed.
+    skip: Vec<String>,
+}
+
+impl ContextRest {
+    fn pick(&self, tracks: &[AgentTrack]) -> Vec<AgentTrack> {
+        if self.shuffle {
+            let mut rest: Vec<AgentTrack> =
+                tracks.iter().filter(|t| !self.skip.contains(&t.id)).cloned().collect();
+            shuffle_uris(&mut rest);
+            return rest;
+        }
+        let last = self.skip.last();
+        match tracks.iter().position(|t| Some(&t.id) == last) {
+            Some(at) => tracks[at + 1..].to_vec(),
+            None => Vec::new(),
+        }
+    }
+}
+
+fn track_uri(t: &AgentTrack) -> String {
+    format!("spotify:track:{}", t.id)
+}
+
 struct LiveAnchor {
     snap: SpotifyPlaybackState,
     upcoming: Vec<AgentTrack>,
@@ -205,6 +248,15 @@ struct LiveAnchor {
     pending_tracks: Vec<AgentTrack>,
     expecting_id: Option<String>,
     refill_inflight: bool,
+    /// Track Nyx's own queue is on; differs from the playing track when Soloist moved by itself.
+    own_id: String,
+    /// Songs of this session already played, for stepping back.
+    history: Vec<AgentTrack>,
+    /// The user changed the queue, so Soloist's leftover songs must not play after it.
+    edited: bool,
+    /// What `play_context` started, and the songs heard from it so far.
+    context_uri: Option<String>,
+    context_played: Vec<AgentTrack>,
     anchor_pos_sec: f64,
     anchor_at: Instant,
     anchor_speed: f64,
@@ -225,6 +277,11 @@ impl LiveAnchor {
             pending_tracks: Vec::new(),
             expecting_id: None,
             refill_inflight: false,
+            own_id: String::new(),
+            history: Vec::new(),
+            edited: false,
+            context_uri: None,
+            context_played: Vec::new(),
             anchor_pos_sec: 0.0,
             anchor_at: Instant::now(),
             anchor_speed: 0.0,
@@ -289,7 +346,7 @@ impl LiveAnchor {
         if !self.session_tracks.is_empty() {
             // Nyx owns this queue (Soloist has no clear-queue command, so
             // add_to_queue would append behind the previous session).
-            q.extend(self.pending_tracks.iter().cloned());
+            q.extend(self.pending_tracks.iter().take(MAX_QUEUE_SHOWN).cloned());
             self.snap.queue = q;
             return;
         }
@@ -300,6 +357,169 @@ impl LiveAnchor {
             q.push(u.clone());
         }
         self.snap.queue = q;
+    }
+
+    fn sync_pending_uris(&mut self) {
+        self.pending_uris = self.pending_tracks.iter().map(track_uri).collect();
+    }
+
+    /// Hands the queue back to Soloist.
+    fn release_queue(&mut self) {
+        self.session_uris.clear();
+        self.session_tracks.clear();
+        self.session_idx = 0;
+        self.played_since_start = 0;
+        self.pending_uris.clear();
+        self.pending_tracks.clear();
+        self.expecting_id = None;
+        self.refill_inflight = false;
+        self.own_id.clear();
+        self.history.clear();
+        self.edited = false;
+    }
+
+    /// Takes over the queue Soloist was playing from a context, so it can be edited.
+    /// Soloist only reports the next few songs; the returned value tells where to find the rest.
+    fn adopt_queue(&mut self) -> Result<Option<ContextRest>, String> {
+        if !self.session_tracks.is_empty() {
+            return Ok(None);
+        }
+        let current = self
+            .snap
+            .now_playing
+            .clone()
+            .ok_or_else(|| "目前沒有播放中的歌曲".to_string())?;
+        let mut upcoming = self.upcoming.clone();
+        if upcoming.first().is_some_and(|t| t.id == current.id) {
+            upcoming.remove(0);
+        }
+        upcoming.retain(|t| !t.id.is_empty());
+        let mut played = std::mem::take(&mut self.context_played);
+        if played.last().is_some_and(|t| t.id == current.id) {
+            played.pop();
+        }
+        let skip = played
+            .iter()
+            .chain(std::iter::once(&current))
+            .chain(&upcoming)
+            .map(|t| t.id.clone())
+            .collect();
+        let rest = ContextRest {
+            uri: self.context_uri.take(),
+            shuffle: self.snap.shuffle,
+            truncated: upcoming.len() + 1 >= QUEUE_WINDOW,
+            own_id: current.id.clone(),
+            skip,
+        };
+        self.release_queue();
+        self.own_id = current.id.clone();
+        self.history = played;
+        self.session_tracks = std::iter::once(current).chain(upcoming.iter().cloned()).collect();
+        self.session_uris = self.session_tracks.iter().map(track_uri).collect();
+        self.pending_tracks = upcoming;
+        self.sync_pending_uris();
+        // Stepping back past `history` is left to Soloist.
+        self.played_since_start = 1;
+        self.rebuild_queue();
+        Ok(Some(rest))
+    }
+
+    fn edit_queue(&mut self, edit: &QueueEdit) -> Result<Option<ContextRest>, String> {
+        let rest = self.adopt_queue()?;
+        let current = self
+            .snap
+            .now_playing
+            .clone()
+            .ok_or_else(|| "目前沒有播放中的歌曲".to_string())?;
+        let mut queue: Vec<AgentTrack> = std::iter::once(current)
+            .chain(std::mem::take(&mut self.pending_tracks))
+            .collect();
+        let res = apply_queue_edit(&mut queue, 1, edit);
+        self.pending_tracks = queue.split_off(1);
+        self.edited |= res.is_ok();
+        self.sync_pending_uris();
+        self.rebuild_queue();
+        res.map(|_| rest)
+    }
+
+    /// Moves to the next song of Nyx's own queue and returns it.
+    fn advance(&mut self) -> Option<AgentTrack> {
+        if self.pending_tracks.is_empty() {
+            return None;
+        }
+        let next = self.pending_tracks.remove(0);
+        self.step_to(&next);
+        self.expecting_id = Some(next.id.clone());
+        self.rebuild_queue();
+        Some(next)
+    }
+
+    fn step_to(&mut self, next: &AgentTrack) {
+        if let Some(cur) = self.snap.now_playing.as_ref().filter(|t| t.id == self.own_id) {
+            self.history.push(cur.clone());
+        }
+        if let Some(pos) = self.session_tracks.iter().position(|t| t.id == next.id) {
+            self.session_idx = pos;
+        }
+        self.own_id = next.id.clone();
+        self.played_since_start += 1;
+        self.sync_pending_uris();
+    }
+
+    /// Steps back in Nyx's own queue; the current song becomes the next one again.
+    fn step_back(&mut self) -> Option<AgentTrack> {
+        let prev = self.history.pop()?;
+        if let Some(cur) = self.snap.now_playing.clone().filter(|t| t.id == self.own_id) {
+            self.pending_tracks.insert(0, cur);
+        }
+        if let Some(pos) = self.session_tracks.iter().position(|t| t.id == prev.id) {
+            self.session_idx = pos;
+        }
+        self.own_id = prev.id.clone();
+        self.expecting_id = Some(prev.id.clone());
+        self.sync_pending_uris();
+        self.rebuild_queue();
+        Some(prev)
+    }
+
+    /// Decides what to do after Soloist reported `track` as the new one.
+    /// `ended` means the previous song had played to its end.
+    fn on_engine_track(&mut self, track: &AgentTrack, ended: bool) -> EngineMove {
+        let id = track.id.as_str();
+        if self.session_tracks.is_empty() {
+            if self.context_played.last().is_none_or(|last| last.id != id) {
+                self.context_played.push(track.clone());
+            }
+            return EngineMove::Follow;
+        }
+        if self.expecting_id.is_some() || self.own_id == id {
+            return EngineMove::Follow;
+        }
+        if self.pending_tracks.first().is_some_and(|t| t.id == id) {
+            // Soloist happened to go where our queue goes next.
+            let next = self.pending_tracks.remove(0);
+            self.history.extend(
+                self.session_tracks.iter().find(|t| t.id == self.own_id).cloned(),
+            );
+            self.own_id = next.id.clone();
+            self.played_since_start += 1;
+            self.sync_pending_uris();
+            self.rebuild_queue();
+            return EngineMove::Follow;
+        }
+        if !ended {
+            // Skipped from another device: yield the queue instead of fighting it.
+            self.release_queue();
+            self.rebuild_queue();
+            return EngineMove::Follow;
+        }
+        if !self.pending_tracks.is_empty() {
+            return EngineMove::PlayOwnNext;
+        }
+        if self.edited {
+            return EngineMove::Stop;
+        }
+        EngineMove::Follow
     }
 
     fn snapshot(&self) -> SpotifyPlaybackState {
@@ -1274,7 +1494,7 @@ fn parse_soloist_item(item: &Value) -> Option<AgentTrack> {
     })
 }
 
-const QUEUE_WINDOW: usize = 12;
+
 const QUEUE_REFILL_AT: usize = 6;
 
 fn shuffle_uris<T>(uris: &mut [T]) {
@@ -1493,35 +1713,22 @@ fn handle_ws_event(
                         (st.snapshot(), prev_remaining)
                     };
                     on_playback(snap);
-                    // Natural end: Soloist advances into its stale manual
-                    // queue; if we own a pending queue and this track is
-                    // not the one we asked for, play our next instead.
-                    let hijack = {
-                        let st = LIVE_PLAYBACK.lock().ok();
-                        match st {
-                            Some(st) => {
-                                !st.pending_tracks.is_empty()
-                                    && st.expecting_id.is_none()
-                                    && st.pending_tracks.first().is_some_and(|t| t.id != tr.id)
-                                    && st.session_tracks.get(st.session_idx).is_some_and(|t| t.id != tr.id)
+                    // At a natural end Soloist advances into its own leftover queue;
+                    // while Nyx owns the queue, its next song plays instead.
+                    let next_move = LIVE_PLAYBACK
+                        .lock()
+                        .map(|mut st| st.on_engine_track(&tr, prev_remaining <= 3.0))
+                        .unwrap_or(EngineMove::Follow);
+                    match next_move {
+                        EngineMove::Follow => {}
+                        EngineMove::PlayOwnNext => {
+                            if let Some(uri) = advance_own_queue() {
+                                let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
+                                let _ = send_ws_json(json!({ "type": "command", "command": "play", "uri": uri }));
                             }
-                            None => false,
                         }
-                    };
-                    if hijack && prev_remaining > 3.0 {
-                        // External manual skip (e.g. phone next): yield
-                        // the queue instead of fighting it.
-                        if let Ok(mut st) = LIVE_PLAYBACK.lock() {
-                            st.session_tracks.clear();
-                            st.session_uris.clear();
-                            st.pending_tracks.clear();
-                            st.pending_uris.clear();
-                            st.rebuild_queue();
-                        }
-                    } else if hijack {
-                        if let Some(uri) = advance_own_queue() {
-                            let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
-                            let _ = send_ws_json(json!({ "type": "command", "command": "play", "uri": uri }));
+                        EngineMove::Stop => {
+                            let _ = send_ws_json(json!({ "type": "command", "command": "pause" }));
                         }
                     }
                     // Reset inflight here too: if a queue_changed echo was
@@ -1707,19 +1914,58 @@ pub fn pause_local() {
 
 /// Pop the next own-queue track and mark it expected; returns its URI.
 fn advance_own_queue() -> Option<String> {
-    let mut st = LIVE_PLAYBACK.lock().ok()?;
-    if st.pending_tracks.is_empty() {
-        return None;
+    LIVE_PLAYBACK.lock().ok()?.advance().as_ref().map(track_uri)
+}
+
+fn play_uri(uri: &str) -> Result<(), String> {
+    let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
+    send_ws_json(json!({ "type": "command", "command": "play", "uri": uri }))
+}
+
+/// Appends the songs that follow the part Soloist reported when Nyx took the queue over.
+/// Returns false when the end of the list could not be recovered.
+async fn append_context_rest(rest: ContextRest) -> bool {
+    let kept_all = !rest.truncated;
+    let mut parts = rest.uri.as_deref().unwrap_or("").rsplit(':');
+    let (Some(id), Some(kind @ ("album" | "playlist"))) = (parts.next(), parts.next()) else {
+        return kept_all;
+    };
+    let Ok(detail) = crate::spotify_api::fetch_collection_detail(kind, id).await else {
+        return kept_all;
+    };
+    if !rest.shuffle && !detail.tracks.iter().any(|t| Some(&t.id) == rest.skip.last()) {
+        return kept_all;
     }
-    let next = st.pending_tracks.remove(0);
-    st.pending_uris = st.pending_tracks.iter().map(|t| format!("spotify:track:{}", t.id)).collect();
-    if let Some(pos) = st.session_tracks.iter().position(|t| t.id == next.id) {
-        st.session_idx = pos;
+    let more = rest.pick(&detail.tracks);
+    let Ok(mut st) = LIVE_PLAYBACK.lock() else {
+        return false;
+    };
+    // Something else was started while the list loaded.
+    if !st.session_tracks.first().is_some_and(|t| t.id == rest.own_id) {
+        return true;
     }
-    st.played_since_start += 1;
-    st.expecting_id = Some(next.id.clone());
+    st.session_uris.extend(more.iter().map(track_uri));
+    st.session_tracks.extend(more.iter().cloned());
+    st.pending_tracks.extend(more);
+    st.sync_pending_uris();
     st.rebuild_queue();
-    Some(format!("spotify:track:{}", next.id))
+    true
+}
+
+/// Removes or moves an upcoming song. Returns false when songs beyond the visible part of
+/// the queue were lost.
+pub async fn edit_queue(edit: QueueEdit) -> Result<bool, String> {
+    if !is_ready() {
+        return Err("Soloist 尚未就緒".to_string());
+    }
+    let rest = LIVE_PLAYBACK
+        .lock()
+        .map_err(|_| "無法存取待播清單".to_string())?
+        .edit_queue(&edit)?;
+    Ok(match rest {
+        Some(rest) => append_context_rest(rest).await,
+        None => true,
+    })
 }
 
 pub fn play_tracks(tracks: &[AgentTrack], start_idx: usize, shuffle: bool) -> Result<(), String> {
@@ -1756,7 +2002,12 @@ pub fn play_tracks(tracks: &[AgentTrack], start_idx: usize, shuffle: bool) -> Re
         st.session_idx = idx;
         st.played_since_start = 0;
         st.pending_tracks = upcoming;
-        st.pending_uris = st.pending_tracks.iter().map(|t| format!("spotify:track:{}", t.id)).collect();
+        st.sync_pending_uris();
+        st.own_id = tracks[idx].id.clone();
+        st.history.clear();
+        st.edited = false;
+        st.context_uri = None;
+        st.context_played.clear();
         st.expecting_id = Some(tracks[idx].id.clone());
         st.refill_inflight = false;
         st.rebuild_queue();
@@ -1780,14 +2031,9 @@ pub fn play_context(uri: &str, shuffle: bool) -> Result<(), String> {
         });
     }
     if let Ok(mut st) = LIVE_PLAYBACK.lock() {
-        st.session_uris.clear();
-        st.session_tracks.clear();
-        st.session_idx = 0;
-        st.played_since_start = 0;
-        st.pending_uris.clear();
-        st.pending_tracks.clear();
-        st.expecting_id = None;
-        st.refill_inflight = false;
+        st.release_queue();
+        st.context_uri = Some(uri.to_string());
+        st.context_played.clear();
     }
     let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
     let _ = send_ws_json(json!({ "type": "command", "command": "set_shuffle", "enabled": shuffle }));
@@ -1798,19 +2044,27 @@ pub fn play_context(uri: &str, shuffle: bool) -> Result<(), String> {
     }))
 }
 
-pub fn queue_track(uri: &str) -> Result<(), String> {
+/// Queues a song. Returns whether it went in right after the current one.
+pub fn queue_track(track: &AgentTrack, play_next: bool) -> Result<bool, String> {
     if !is_ready() {
         return Err("Soloist 尚未就緒".to_string());
     }
-    let res = send_ws_json(json!({
+    if let Ok(mut st) = LIVE_PLAYBACK.lock() {
+        if !st.session_tracks.is_empty() {
+            let at = if play_next { 0 } else { st.pending_tracks.len() };
+            st.pending_tracks.insert(at, track.clone());
+            st.sync_pending_uris();
+            st.rebuild_queue();
+            return Ok(play_next);
+        }
+    }
+    send_ws_json(json!({
         "type": "command",
         "command": "add_to_queue",
-        "uri": uri
-    }));
-    if res.is_ok() {
-        let _ = send_ws_json(json!({ "type": "command", "command": "get_queue", "limit": 25 }));
-    }
-    res
+        "uri": track_uri(track)
+    }))?;
+    let _ = send_ws_json(json!({ "type": "command", "command": "get_queue", "limit": 25 }));
+    Ok(false)
 }
 
 pub fn control(action: &str, value: Option<f64>) -> Result<(), String> {
@@ -1838,8 +2092,10 @@ pub fn control(action: &str, value: Option<f64>) -> Result<(), String> {
         }
         "next" => {
             if let Some(uri) = advance_own_queue() {
-                let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
-                return send_ws_json(json!({ "type": "command", "command": "play", "uri": uri }));
+                return play_uri(&uri);
+            }
+            if LIVE_PLAYBACK.lock().is_ok_and(|st| st.edited) {
+                return Err("待播清單沒有下一首了".to_string());
             }
             let _ = send_ws_json(json!({ "type": "command", "command": "activate" }));
             let res = send_ws_json(json!({ "type": "command", "command": "skip_next" }));
@@ -1849,6 +2105,20 @@ pub fn control(action: &str, value: Option<f64>) -> Result<(), String> {
             res
         }
         "prev" => {
+            let own_prev = LIVE_PLAYBACK.lock().ok().and_then(|mut st| {
+                if st.session_tracks.is_empty() || st.history.is_empty() {
+                    return None;
+                }
+                if st.current_pos_sec() >= 3.0 {
+                    return Some(None);
+                }
+                Some(st.step_back().as_ref().map(track_uri))
+            });
+            match own_prev {
+                Some(Some(uri)) => return play_uri(&uri),
+                Some(None) => return control("seek", Some(0.0)),
+                None => {}
+            }
             // Soloist's own history starts at the track play_tracks began
             // with, so stepping before start_idx needs an explicit replay of
             // the previous track from the retained session list. Only do
@@ -1908,7 +2178,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<(), String> {
                     st.pending_tracks
                         .sort_by_key(|t| order.get(&t.id).copied().unwrap_or(usize::MAX));
                 }
-                st.pending_uris = st.pending_tracks.iter().map(|t| format!("spotify:track:{}", t.id)).collect();
+                st.sync_pending_uris();
                 st.rebuild_queue();
             }
             send_ws_json(json!({ "type": "command", "command": "set_shuffle", "enabled": en }))
@@ -1958,14 +2228,21 @@ pub fn play_queue_index(idx: usize) -> Result<(), String> {
     if idx == 1 {
         return control("next", None);
     }
-    let tracks: Vec<AgentTrack> = LIVE_PLAYBACK
-        .lock()
-        .map(|g| g.snap.queue.iter().skip(idx).filter(|t| !t.id.is_empty()).cloned().collect())
-        .unwrap_or_default();
-    if tracks.is_empty() {
-        return Err("待播清單索引無效".to_string());
+    let (rest, next) = {
+        let mut st = LIVE_PLAYBACK
+            .lock()
+            .map_err(|_| "無法存取待播清單".to_string())?;
+        let rest = st.adopt_queue()?;
+        if idx > st.pending_tracks.len() {
+            return Err("待播清單已經變動，請再試一次".to_string());
+        }
+        st.pending_tracks.drain(..idx - 1);
+        (rest, st.advance())
+    };
+    if let Some(rest) = rest {
+        tokio::spawn(append_context_rest(rest));
     }
-    play_tracks(&tracks, 0, false)
+    play_uri(&next.as_ref().map(track_uri).unwrap_or_default())
 }
 
 pub fn shutdown() {
@@ -2038,6 +2315,88 @@ pub fn clear_user_session() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn song(id: &str) -> AgentTrack {
+        AgentTrack {
+            id: id.to_string(),
+            catalog_id: id.to_string(),
+            title: id.to_uppercase(),
+            ..Default::default()
+        }
+    }
+
+    fn ids(list: &[AgentTrack]) -> String {
+        list.iter().map(|t| t.id.as_str()).collect::<Vec<_>>().join("")
+    }
+
+    /// `current` playing from a context, with `upcoming` reported by Soloist.
+    fn context(current: &str, upcoming: &str) -> LiveAnchor {
+        let mut st = LiveAnchor::new();
+        st.snap.now_playing = Some(song(current));
+        st.upcoming = upcoming.chars().map(|c| song(&c.to_string())).collect();
+        st.context_uri = Some("spotify:playlist:p".to_string());
+        st.rebuild_queue();
+        st
+    }
+
+    fn remove(index: usize, id: &str) -> QueueEdit {
+        QueueEdit::Remove { index, id: id.to_string() }
+    }
+
+    #[test]
+    fn editing_a_context_queue_takes_it_over() {
+        let mut st = context("a", "bcd");
+        let rest = st.edit_queue(&remove(2, "c")).unwrap().expect("context rest");
+        assert_eq!(ids(&st.snap.queue), "abd");
+        assert!(!rest.truncated);
+        let all: Vec<AgentTrack> = "xabcdef".chars().map(|c| song(&c.to_string())).collect();
+        assert_eq!(ids(&rest.pick(&all)), "ef");
+        let shuffled = ContextRest { shuffle: true, ..rest };
+        assert_eq!(shuffled.pick(&all).len(), 3);
+
+        let mv = QueueEdit::Move { from: 2, to: 1, id: "d".to_string() };
+        assert!(st.edit_queue(&mv).unwrap().is_none());
+        assert_eq!(ids(&st.snap.queue), "adb");
+    }
+
+    #[test]
+    fn own_queue_survives_songs_soloist_plays_by_itself() {
+        let mut st = context("a", "bcd");
+        st.edit_queue(&remove(1, "b")).unwrap();
+        // The song ended and Soloist went on to the removed one.
+        assert_eq!(st.on_engine_track(&song("b"), true), EngineMove::PlayOwnNext);
+        assert_eq!(st.advance().unwrap().id, "c");
+        st.snap.now_playing = Some(song("c"));
+        st.expecting_id = None;
+        assert_eq!(st.on_engine_track(&song("c"), false), EngineMove::Follow);
+        // It then agrees with our queue.
+        assert_eq!(st.on_engine_track(&song("d"), true), EngineMove::Follow);
+        st.snap.now_playing = Some(song("d"));
+        st.rebuild_queue();
+        assert_eq!(ids(&st.snap.queue), "d");
+        assert_eq!(st.on_engine_track(&song("e"), true), EngineMove::Stop);
+    }
+
+    #[test]
+    fn skipping_on_another_device_releases_the_queue() {
+        let mut st = context("a", "bcd");
+        st.edit_queue(&remove(1, "b")).unwrap();
+        assert_eq!(st.on_engine_track(&song("z"), false), EngineMove::Follow);
+        assert!(st.session_tracks.is_empty() && !st.edited);
+    }
+
+    #[test]
+    fn stepping_back_puts_the_current_song_first_in_line() {
+        let mut st = context("a", "bcd");
+        st.adopt_queue().unwrap();
+        st.advance().unwrap();
+        st.snap.now_playing = Some(song("b"));
+        assert_eq!(st.step_back().unwrap().id, "a");
+        st.snap.now_playing = Some(song("a"));
+        st.rebuild_queue();
+        assert_eq!(ids(&st.snap.queue), "abcd");
+        assert!(st.step_back().is_none());
+    }
 
     #[test]
     fn parses_real_soloist_v2_playback_item() {

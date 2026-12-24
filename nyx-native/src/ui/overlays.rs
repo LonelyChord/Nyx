@@ -33,7 +33,21 @@ pub(super) fn render_track_context_menu(
 
     // 1: Love, 2: Add to Playlist, 3: Add to Library, 4: Play Next,
     // 5: Play Later, 6: Start Track Radio, 7: Go to Artist (optional), 8: Copy
-    let item_count = if has_artist { 8 } else { 7 };
+    let removal = match &menu.origin {
+        TrackOrigin::None => None,
+        TrackOrigin::Queue(index) => Some((
+            "從待播清單移除",
+            UiAction::EditQueue(QueueEdit::Remove {
+                index: *index,
+                id: tr.effective_id().to_string(),
+            }),
+        )),
+        TrackOrigin::Playlist(card) => Some((
+            "從這個播放列表移除",
+            UiAction::RemoveFromPlaylist(card.clone(), tr.clone()),
+        )),
+    };
+    let item_count = 7 + has_artist as usize + removal.is_some() as usize;
     let menu_w = 248.0f32;
     let header_h = 48.0f32;
     let row_h = 34.0f32;
@@ -254,7 +268,9 @@ pub(super) fn render_track_context_menu(
         );
         frame.push_hit(
             new_r,
-            UiAction::OpenCreatePlaylistModal(Some(tr.clone())),
+            UiAction::OpenPlaylistModal(PlaylistModalKind::Create {
+                pending_track: Some(tr.clone()),
+            }),
             true,
         );
         cy += box_h + 6.0;
@@ -352,9 +368,23 @@ pub(super) fn render_track_context_menu(
         None,
         UiAction::CopyText(copy_str),
     );
+
+    if let Some((label, action)) = removal {
+        draw_item(
+            gpu,
+            frame,
+            &mut cy,
+            Icon::WinClose,
+            color_rgba(RED_ERR, t),
+            label,
+            None,
+            action,
+        );
+    }
 }
 
-pub(super) fn render_create_playlist_modal(
+/// Menu of a playlist: rename and delete.
+pub(super) fn render_playlist_menu(
     gpu: &mut GpuEngine,
     state: &AppState,
     pal: Palette,
@@ -362,7 +392,120 @@ pub(super) fn render_create_playlist_modal(
     h: f32,
     frame: &mut UiFrame,
 ) {
-    let Some(ref modal) = state.create_playlist_modal else {
+    let Some(ref menu) = state.playlist_menu else {
+        return;
+    };
+    let t = crate::physics::nyx_spring(
+        Instant::now().duration_since(menu.opened_at).as_secs_f32() / 0.18,
+    );
+    let (mx, my) = (state.mouse_x, state.mouse_y);
+    frame.push_hit(RectF::new(0.0, 0.0, w, h), UiAction::ClosePlaylistMenu, false);
+
+    let card = &menu.card;
+    let mut items: Vec<(Icon, D2D1_COLOR_F, &str, UiAction)> = vec![(
+        Icon::Play,
+        pal.text_secondary,
+        "立即播放",
+        UiAction::PlayCollection(card.col_type.clone(), card.id.clone()),
+    )];
+    if card.can_edit {
+        items.push((
+            Icon::Lyrics,
+            pal.text_secondary,
+            "重新命名…",
+            UiAction::OpenPlaylistModal(PlaylistModalKind::Rename(card.clone())),
+        ));
+    }
+    items.push((
+        Icon::WinClose,
+        color_rgba(RED_ERR, 1.0),
+        if card.can_edit { "刪除播放列表…" } else { "從資料庫移除…" },
+        UiAction::OpenPlaylistModal(PlaylistModalKind::Delete(card.clone())),
+    ));
+
+    const MENU_W: f32 = 212.0;
+    const ROW_H: f32 = 34.0;
+    let menu_h = items.len() as f32 * ROW_H + 14.0;
+    let px = (menu.x - MENU_W * 0.85).clamp(14.0, (w - MENU_W - 14.0).max(14.0));
+    let mut py = menu.y;
+    if py + menu_h > h - 14.0 {
+        py = menu.y - menu_h - 8.0;
+    }
+    py = py.clamp(48.0, (h - menu_h - 14.0).max(48.0));
+    let mr = RectF::new(px, py + (1.0 - t) * -6.0, MENU_W, menu_h);
+    gpu.draw_directional_shadow(mr, 14.0, 0.90, pal.is_light, None, t);
+    gpu.draw_liquid_glass(GlassParams {
+        rect: mr,
+        radius: 14.0,
+        is_light: pal.is_light,
+        tint_rgb: pal.glass_tint_rgb,
+        tint_strength: if pal.is_light { 0.44 } else { 0.38 },
+        refraction_px: 13.0,
+        dispersion_px: 1.6,
+        accent_rgb: pal.accent_solid_rgb,
+        accent_mix: 0.22,
+        extra_glow: 0.18,
+    });
+    gpu.fill_squircle(
+        mr,
+        14.0,
+        color_rgba(
+            if pal.is_light { 0xffffff } else { 0x10121b },
+            if pal.is_light { 0.22 * t } else { 0.16 * t },
+        ),
+    );
+    gpu.stroke_squircle(
+        mr,
+        14.0,
+        color_rgba(0xffffff, if pal.is_light { 0.72 * t } else { 0.22 * t }),
+        1.0,
+    );
+    frame.push_hit(mr, UiAction::Occlude, false);
+
+    let mut y = mr.y + 7.0;
+    for (icon, mut col, label, action) in items {
+        let row = RectF::new(mr.x + 7.0, y, MENU_W - 14.0, ROW_H);
+        if row.contains(mx, my) {
+            gpu.fill_squircle(row, 8.0, pal.hover_wash);
+        }
+        col.a *= t;
+        gpu.set_brush(col);
+        draw_icon(
+            &gpu.dc,
+            &gpu.d2d_factory,
+            &gpu.round_stroke,
+            icon,
+            row.x + 16.0,
+            row.y + ROW_H * 0.5,
+            if icon == Icon::WinClose { 11.0 } else { 14.0 },
+            &gpu.brush.clone().into(),
+        );
+        let mut tc = pal.text_primary;
+        tc.a *= t;
+        gpu.draw_text(
+            label,
+            RectF::new(row.x + 34.0, row.y, row.w - 42.0, ROW_H),
+            12.5,
+            500,
+            tc,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+        frame.push_hit(row, action, true);
+        y += ROW_H;
+    }
+}
+
+pub(super) fn render_playlist_modal(
+    gpu: &mut GpuEngine,
+    state: &AppState,
+    pal: Palette,
+    w: f32,
+    h: f32,
+    frame: &mut UiFrame,
+) {
+    let Some(ref modal) = state.playlist_modal else {
         return;
     };
     let t = crate::physics::nyx_spring(
@@ -371,10 +514,47 @@ pub(super) fn render_create_playlist_modal(
     // Dimmed backdrop
     let full = RectF::new(0.0, 0.0, w, h);
     gpu.fill_squircle(full, 0.0, color_rgba(0x05060c, 0.48 * t));
-    frame.push_hit(full, UiAction::CloseCreatePlaylistModal, false);
+    frame.push_hit(full, UiAction::ClosePlaylistModal, false);
+
+    let (title, note, ok_label) = match &modal.kind {
+        PlaylistModalKind::Create { pending_track } => (
+            "建立新播放列表".to_string(),
+            pending_track
+                .as_ref()
+                .map(|tr| format!("建立後自動加入「{}」", tr.title))
+                .unwrap_or_default(),
+            "建立",
+        ),
+        PlaylistModalKind::Rename(_) => ("重新命名播放列表".to_string(), String::new(), "儲存"),
+        PlaylistModalKind::Delete(card) if card.can_edit => (
+            format!("刪除「{}」？", card.name),
+            match state.active_platform {
+                ActivePlatform::AppleMusic => {
+                    "這個播放列表會從你的 Apple Music 帳戶刪除，而且無法復原。裡面的歌曲不受影響。"
+                }
+                ActivePlatform::Spotify => {
+                    "這個播放列表會從你的 Spotify 帳戶刪除。裡面的歌曲不受影響。"
+                }
+            }
+            .to_string(),
+            "刪除",
+        ),
+        PlaylistModalKind::Delete(card) => (
+            format!("移除「{}」？", card.name),
+            "這個播放列表會從你的資料庫移除，之後仍可以再次加入。".to_string(),
+            "移除",
+        ),
+    };
+    let is_delete = matches!(modal.kind, PlaylistModalKind::Delete(_));
 
     let mw = 390.0f32;
-    let mh = if modal.pending_track.is_some() { 196.0 } else { 174.0 };
+    let mh = if is_delete {
+        168.0
+    } else if note.is_empty() {
+        174.0
+    } else {
+        196.0
+    };
     let mr = RectF::new(
         (w - mw) * 0.5,
         (h - mh) * 0.5 + (1.0 - t) * 12.0,
@@ -411,7 +591,7 @@ pub(super) fn render_create_playlist_modal(
     frame.push_hit(mr, UiAction::Occlude, false);
 
     gpu.draw_text(
-        "建立新播放列表",
+        &title,
         RectF::new(mr.x + 22.0, mr.y + 18.0, mw - 44.0, 26.0),
         17.0,
         700,
@@ -421,21 +601,66 @@ pub(super) fn render_create_playlist_modal(
         false,
     );
     let mut iy = mr.y + 52.0;
-    if let Some(ref tr) = modal.pending_track {
+    if !note.is_empty() {
         gpu.draw_text(
-            &format!("建立後自動加入「{}」", tr.title),
-            RectF::new(mr.x + 22.0, mr.y + 46.0, mw - 44.0, 20.0),
-            12.0,
+            &note,
+            RectF::new(mr.x + 22.0, mr.y + 46.0, mw - 44.0, if is_delete { 48.0 } else { 20.0 }),
+            if is_delete { 13.0 } else { 12.0 },
             400,
             pal.text_secondary,
-            false,
+            is_delete,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             false,
         );
         iy = mr.y + 74.0;
     }
 
-    let in_r = RectF::new(mr.x + 22.0, iy, mw - 44.0, 38.0);
+    if !is_delete {
+        render_playlist_name_input(gpu, state, pal, RectF::new(mr.x + 22.0, iy, mw - 44.0, 38.0), frame);
+    }
+
+    let by = mr.bottom() - 52.0;
+    let ok_r = RectF::new(mr.right() - 102.0, by, 80.0, 34.0);
+    let cancel_r = RectF::new(ok_r.x - 86.0, by, 76.0, 34.0);
+    gpu.fill_squircle(cancel_r, 10.0, pal.card_bg);
+    gpu.stroke_squircle(cancel_r, 10.0, pal.border_subtle, 1.0);
+    gpu.draw_text(
+        "取消",
+        cancel_r,
+        13.0,
+        600,
+        pal.text_secondary,
+        false,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        false,
+    );
+    frame.push_hit(cancel_r, UiAction::ClosePlaylistModal, true);
+
+    gpu.fill_squircle(
+        ok_r,
+        10.0,
+        if is_delete { color_rgba(0xdc2626, 1.0) } else { pal.accent_solid },
+    );
+    gpu.draw_text(
+        ok_label,
+        ok_r,
+        13.0,
+        600,
+        color_rgba(0xffffff, 1.0),
+        false,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        false,
+    );
+    frame.push_hit(ok_r, UiAction::SubmitPlaylistModal, true);
+}
+
+fn render_playlist_name_input(
+    gpu: &mut GpuEngine,
+    state: &AppState,
+    pal: Palette,
+    in_r: RectF,
+    frame: &mut UiFrame,
+) {
     let foc = state.focused_input == InputField::NewPlaylistName;
     gpu.fill_squircle(in_r, 10.0, pal.input_bg);
     gpu.stroke_squircle(
@@ -500,36 +725,6 @@ pub(super) fn render_create_playlist_modal(
         DWRITE_TEXT_ALIGNMENT_LEADING,
         true,
     );
-
-    let by = mr.bottom() - 52.0;
-    let ok_r = RectF::new(mr.right() - 102.0, by, 80.0, 34.0);
-    let cancel_r = RectF::new(ok_r.x - 86.0, by, 76.0, 34.0);
-    gpu.fill_squircle(cancel_r, 10.0, pal.card_bg);
-    gpu.stroke_squircle(cancel_r, 10.0, pal.border_subtle, 1.0);
-    gpu.draw_text(
-        "取消",
-        cancel_r,
-        13.0,
-        600,
-        pal.text_secondary,
-        false,
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        false,
-    );
-    frame.push_hit(cancel_r, UiAction::CloseCreatePlaylistModal, true);
-
-    gpu.fill_squircle(ok_r, 10.0, pal.accent_solid);
-    gpu.draw_text(
-        "建立",
-        ok_r,
-        13.0,
-        600,
-        color_rgba(0xffffff, 1.0),
-        false,
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        false,
-    );
-    frame.push_hit(ok_r, UiAction::SubmitCreatePlaylist, true);
 }
 
 pub(super) fn render_spotify_device_menu(
@@ -626,7 +821,7 @@ pub(super) fn render_spotify_device_menu(
 
     if devs.is_empty() {
         gpu.draw_text(
-            "找不到作用中的 Spotify 裝置\n點下方即可啟動內建「Nyx Soloist」直接出聲",
+            "找不到可用的 Spotify 裝置\n按下方按鈕，即可在這台電腦播放",
             RectF::new(mr.x + 16.0, mr.y + header_h + 10.0, menu_w - 32.0, 44.0),
             12.0,
             400,
@@ -716,9 +911,9 @@ pub(super) fn render_spotify_device_menu(
             );
             let sq = spotify_soloist::quality_short_label(&state.settings.spotify_audio_quality);
             let sq_detail = if state.settings.spotify_audio_quality == "lossless" {
-                "Soloist 無損運行中 · 24-bit".to_string()
+                "已啟動 · 無損 24-bit".to_string()
             } else {
-                format!("Soloist 引擎運行中 · {sq}")
+                format!("已啟動 · {sq}")
             };
             gpu.draw_text(
                 &sq_detail,
@@ -753,9 +948,9 @@ pub(super) fn render_spotify_device_menu(
                 color_rgba(0xf59e0b, 1.0),
             );
             let txt = match state.soloist_status {
-                SoloistStatus::WaitingPair => "請於官方 App 選「Nyx Soloist」配對",
-                SoloistStatus::Downloading => "下載官方 Soloist 中…",
-                _ => "啟動 Soloist 引擎中…",
+                SoloistStatus::WaitingPair => "請在 Spotify App 選「Nyx Soloist」",
+                SoloistStatus::Downloading => "正在下載 Soloist…",
+                _ => "正在啟動 Soloist…",
             };
             gpu.draw_text(
                 txt,
@@ -805,7 +1000,7 @@ pub(super) fn render_spotify_device_menu(
                 1.0,
             );
             gpu.draw_text(
-                "＋ 啟動 Soloist 無損引擎「Nyx Soloist」",
+                "＋ 在這台電腦播放（Nyx Soloist）",
                 f_inner,
                 11.5,
                 700,
@@ -839,7 +1034,7 @@ pub(super) fn render_spotify_device_menu(
                 1.0,
             );
             gpu.draw_text(
-                "前往設定貼上 Soloist API Key 啟用無損",
+                "到設定貼上 API Key，啟用無損播放",
                 f_inner,
                 11.3,
                 700,

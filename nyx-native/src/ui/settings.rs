@@ -27,7 +27,7 @@ pub(super) fn render_settings_view(
     gpu.fill_squircle(prof_r, 16.0, pal.card_bg);
     gpu.stroke_squircle(prof_r, 16.0, pal.border_subtle, 1.0);
     gpu.draw_text(
-        "個人顯示名稱與頭像",
+        "名稱與頭像",
         RectF::new(prof_r.x + 18.0, prof_r.y + 14.0, cw - 36.0, 22.0),
         13.5,
         600,
@@ -244,7 +244,7 @@ pub(super) fn render_settings_view(
                 false,
             );
             gpu.draw_text(
-                "按需官方登入視窗 · 0 常駐 WebView2",
+                "歌單與喜愛的歌曲會自動同步",
                 RectF::new(am_r.x + 18.0, ay + 22.0, cw - 270.0, 18.0),
                 12.0,
                 400,
@@ -294,7 +294,7 @@ pub(super) fn render_settings_view(
                 false,
             );
             gpu.draw_text(
-                "登入後自動同步個人歌單、喜愛歌曲與高解析無損串流",
+                "登入後會同步歌單與喜愛的歌曲，並可播放無損音質",
                 RectF::new(am_r.x + 18.0, ay + 22.0, cw - 290.0, 18.0),
                 12.0,
                 400,
@@ -433,7 +433,7 @@ pub(super) fn render_settings_view(
             false,
         );
         gpu.draw_text(
-            "選擇無損 ALAC、高解析無損、空間音訊或省流量 AAC",
+            "音質越高，使用的網路流量越多",
             RectF::new(am_r.x + 18.0, qrow_y + 21.0, (cw - 336.0).clamp(120.0, 320.0), 18.0),
             11.8,
             400,
@@ -587,19 +587,19 @@ pub(super) fn render_settings_view(
             let (eng_dot, eng_txt) = match &state.sp_engine_status {
                 EmbeddedPlayerStatus::Connected(_) => (
                     color_rgba(SPOTIFY_GREEN, pal.alpha),
-                    "曲庫連線：已就緒（個人化首頁、搜尋、專輯與歌單同步）".to_string(),
+                    "已連線，可以使用首頁、搜尋與歌單".to_string(),
                 ),
                 EmbeddedPlayerStatus::Authorizing | EmbeddedPlayerStatus::Connecting => (
                     color_rgba(0xf59e0b, pal.alpha),
-                    "曲庫連線：正在連線至 Spotify 伺服器…".to_string(),
+                    "正在連線到 Spotify…".to_string(),
                 ),
                 EmbeddedPlayerStatus::Error(e) => (
                     color_rgba(RED_ERR, pal.alpha),
-                    format!("曲庫連線錯誤：{e}"),
+                    format!("無法連線到 Spotify：{e}"),
                 ),
                 EmbeddedPlayerStatus::Disconnected => (
                     pal.text_muted,
-                    "曲庫連線：未連線".to_string(),
+                    "尚未連線到 Spotify".to_string(),
                 ),
             };
             gpu.draw_text(
@@ -650,7 +650,7 @@ pub(super) fn render_settings_view(
             );
             if show_soloist_input {
                 gpu.draw_text(
-                    "官方無損出聲引擎（Spotify Soloist · 零瀏覽器、支援 24-bit FLAC）：",
+                    "貼上 API Key，用 Spotify 官方的 Soloist 播放無損音質",
                     RectF::new(sp_r.x + 18.0, sy + 72.0, cw - 36.0, 18.0),
                     11.5,
                     600,
@@ -760,7 +760,7 @@ pub(super) fn render_settings_view(
 
                 gpu.fill_squircle(go_r, 9.0, color_rgba(SPOTIFY_GREEN, pal.alpha));
                 gpu.draw_text(
-                    "啟用無損引擎",
+                    "啟用無損播放",
                     go_r,
                     12.0,
                     700,
@@ -774,38 +774,38 @@ pub(super) fn render_settings_view(
                 let (s_dot, s_title, s_sub, s_running) = match &state.soloist_status {
                     SoloistStatus::Ready => (
                         color_rgba(SPOTIFY_GREEN, pal.alpha),
-                        format!("Soloist 音訊引擎「Nyx Soloist」已連線（{sp_q_short}）"),
-                        "官方 WASAPI 直出 · 支援最高 24-bit/44.1kHz 無損音質".to_string(),
+                        format!("「Nyx Soloist」已連線（{sp_q_short}）"),
+                        "由 Spotify 官方的 Soloist 播放，最高支援 24-bit/44.1kHz".to_string(),
                         true,
                     ),
                     SoloistStatus::WaitingPair => (
                         color_rgba(0xf59e0b, pal.alpha),
-                        "Soloist 已啟動 · 等待一次性裝置配對".to_string(),
-                        "請打開手機或網頁 Spotify，在裝置列表點選「Nyx Soloist」即可完成配對".to_string(),
+                        "還差一步：配對播放裝置".to_string(),
+                        "打開手機或網頁版 Spotify，在裝置列表選擇「Nyx Soloist」".to_string(),
                         true,
                     ),
                     SoloistStatus::Downloading => (
                         color_rgba(0xf59e0b, pal.alpha),
-                        "正在下載官方 Spotify Soloist 引擎…".to_string(),
-                        "自動從 Spotify CDN 下載並解壓至本機".to_string(),
+                        "正在下載 Spotify Soloist…".to_string(),
+                        "從 Spotify 官方下載，完成後會自動啟動".to_string(),
                         true,
                     ),
                     SoloistStatus::Starting => (
                         color_rgba(0xf59e0b, pal.alpha),
-                        "正在啟動 Soloist 音訊引擎…".to_string(),
-                        "建立本地 WebSocket 連線中".to_string(),
+                        "正在啟動 Soloist…".to_string(),
+                        "請稍候".to_string(),
                         true,
                     ),
                     SoloistStatus::Error(e) => (
                         color_rgba(RED_ERR, pal.alpha),
-                        "Soloist 引擎啟動失敗".to_string(),
+                        "Soloist 啟動失敗".to_string(),
                         e.clone(),
                         false,
                     ),
                     SoloistStatus::Stopped | SoloistStatus::NotConfigured => (
                         pal.text_muted,
-                        "Soloist 音訊引擎已暫停".to_string(),
-                        "點右側「啟動 Soloist」即可背景直出音訊".to_string(),
+                        "Soloist 已停止".to_string(),
+                        "按「啟動 Soloist」，即可在這台電腦播放".to_string(),
                         false,
                     ),
                 };
@@ -854,7 +854,7 @@ pub(super) fn render_settings_view(
                     gpu.fill_squircle(b_act, 9.0, pal.input_bg);
                     gpu.stroke_squircle(b_act, 9.0, pal.border_bright, 1.0);
                     gpu.draw_text(
-                        "停止引擎",
+                        "停止",
                         b_act,
                         12.0,
                         600,
@@ -892,7 +892,7 @@ pub(super) fn render_settings_view(
                 false,
             );
             gpu.draw_text(
-                "無需建立 Web API App，登入後搭配官方 Soloist 引擎即可無損直出",
+                "透過瀏覽器登入，需要 Spotify Premium",
                 RectF::new(sp_r.x + 18.0, sy + 36.0, cw - 190.0, 18.0),
                 12.0,
                 400,
@@ -939,7 +939,7 @@ pub(super) fn render_settings_view(
             false,
         );
         gpu.draw_text(
-            "套用至 Soloist 引擎（切換後自動重啟引擎即時生效）",
+            "切換時會重新連線，音樂可能短暫中斷",
             RectF::new(sp_r.x + 18.0, qrow_y + 21.0, 320.0, 18.0),
             11.8,
             400,
@@ -1010,7 +1010,7 @@ pub(super) fn render_settings_view(
         1.0,
     );
     gpu.draw_text(
-        &format!("版本與軟體更新（Nyx Native v{}）", updater::CURRENT_VERSION),
+        "軟體更新",
         RectF::new(up_r.x + 18.0, up_r.y + 14.0, cw - 36.0, 22.0),
         13.5,
         600,
@@ -1021,27 +1021,25 @@ pub(super) fn render_settings_view(
     );
     let (up_line1, up_line2, up_is_err) = match &state.update_status {
         UpdateStatus::Idle => (
-            "GitHub Releases 自動檢查更新".to_string(),
-            "啟動時於背景靜默檢查，發現新版本可直接一鍵下載並重啟套用".to_string(),
+            "Nyx 會在啟動時自動檢查更新".to_string(),
+            format!("目前版本 v{}", updater::CURRENT_VERSION),
             false,
         ),
         UpdateStatus::Checking => (
-            "正在向 GitHub 檢查最新版本…".to_string(),
-            "比對 LonelyChord/Nyx 官方發行版本中".to_string(),
+            "正在檢查更新…".to_string(),
+            format!("目前版本 v{}", updater::CURRENT_VERSION),
             false,
         ),
-        UpdateStatus::UpToDate(tag_opt) => {
-            let sub = tag_opt
-                .as_deref()
-                .map(|t| format!("目前版本 v{} 已與最新發行（{t}）同步", updater::CURRENT_VERSION))
-                .unwrap_or_else(|| format!("目前版本 v{} 已是最新", updater::CURRENT_VERSION));
-            ("目前已是最新版本".to_string(), sub, false)
-        }
+        UpdateStatus::UpToDate(_) => (
+            "已是最新版本".to_string(),
+            format!("目前版本 v{}", updater::CURRENT_VERSION),
+            false,
+        ),
         UpdateStatus::Available(info) => {
             let mb = (info.size_bytes as f64) / (1024.0 * 1024.0);
             (
-                format!("發現新版本 v{}（{}）", info.version, info.tag),
-                format!("可攜版更新檔約 {mb:.1} MB，下載完成將自動替換並重新啟動"),
+                format!("發現新版本 v{}", info.version),
+                format!("下載約 {mb:.1} MB，完成後會自動重新啟動 Nyx"),
                 false,
             )
         }
@@ -1051,11 +1049,11 @@ pub(super) fn render_settings_view(
                 info.version,
                 (frac * 100.0).clamp(0.0, 100.0)
             ),
-            "完成後將自動解壓、替換執行檔並重新啟動 Nyx".to_string(),
+            "完成後會自動安裝並重新啟動 Nyx".to_string(),
             false,
         ),
         UpdateStatus::Error(e) => (
-            "檢查或下載更新失敗".to_string(),
+            "無法檢查或下載更新".to_string(),
             e.clone(),
             true,
         ),
@@ -1157,14 +1155,14 @@ pub(super) fn render_settings_view(
 
     // Appearance & Motion toggles card (Nyx App General Settings)
     let toggles = [
-        ("依專輯封面動態取色", "自動強化封面主色並柔和平滑過渡", state.settings.dynamic_accent, UiAction::ToggleDynamicAccent),
-        ("FP16 旋轉極光背景", "384×384 浮點多層旋轉流光＋TPDF 零斷層抖動", state.settings.ambient_glow, UiAction::ToggleAmbientGlow),
-        ("動態極光緩慢漂浮", "播放時 30Hz GPU 極光流動（暫停零耗能）", state.settings.fluid_motion, UiAction::ToggleFluidMotion),
-        ("流動逐字歌詞動效", "240Hz 羽化掃光、漢字防過曝微光與二階彈簧", state.settings.karaoke_words, UiAction::ToggleKaraoke),
-        ("歌詞中文翻譯", "自動匹配官方／AMLL／網易雲人工翻譯並轉繁體中文快取（不使用機翻）", state.settings.lyrics_translation, UiAction::ToggleLyricsTranslation),
-        ("第三方逐字歌詞補全", "Apple Music 缺少逐字時，自動從 AMLL 與網易雲補齊逐字", state.settings.third_party_lyrics, UiAction::ToggleThirdPartyLyrics),
-        ("關閉視窗後背景播放", "點擊關閉按鈕縮至系統匣繼續播放（系統匣右鍵可完全結束）", state.settings.close_to_tray, UiAction::ToggleCloseToTray),
-        ("Discord 狀態同步", "即時顯示播放曲目與剩餘時間", state.settings.discord_rpc, UiAction::ToggleDiscordRpc),
+        ("依封面變換色彩", "介面的重點色會跟著目前歌曲的封面改變", state.settings.dynamic_accent, UiAction::ToggleDynamicAccent),
+        ("封面光暈背景", "在背景加上封面顏色的柔和光暈", state.settings.ambient_glow, UiAction::ToggleAmbientGlow),
+        ("背景緩慢流動", "播放時光暈會慢慢飄動，暫停時靜止", state.settings.fluid_motion, UiAction::ToggleFluidMotion),
+        ("逐字歌詞動畫", "歌詞會隨歌聲逐字亮起", state.settings.karaoke_words, UiAction::ToggleKaraoke),
+        ("歌詞中文翻譯", "在外語歌詞下方顯示繁體中文翻譯", state.settings.lyrics_translation, UiAction::ToggleLyricsTranslation),
+        ("補齊逐字歌詞", "Apple Music 沒有逐字歌詞時，改用其他來源補上", state.settings.third_party_lyrics, UiAction::ToggleThirdPartyLyrics),
+        ("關閉視窗後繼續播放", "視窗會縮到系統匣；要完全結束，請在系統匣圖示按右鍵", state.settings.close_to_tray, UiAction::ToggleCloseToTray),
+        ("顯示 Discord 狀態", "讓朋友看到你正在聽的歌", state.settings.discord_rpc, UiAction::ToggleDiscordRpc),
     ];
     let card_h = 18.0 + 4.0 * 58.0 + (toggles.len() as f32) * 56.0 + 34.0 + 18.0;
     let card_r = RectF::new(x0, y, cw, card_h);
@@ -1174,7 +1172,7 @@ pub(super) fn render_settings_view(
 
     // Theme row
     gpu.draw_text(
-        "介面色彩主題",
+        "介面主題",
         RectF::new(card_r.x + 18.0, ry, 240.0, 22.0),
         14.0,
         600,
@@ -1184,7 +1182,7 @@ pub(super) fn render_settings_view(
         false,
     );
     gpu.draw_text(
-        "深色曜石液態玻璃 / 純白極簡通透玻璃",
+        "選擇深色或淺色外觀",
         RectF::new(card_r.x + 18.0, ry + 22.0, 360.0, 18.0),
         12.0,
         400,
@@ -1217,7 +1215,7 @@ pub(super) fn render_settings_view(
 
     // CJK Font preset selector
     gpu.draw_text(
-        "中／日文主字體",
+        "中文與日文字體",
         RectF::new(card_r.x + 18.0, ry, 220.0, 22.0),
         14.0,
         600,
@@ -1227,7 +1225,7 @@ pub(super) fn render_settings_view(
         false,
     );
     gpu.draw_text(
-        "即時切換思源黑體、圓體風格（Zen Maru）或思源宋體",
+        "介面、歌名與歌詞使用的字體",
         RectF::new(card_r.x + 18.0, ry + 22.0, 340.0, 18.0),
         12.0,
         400,
@@ -1266,7 +1264,7 @@ pub(super) fn render_settings_view(
 
     // English / Numeric mixed font selector
     gpu.draw_text(
-        "英文／數字混排字體",
+        "英文與數字字體",
         RectF::new(card_r.x + 18.0, ry, 220.0, 22.0),
         14.0,
         600,
@@ -1276,7 +1274,7 @@ pub(super) fn render_settings_view(
         false,
     );
     gpu.draw_text(
-        "自動為英文歌名、藝人與時間碼套用幾何無襯線字體",
+        "介面中英文和數字使用的字體",
         RectF::new(card_r.x + 18.0, ry + 22.0, 340.0, 18.0),
         12.0,
         400,
@@ -1288,7 +1286,7 @@ pub(super) fn render_settings_view(
     let en_opts = [
         ("plus-jakarta", "Plus Jakarta", 96.0f32),
         ("inter", "Inter", 68.0f32),
-        ("follow", "跟隨主字體", 82.0f32),
+        ("follow", "與中文相同", 82.0f32),
     ];
     let mut ex = card_r.right() - 18.0;
     for &(id, lbl, bw) in en_opts.iter().rev() {
@@ -1324,7 +1322,7 @@ pub(super) fn render_settings_view(
         false,
     );
     gpu.draw_text(
-        "調整轉場、封面飛躍、彈簧與捲動速度（即時生效）",
+        "調整換頁、封面與捲動動畫的快慢",
         RectF::new(card_r.x + 18.0, ry + 22.0, 320.0, 18.0),
         12.0,
         400,

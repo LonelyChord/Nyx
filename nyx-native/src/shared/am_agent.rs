@@ -68,6 +68,38 @@ pub fn is_numeric_catalog_id(s: &str) -> bool {
     !t.is_empty() && t.len() <= 20 && t.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// A change to the upcoming part of a play queue. The index is where the row was on
+/// screen and `id` names its song, so the edit still lands on the right one when the
+/// queue moved on in the meantime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueueEdit {
+    Remove { index: usize, id: String },
+    /// `to` is the song's index after the move.
+    Move { from: usize, to: usize, id: String },
+}
+
+/// Applies `edit` to the songs from `first_upcoming` on; earlier ones never change.
+pub fn apply_queue_edit(
+    queue: &mut Vec<AgentTrack>,
+    first_upcoming: usize,
+    edit: &QueueEdit,
+) -> Result<(), String> {
+    let (index, id) = match edit {
+        QueueEdit::Remove { index, id } => (*index, id),
+        QueueEdit::Move { from, id, .. } => (*from, id),
+    };
+    let at = (first_upcoming..queue.len())
+        .filter(|&i| queue[i].effective_id() == id)
+        .min_by_key(|&i| i.abs_diff(index))
+        .ok_or_else(|| "待播清單已經變動，請再試一次".to_string())?;
+    let track = queue.remove(at);
+    if let QueueEdit::Move { to, .. } = edit {
+        let to = (to + at).saturating_sub(index).clamp(first_upcoming, queue.len());
+        queue.insert(to, track);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueTrackItem {
@@ -91,6 +123,8 @@ pub struct NativePlaybackSnapshot {
     pub repeat_mode: u8,  // 0 = off, 1 = one, 2 = all
     pub now_playing: Option<AgentTrack>,
     pub queue: Vec<QueueTrackItem>,
+    /// Changes whenever the queue is edited.
+    pub queue_rev: u64,
     pub sample_rate: Option<u64>,
     pub bit_depth: Option<u64>,
     pub audio_format: Option<String>,
@@ -117,6 +151,17 @@ struct SharedState {
     now_playing: Option<AgentTrack>,
     queue: Vec<AgentTrack>,
     queue_pos: usize,
+    queue_rev: u64,
+    /// Songs before this index of `queue` have been handed to the engine.
+    engine_end: usize,
+    /// The engine cannot drop songs, so after an edit it still holds old ones behind the
+    /// edited queue. They are caught when it reaches them (see `stale_advance`).
+    engine_stale: bool,
+    /// The engine picks its own order, so `queue_pos + 1` does not predict the next song.
+    engine_shuffled: bool,
+    refill_requested: bool,
+    /// The edited queue has played to its end.
+    finished: bool,
     track_cache: HashMap<String, AgentTrack>,
     sample_rate: Option<u64>,
     bit_depth: Option<u64>,
@@ -162,6 +207,25 @@ impl SharedState {
         }
     }
 
+    fn next_playable(&self, after: usize) -> Option<usize> {
+        (after + 1..self.queue.len()).find(|&i| self.queue[i].effective_catalog_id().is_some())
+    }
+
+    /// Where playback goes when the engine moved to another item by itself while it holds
+    /// songs that are no longer in the queue. `is_new` tells whether a song is that item.
+    fn stale_advance(&self, ended: bool, is_new: impl Fn(&AgentTrack) -> bool) -> StaleAdvance {
+        let pos = self.queue_pos;
+        if (!ended || self.repeat_mode == 1) && self.queue.get(pos).is_some_and(&is_new) {
+            return StaleAdvance::Follow(pos);
+        }
+        match self.next_playable(pos) {
+            Some(i) if is_new(&self.queue[i]) => StaleAdvance::Follow(i),
+            Some(i) => StaleAdvance::Replay(i),
+            None if self.repeat_mode == 2 => StaleAdvance::Replay(0),
+            None => StaleAdvance::Finish,
+        }
+    }
+
     fn to_snapshot(&self) -> NativePlaybackSnapshot {
         let now = Instant::now();
         let effective_playing = if let Some(until) = self.optimistic_pause_until {
@@ -173,11 +237,14 @@ impl SharedState {
         } else {
             self.playing
         };
+        // A window around the current song: whole libraries can be queued.
+        let first_shown = self.queue_pos.saturating_sub(10);
         let queue_items: Vec<QueueTrackItem> = self
             .queue
             .iter()
-            .take(80)
             .enumerate()
+            .skip(first_shown)
+            .take(100)
             .map(|(idx, t)| QueueTrackItem {
                 track: t.clone(),
                 queue_index: idx,
@@ -200,6 +267,7 @@ impl SharedState {
             repeat_mode: self.repeat_mode,
             now_playing: self.now_playing.clone(),
             queue: queue_items,
+            queue_rev: self.queue_rev,
             sample_rate: self.sample_rate,
             bit_depth: self.bit_depth,
             audio_format: self.audio_format.clone(),
@@ -207,6 +275,16 @@ impl SharedState {
         }
     }
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum StaleAdvance {
+    Follow(usize),
+    Replay(usize),
+    Finish,
+}
+
+/// Songs handed to the engine at a time.
+const ENGINE_BATCH: usize = 50;
 
 static SHARED: Lazy<RwLock<SharedState>> = Lazy::new(|| RwLock::new(SharedState::new()));
 static ACTIVE_STOREFRONT: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new("tw".to_string()));
@@ -344,6 +422,14 @@ enum WorkerCommand {
         play_next: bool,
         reply: Sender<Result<(), String>>,
     },
+    EditQueue {
+        edit: QueueEdit,
+        reply: Sender<Result<(), String>>,
+    },
+    /// Hands the engine the next batch of a long queue.
+    ExtendQueue,
+    /// The edited queue is over; keep the engine from playing its leftovers.
+    FinishQueue,
     Control {
         action: String,
         value: Option<f64>,
@@ -1164,6 +1250,9 @@ mod win_com {
         let mut major_change = false;
 
         if let Ok(mut s) = SHARED.write() {
+            if s.finished {
+                return;
+            }
             let now = Instant::now();
 
             if let Some(cbp) = cbp_opt {
@@ -1202,9 +1291,42 @@ mod win_com {
             }
 
             let primary_id = adam_id.as_deref().or(cloud_id.as_deref());
+            let title_lower = np_title.map(str::to_lowercase);
+            // Without a store id the engine only names its own database entry.
+            let is_new = |t: &AgentTrack| {
+                primary_id.is_some_and(|pid| t.catalog_id == pid || t.id == pid)
+                    || (adam_id.is_none()
+                        && title_lower.as_deref() == Some(t.title.to_lowercase().as_str()))
+            };
+            if pqi_changed && s.engine_stale && (primary_id.is_some() || np_title.is_some()) {
+                let ended = s.duration_sec - s.current_position_sec() <= 3.0;
+                match s.stale_advance(ended, is_new) {
+                    StaleAdvance::Follow(_) => {}
+                    StaleAdvance::Replay(index) => {
+                        drop(s);
+                        let (reply, _) = mpsc::channel();
+                        post_cmd(WorkerCommand::PlayQueueIndex { index, reply });
+                        return;
+                    }
+                    StaleAdvance::Finish => {
+                        s.finished = true;
+                        s.playing = false;
+                        s.anchor_pos_sec = s.duration_sec;
+                        s.anchor_instant = None;
+                        drop(s);
+                        post_cmd(WorkerCommand::FinishQueue);
+                        notify_ui_state_changed(true);
+                        return;
+                    }
+                }
+            }
             if pqi_changed || (s.now_playing.is_none() && (primary_id.is_some() || np_title.is_some())) {
-                let mut matched_idx = None;
-                if let Some(pid) = primary_id {
+                // Neighbours first: the same song can be in the queue more than once.
+                let pos = s.queue_pos;
+                let mut matched_idx = [pos, pos + 1, pos.wrapping_sub(1)]
+                    .into_iter()
+                    .find(|&i| s.queue.get(i).is_some_and(is_new));
+                if let (None, Some(pid)) = (matched_idx, primary_id) {
                     matched_idx = s.queue.iter().position(|t| {
                         t.catalog_id == pid || t.id == pid
                     });
@@ -1218,6 +1340,14 @@ mod win_com {
 
                 if let Some(idx) = matched_idx {
                     s.queue_pos = idx;
+                    if !s.engine_shuffled
+                        && !s.refill_requested
+                        && s.engine_end < s.queue.len()
+                        && idx + 5 >= s.engine_end
+                    {
+                        s.refill_requested = true;
+                        post_cmd(WorkerCommand::ExtendQueue);
+                    }
                     let mut track = s.queue[idx].clone();
                     if let Some(d) = dur_opt.filter(|&d| d > 0.0) {
                         track.duration_ms = (d * 1000.0).round() as u64;
@@ -1633,19 +1763,16 @@ mod win_com {
                 install_info: install_info.clone(),
             };
 
-            // Live probe `GetPlayQueueState` to ensure command table matches actual running build
+            // A Store update can renumber the commands: use the table whose queue query answers.
             if !sess.probe_queue_cmd(sess.cmds.get_play_queue_state) {
-                let alt = if sess.cmds.get_play_queue_state
-                    == PlaybackCommandTable::MODERN_11792_PLUS.get_play_queue_state
-                {
-                    PlaybackCommandTable::LEGACY_PRE_11792
-                } else {
-                    PlaybackCommandTable::MODERN_11792_PLUS
-                };
-                if sess.probe_queue_cmd(alt.get_play_queue_state) {
-                    sess.cmds = alt;
-                    install_info.cmd_table = alt;
-                    sess.install_info = install_info.clone();
+                let expected = sess.cmds;
+                for table in PlaybackCommandTable::ALL.into_iter().filter(|t| *t != expected) {
+                    if sess.probe_queue_cmd(table.get_play_queue_state) {
+                        sess.cmds = table;
+                        install_info.cmd_table = table;
+                        sess.install_info = install_info.clone();
+                        break;
+                    }
                 }
             }
 
@@ -1892,6 +2019,38 @@ mod win_com {
                 selected_idx = 0;
             }
             DESIRED_SHUFFLE.store(shuffle, Ordering::Release);
+            if let Ok(mut s) = SHARED.write() {
+                s.shuffle_mode = if shuffle { 1 } else { 0 };
+            }
+            self.start_queue(tracks, selected_idx, start_playing)
+        }
+
+        /// The engine must follow the order it is given; Nyx does the shuffling.
+        unsafe fn stop_engine_shuffle(&mut self) {
+            if !SHARED.read().is_ok_and(|s| s.engine_shuffled) {
+                return;
+            }
+            let off = PlistValue::dict([("shuffle", PlistValue::String("off".to_string()))]);
+            if self.exec_playback_cmd(self.cmds.set_shuffle_mode, Some(off)).is_ok() {
+                if let Ok(mut s) = SHARED.write() {
+                    s.engine_shuffled = false;
+                }
+            }
+        }
+
+        /// Replaces the engine's queue with `tracks` and starts at `selected_idx`.
+        unsafe fn start_queue(
+            &mut self,
+            tracks: Vec<AgentTrack>,
+            selected_idx: usize,
+            start_playing: bool,
+        ) -> Result<(), String> {
+            self.stop_engine_shuffle();
+            // Window up to 60 tracks starting around selected_idx for snappy COM payload
+            let win_start = selected_idx.saturating_sub(10);
+            let win_end = (win_start + 60).min(tracks.len());
+            // An uploaded song is played alone, outside the store queue.
+            let is_store = tracks[selected_idx].effective_catalog_id().is_some();
 
             // Cache metadata for all tracks in the queue
             if let Ok(mut s) = SHARED.write() {
@@ -1906,7 +2065,11 @@ mod win_com {
                 let chosen = tracks[selected_idx].clone();
                 s.queue = tracks.clone();
                 s.queue_pos = selected_idx;
-                s.shuffle_mode = if shuffle { 1 } else { 0 };
+                s.queue_rev += 1;
+                s.engine_end = if is_store { win_end } else { tracks.len() };
+                s.engine_stale = false;
+                s.refill_requested = false;
+                s.finished = false;
                 s.duration_sec = chosen.duration_sec();
                 s.anchor_pos_sec = 0.0;
                 s.anchor_instant = None;
@@ -1920,16 +2083,13 @@ mod win_com {
             }
             notify_ui_state_changed(true);
 
-            // Window up to 60 tracks starting around selected_idx for snappy COM payload
-            let win_start = selected_idx.saturating_sub(10);
-            let win_end = (win_start + 60).min(tracks.len());
             let rel_selected = selected_idx - win_start;
             let window = &tracks[win_start..win_end];
             let chosen = &window[rel_selected];
 
             let action = if start_playing { "play" } else { "pause" };
 
-            if chosen.effective_catalog_id().is_some() {
+            if is_store {
                 // Keep contiguous store-track window (filter to catalog-playable tracks while preserving selected index)
                 let mut store_items = Vec::with_capacity(window.len());
                 let mut mapped_sel = 0usize;
@@ -1997,7 +2157,102 @@ mod win_com {
             Ok(())
         }
 
+        unsafe fn send_batch(&mut self, batch: &[AgentTrack], action: &str) -> Result<(), String> {
+            let items: Vec<PlistValue> = batch
+                .iter()
+                .filter(|t| t.effective_catalog_id().is_some())
+                .map(build_store_item_plist)
+                .collect();
+            if items.is_empty() {
+                return Ok(());
+            }
+            let params = PlistValue::dict([
+                ("storeParams", PlistValue::dict([("items", PlistValue::Array(items))])),
+                ("action", PlistValue::String(action.to_string())),
+            ]);
+            self.exec_playback_cmd(self.cmds.start_or_queue_playback, Some(params))
+                .map(|_| ())
+        }
+
+        /// Puts the edited queue right behind the current song. What the engine held before
+        /// ends up behind it.
+        unsafe fn insert_upcoming(&mut self) -> Result<(), String> {
+            let batch: Vec<AgentTrack> = {
+                let mut s = SHARED.write().map_err(|_| "播放狀態鎖定失敗".to_string())?;
+                let from = (s.queue_pos + 1).min(s.queue.len());
+                let to = (from + ENGINE_BATCH).min(s.queue.len());
+                s.engine_stale = true;
+                s.engine_end = to;
+                s.queue[from..to].to_vec()
+            };
+            self.send_batch(&batch, "queueNext")
+        }
+
+        unsafe fn extend_queue(&mut self) -> Result<(), String> {
+            let batch: Vec<AgentTrack> = {
+                let mut s = SHARED.write().map_err(|_| "播放狀態鎖定失敗".to_string())?;
+                s.refill_requested = false;
+                let from = s.engine_end;
+                if s.finished || from >= s.queue.len() {
+                    return Ok(());
+                }
+                if s.engine_stale {
+                    drop(s);
+                    return self.insert_upcoming();
+                }
+                let to = (from + ENGINE_BATCH).min(s.queue.len());
+                s.engine_end = to;
+                s.queue[from..to].to_vec()
+            };
+            self.send_batch(&batch, "queueLater")
+        }
+
+        unsafe fn edit_queue(&mut self, edit: &QueueEdit) -> Result<(), String> {
+            {
+                let mut s = SHARED.write().map_err(|_| "播放狀態鎖定失敗".to_string())?;
+                let first_upcoming = s.queue_pos + 1;
+                apply_queue_edit(&mut s.queue, first_upcoming, edit)?;
+                s.queue_rev += 1;
+                s.engine_stale = true;
+                if s.engine_shuffled {
+                    // The order on screen is the user's own now.
+                    s.shuffle_mode = 0;
+                    DESIRED_SHUFFLE.store(false, Ordering::Release);
+                }
+            }
+            notify_ui_state_changed(true);
+            self.stop_engine_shuffle();
+            self.insert_upcoming()
+        }
+
+        /// Restarts Nyx's queue at `index` without touching the shuffle setting.
+        unsafe fn play_at(&mut self, index: usize) -> Result<(), String> {
+            let queue = SHARED.read().map(|s| s.queue.clone()).unwrap_or_default();
+            if index >= queue.len() {
+                return Err("待播清單索引超出範圍".to_string());
+            }
+            self.start_queue(queue, index, true)
+        }
+
         unsafe fn queue_track(&mut self, track: AgentTrack, play_next: bool) -> Result<(), String> {
+            if !play_next {
+                // The engine's end is not the queue's end: list it, and hand it over in turn.
+                let deferred = SHARED.write().is_ok_and(|mut s| {
+                    let deferred = s.engine_stale || s.engine_end < s.queue.len();
+                    if deferred {
+                        s.queue.push(track.clone());
+                        s.queue_rev += 1;
+                    }
+                    deferred
+                });
+                if deferred {
+                    notify_ui_state_changed(true);
+                    let near_end = SHARED.read().is_ok_and(|s| {
+                        s.engine_end + 1 == s.queue.len() && s.engine_end <= s.queue_pos + 5
+                    });
+                    return if near_end { self.extend_queue() } else { Ok(()) };
+                }
+            }
             let action = if play_next { "queueNext" } else { "queueLater" };
             if track.effective_catalog_id().is_some() {
                 let params = PlistValue::dict([
@@ -2042,13 +2297,36 @@ mod win_com {
                 } else {
                     s.queue.push(track);
                 }
+                s.engine_end += 1;
+                s.queue_rev += 1;
             }
             notify_ui_state_changed(true);
             Ok(())
         }
 
         unsafe fn control(&mut self, action: &str, value: Option<f64>) -> Result<(), String> {
+            let (stale, finished, pos, next, repeat_all) = SHARED
+                .read()
+                .map(|s| {
+                    (s.engine_stale, s.finished, s.queue_pos, s.next_playable(s.queue_pos), s.repeat_mode == 2)
+                })
+                .unwrap_or_default();
             match action {
+                "play" if finished => self.play_at(pos),
+                "seek" if finished => Ok(()),
+                "next" if stale && (finished || next.is_none()) => match next {
+                    Some(i) => self.play_at(i),
+                    None if repeat_all => self.play_at(0),
+                    None => Ok(()),
+                },
+                "prev" if stale => {
+                    let at_start = SHARED.read().is_ok_and(|s| s.current_position_sec() < 3.0);
+                    if finished || (at_start && pos > 0) {
+                        self.play_at(if at_start { pos - 1 } else { pos })
+                    } else {
+                        self.control("seek", Some(0.0))
+                    }
+                }
                 "play" => {
                     if let Ok(mut s) = SHARED.write() {
                         s.optimistic_pause_until = None;
@@ -2129,6 +2407,7 @@ mod win_com {
                     DESIRED_SHUFFLE.store(on, Ordering::Release);
                     if let Ok(mut s) = SHARED.write() {
                         s.shuffle_mode = if on { 1 } else { 0 };
+                        s.engine_shuffled = on;
                     }
                     let mode_str = if on { "tracks" } else { "off" };
                     let _ = self.exec_playback_cmd(
@@ -2247,16 +2526,33 @@ mod win_com {
                             let _ = reply.send(res);
                         }
                         WorkerCommand::PlayQueueIndex { index, reply } => {
-                            let queue_clone = SHARED.read().map(|s| s.queue.clone()).unwrap_or_default();
-                            if index >= queue_clone.len() {
-                                let _ = reply.send(Err("待播清單索引超出範圍".to_string()));
-                                continue;
-                            }
-                            let res = match ensure_worker_session(&mut session) {
-                                Ok(sess) => sess.play_tracks(queue_clone, index, false, true),
-                                Err(e) => Err(e),
-                            };
+                            let res = ensure_worker_session(&mut session)
+                                .and_then(|sess| sess.play_at(index));
                             let _ = reply.send(res);
+                        }
+                        WorkerCommand::EditQueue { edit, reply } => {
+                            let res = ensure_worker_session(&mut session)
+                                .and_then(|sess| sess.edit_queue(&edit));
+                            if res.is_err() {
+                                // Makes the UI drop the edit it already shows.
+                                if let Ok(mut s) = SHARED.write() {
+                                    s.queue_rev += 1;
+                                }
+                                notify_ui_state_changed(true);
+                            }
+                            let _ = reply.send(res);
+                        }
+                        WorkerCommand::ExtendQueue => {
+                            if let Some(ref mut sess) = session {
+                                if let Err(e) = sess.extend_queue() {
+                                    eprintln!("[am] extending the queue failed: {e}");
+                                }
+                            }
+                        }
+                        WorkerCommand::FinishQueue => {
+                            if let Some(ref mut sess) = session {
+                                let _ = sess.exec_playback_cmd(sess.cmds.pause, None);
+                            }
                         }
                         WorkerCommand::QueueTrack {
                             track,
@@ -2339,9 +2635,11 @@ mod win_com {
                     WorkerCommand::PlayTracks { reply, .. }
                     | WorkerCommand::PlayQueueIndex { reply, .. }
                     | WorkerCommand::QueueTrack { reply, .. }
+                    | WorkerCommand::EditQueue { reply, .. }
                     | WorkerCommand::Control { reply, .. } => {
                         let _ = reply.send(Err("原生 AMPLibraryAgent 僅支援 Windows".to_string()));
                     }
+                    WorkerCommand::ExtendQueue | WorkerCommand::FinishQueue => {}
                     WorkerCommand::Disconnect { reply } => {
                         let _ = reply.send(());
                     }
@@ -2357,6 +2655,17 @@ static WORKER_TX: Lazy<Mutex<Sender<WorkerCommand>>> =
 
 pub fn init_process_com_security() -> i32 {
     win_com::init_process_com_security()
+}
+
+/// Sends a command without waiting, for use from playback event callbacks.
+fn post_cmd(cmd: WorkerCommand) {
+    if let Ok(tx) = WORKER_TX.lock() {
+        let _ = tx.send(cmd);
+    }
+}
+
+pub fn edit_queue(edit: QueueEdit) -> Result<(), String> {
+    send_cmd(|reply| WorkerCommand::EditQueue { edit, reply })?
 }
 
 fn send_cmd<T>(build: impl FnOnce(Sender<T>) -> WorkerCommand) -> Result<T, String> {
@@ -2452,6 +2761,82 @@ mod tests {
         assert!(song_count > 0, "expected search songs > 0");
 
         disconnect();
+    }
+
+    fn songs(ids: &[&str]) -> Vec<AgentTrack> {
+        ids.iter()
+            .map(|id| AgentTrack {
+                id: id.to_string(),
+                catalog_id: id.to_string(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn ids(queue: &[AgentTrack]) -> Vec<&str> {
+        queue.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    #[test]
+    fn queue_edits_follow_the_song_and_keep_played_ones() {
+        let mv = |from, to, id: &str| QueueEdit::Move { from, to, id: id.to_string() };
+        let rm = |index, id: &str| QueueEdit::Remove { index, id: id.to_string() };
+
+        let mut q = songs(&["1", "2", "3", "4", "5"]);
+        apply_queue_edit(&mut q, 1, &mv(4, 1, "5")).unwrap();
+        assert_eq!(ids(&q), ["1", "5", "2", "3", "4"]);
+        apply_queue_edit(&mut q, 1, &mv(1, 4, "5")).unwrap();
+        assert_eq!(ids(&q), ["1", "2", "3", "4", "5"]);
+        apply_queue_edit(&mut q, 1, &rm(2, "3")).unwrap();
+        assert_eq!(ids(&q), ["1", "2", "4", "5"]);
+
+        // The queue lost its first row after the user grabbed "5" at 3 to drop it at 2.
+        q.remove(0);
+        apply_queue_edit(&mut q, 1, &mv(3, 2, "5")).unwrap();
+        assert_eq!(ids(&q), ["2", "5", "4"]);
+
+        // Never in front of, or out of, the part already played.
+        apply_queue_edit(&mut q, 1, &mv(2, 0, "4")).unwrap();
+        assert_eq!(ids(&q), ["2", "4", "5"]);
+        assert!(apply_queue_edit(&mut q, 1, &rm(0, "2")).is_err());
+        assert!(apply_queue_edit(&mut q, 1, &rm(1, "9")).is_err());
+        assert_eq!(ids(&q), ["2", "4", "5"]);
+
+        // Of two equal songs, the one that was picked.
+        let mut q = songs(&["1", "2", "3", "2"]);
+        apply_queue_edit(&mut q, 1, &rm(3, "2")).unwrap();
+        assert_eq!(ids(&q), ["1", "2", "3"]);
+    }
+
+    #[test]
+    fn leftover_songs_do_not_play_after_an_edit() {
+        let mut s = SharedState::new();
+        s.queue = songs(&["1", "3", "2"]);
+        let to = |id: &'static str| move |t: &AgentTrack| t.id == id;
+        assert_eq!(s.stale_advance(true, to("3")), StaleAdvance::Follow(1));
+        assert_eq!(s.stale_advance(true, to("2")), StaleAdvance::Replay(1));
+        // The engine renumbered its queue while the song kept playing.
+        assert_eq!(s.stale_advance(false, to("1")), StaleAdvance::Follow(0));
+
+        s.queue_pos = 2;
+        assert_eq!(s.stale_advance(true, to("2")), StaleAdvance::Finish);
+        s.repeat_mode = 1;
+        assert_eq!(s.stale_advance(true, to("2")), StaleAdvance::Follow(2));
+        s.repeat_mode = 2;
+        assert_eq!(s.stale_advance(true, to("3")), StaleAdvance::Replay(0));
+    }
+
+    #[test]
+    fn shown_queue_is_a_window_around_the_current_song() {
+        let all: Vec<String> = (1..=300).map(|n| n.to_string()).collect();
+        let mut s = SharedState::new();
+        s.queue = songs(&all.iter().map(String::as_str).collect::<Vec<_>>());
+        s.queue_pos = 150;
+        s.now_playing = Some(s.queue[150].clone());
+        let shown = s.to_snapshot().queue;
+        assert_eq!(shown.len(), 100);
+        assert_eq!(shown[0].queue_index, 140);
+        assert!(shown[10].is_current && shown[10].track.id == "151");
     }
 
     #[test]

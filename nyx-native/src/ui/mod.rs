@@ -4,7 +4,7 @@
 
 #![allow(dead_code)]
 
-use crate::am_agent::AgentTrack;
+use crate::am_agent::{AgentTrack, QueueEdit};
 use crate::am_api::{self, TimedWord};
 use crate::gpu::{color_rgba, GlassParams, GpuEngine};
 use crate::icons::{draw_icon, Icon};
@@ -12,12 +12,15 @@ use crate::lyrics_ext::LyricsSourcePref;
 use crate::physics::{cjk_stroke_attenuation, lerp, lerp_clamped, RectF};
 use crate::state::{
     format_ms, format_time, rgb_f32_to_u32, ActivePlatform, ActiveView, AppState, CollectionCard,
-    DragTarget, FlightTarget, ImmersiveTab, InputField, PageTransitionDir, UpdateStatus,
+    DragTarget, FlightTarget, ImmersiveTab, InputField, LibrarySort, LibraryStatus,
+    PageTransitionDir, PlaylistModalKind, SearchStatus, SortOrder, TrackOrigin, UpdateStatus,
+    QUEUE_PITCH, QUEUE_TOP,
 };
 use crate::spotify_api;
 use crate::spotify_player::EmbeddedPlayerStatus;
 use crate::spotify_soloist::{self, SoloistStatus};
 use crate::updater;
+use std::sync::Arc;
 use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -45,8 +48,8 @@ use immersive::{
     render_immersive_overlay,
 };
 use overlays::{
-    render_create_playlist_modal, render_lyrics_source_menu, render_spotify_device_menu,
-    render_track_context_menu,
+    render_lyrics_source_menu, render_playlist_menu, render_playlist_modal,
+    render_spotify_device_menu, render_track_context_menu,
 };
 use pages::render_main_stage;
 
@@ -65,6 +68,10 @@ pub enum UiAction {
     Nav(ActiveView),
     Back,
     FocusInput(InputField),
+    SearchFor(String),
+    ClearRecentSearches,
+    SetLibraryOrder(SortOrder),
+    ClearLibraryFilter,
     OpenCollection(CollectionCard, Option<String>),
     OpenArtist {
         name: String,
@@ -72,7 +79,7 @@ pub enum UiAction {
     },
     PlayCollection(String, String),
     PlayTrack {
-        tracks: Vec<AgentTrack>,
+        tracks: Arc<Vec<AgentTrack>>,
         idx: usize,
         shuffle: bool,
     },
@@ -84,7 +91,13 @@ pub enum UiAction {
     CycleRepeat,
     ToggleLove,
     ToggleLoveTrack(AgentTrack),
-    OpenTrackMenu(AgentTrack, f32, f32),
+    OpenTrackMenu(AgentTrack, f32, f32, TrackOrigin),
+    OpenPlaylistMenu(CollectionCard, f32, f32),
+    ClosePlaylistMenu,
+    EditQueue(QueueEdit),
+    /// Row of `snap.queue`.
+    StartQueueDrag(usize),
+    RemoveFromPlaylist(CollectionCard, AgentTrack),
     CloseTrackMenu,
     ToggleMenuPlaylists,
     AddTrackToPlaylist {
@@ -92,9 +105,9 @@ pub enum UiAction {
         playlist_name: String,
         track: AgentTrack,
     },
-    OpenCreatePlaylistModal(Option<AgentTrack>),
-    CloseCreatePlaylistModal,
-    SubmitCreatePlaylist,
+    OpenPlaylistModal(PlaylistModalKind),
+    ClosePlaylistModal,
+    SubmitPlaylistModal,
     AddToLibrary {
         col_type: String,
         id: String,
@@ -221,6 +234,15 @@ impl Palette {
     }
 }
 
+/// Discover page wording: (page, albums, songs). Apple Music serves real charts, while Spotify
+/// only offers albums and tracks picked from the user's own home feed.
+fn discover_labels(platform: ActivePlatform) -> (&'static str, &'static str, &'static str) {
+    match platform {
+        ActivePlatform::AppleMusic => ("新發現與排行", "熱門專輯", "熱門單曲"),
+        ActivePlatform::Spotify => ("為你推薦", "推薦專輯", "你可能想聽"),
+    }
+}
+
 #[inline]
 fn smoothstep01(t: f32) -> f32 {
     let x = t.clamp(0.0, 1.0);
@@ -242,8 +264,8 @@ fn build_palette(state: &AppState) -> Palette {
             card_hover: color_rgba(0xffffff, 0.98),
             input_bg: color_rgba(0xffffff, 0.84),
             text_primary: color_rgba(0x11141c, 1.0),
-            text_secondary: color_rgba(0x3f4556, 0.82),
-            text_muted: color_rgba(0x525a6e, 0.64),
+            text_secondary: color_rgba(0x3f4556, 0.92),
+            text_muted: color_rgba(0x525a6e, 0.88),
             accent_ink: color_rgba(accent_ink_u32, 1.0),
             accent_solid: color_rgba(accent_solid_u32, 1.0),
             accent_soft: color_rgba(accent_solid_u32, 0.14),
@@ -271,8 +293,8 @@ fn build_palette(state: &AppState) -> Palette {
             card_hover: color_rgba(0x24242c, 0.98),
             input_bg: color_rgba(0x1c1c23, 0.92),
             text_primary: color_rgba(0xf5f5f7, 1.0),
-            text_secondary: color_rgba(0x9a9aa4, 0.95),
-            text_muted: color_rgba(0x767682, 0.90),
+            text_secondary: color_rgba(0xb6b6c0, 0.95),
+            text_muted: color_rgba(0x9494a0, 0.95),
             accent_ink: color_rgba(accent_ink_u32, 1.0),
             accent_solid: color_rgba(accent_solid_u32, 1.0),
             accent_soft: color_rgba(accent_solid_u32, 0.24),
@@ -310,10 +332,17 @@ pub struct SelectableText {
     pub is_input: bool,
 }
 
+/// What a right click opens a menu for.
+#[derive(Clone, Debug)]
+pub enum ContextTarget {
+    Track(AgentTrack, TrackOrigin),
+    Playlist(CollectionCard),
+}
+
 pub struct UiFrame {
     pub hits: Vec<HitRegion>,
     pub selectables: Vec<SelectableText>,
-    pub context_tracks: Vec<(RectF, AgentTrack)>,
+    pub context_targets: Vec<(RectF, ContextTarget)>,
     pub drag_caption_rect: RectF,
     pub main_stage_rect: RectF,
     pub sidebar_scroll_rect: RectF,
@@ -325,7 +354,7 @@ impl Default for UiFrame {
         Self {
             hits: Vec::with_capacity(160),
             selectables: Vec::with_capacity(64),
-            context_tracks: Vec::with_capacity(64),
+            context_targets: Vec::with_capacity(64),
             drag_caption_rect: RectF::default(),
             main_stage_rect: RectF::default(),
             sidebar_scroll_rect: RectF::default(),
@@ -343,17 +372,16 @@ impl UiFrame {
         });
     }
 
-    fn push_context_track(&mut self, rect: RectF, track: AgentTrack) {
-        self.context_tracks.push((rect, track));
+    fn push_context(&mut self, rect: RectF, target: ContextTarget) {
+        self.context_targets.push((rect, target));
     }
 
-    pub fn hit_context_track(&self, x: f32, y: f32) -> Option<AgentTrack> {
-        for (r, tr) in self.context_tracks.iter().rev() {
-            if r.contains(x, y) {
-                return Some(tr.clone());
-            }
-        }
-        None
+    pub fn hit_context(&self, x: f32, y: f32) -> Option<ContextTarget> {
+        self.context_targets
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(x, y))
+            .map(|(_, target)| target.clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -458,7 +486,8 @@ pub fn render_frame(
     if !state.pending_gpu_art.is_empty() {
         let items: Vec<_> = state.pending_gpu_art.drain(..).collect();
         for item in items {
-            let evicted = gpu.upload_art_rgba(item.url, item.width, item.height, &item.rgba);
+            let evicted =
+                gpu.upload_art_rgba(item.url, item.width, item.height, &item.rgba, &item.mips);
             for key in evicted {
                 state.art_decode_requested.remove(&key);
             }
@@ -485,8 +514,6 @@ pub fn render_frame(
     let h = gpu.height_dip();
     let pal = build_palette(state);
     let mut frame = UiFrame::default();
-    let mx = state.mouse_x;
-    let my = state.mouse_y;
 
     let np_art = state.current_art_url();
     if !np_art.is_empty() {
@@ -573,7 +600,7 @@ pub fn render_frame(
                 let in_a = smoothstep01((pt - 0.28) / 0.72) * stage_imm_vis * shell_alpha;
                 // Always pre-compute Detail hero rect on frame 0 so ArtworkFlight knows exact target!
                 if state.active_view == ActiveView::Detail {
-                    let base_y = frame_rect.y + 26.0 + if !state.nav_history.is_empty() { 34.0 } else { 0.0 } - state.page_scroll.pos;
+                    let base_y = frame_rect.y + 26.0 - state.page_scroll.pos;
                     state.rect_detail_hero = Some(RectF::new(frame_rect.x + 30.0, base_y, 210.0, 210.0));
                 }
                 if in_a > 0.01 {
@@ -589,33 +616,6 @@ pub fn render_frame(
                 let stage_a = stage_imm_vis * shell_alpha;
                 let shifted = RectF::new(frame_rect.x, frame_rect.y + imm_push_y, frame_rect.w, frame_rect.h);
                 render_main_stage(gpu, state, pal.scaled(stage_a), shifted, &mut frame);
-            }
-
-            // Back button (floating top-left of .page-frame)
-            let back_a = stage_imm_vis * shell_alpha;
-            if !state.nav_history.is_empty() && back_a > 0.05 {
-                let bp = pal.scaled(back_a);
-                let br = RectF::new(frame_rect.x + 22.0, frame_rect.y + 18.0, 34.0, 34.0);
-                let hov = br.contains(mx, my);
-                gpu.fill_squircle(
-                    br,
-                    17.0,
-                    if hov { bp.card_hover } else { bp.card_bg },
-                );
-                gpu.stroke_squircle(br, 17.0, bp.border_bright, 1.0);
-                gpu.begin_d2d();
-                gpu.set_brush(bp.text_primary);
-                draw_icon(
-                    &gpu.dc,
-                    &gpu.d2d_factory,
-                    &gpu.round_stroke,
-                    Icon::Back,
-                    br.x + 17.0,
-                    br.y + 17.0,
-                    15.0,
-                    &gpu.brush.clone().into(),
-                );
-                frame.push_hit(br, UiAction::Back, true);
             }
         }
 
@@ -674,7 +674,8 @@ pub fn render_frame(
 
     // ---- LAYER 3.5: True Frosted Optical Liquid Glass Floating Menus & Modals ----
     if state.track_menu.is_some()
-        || state.create_playlist_modal.is_some()
+        || state.playlist_menu.is_some()
+        || state.playlist_modal.is_some()
         || state.spotify_device_menu_open
         || state.lyrics_source_menu.is_some()
     {
@@ -683,8 +684,11 @@ pub fn render_frame(
     if state.track_menu.is_some() {
         render_track_context_menu(gpu, state, pal, w, h, &mut frame);
     }
-    if state.create_playlist_modal.is_some() {
-        render_create_playlist_modal(gpu, state, pal, w, h, &mut frame);
+    if state.playlist_menu.is_some() {
+        render_playlist_menu(gpu, state, pal, w, h, &mut frame);
+    }
+    if state.playlist_modal.is_some() {
+        render_playlist_modal(gpu, state, pal, w, h, &mut frame);
     }
     if state.spotify_device_menu_open {
         render_spotify_device_menu(gpu, state, pal, w, h, &mut frame);

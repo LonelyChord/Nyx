@@ -127,7 +127,7 @@ pub(super) fn render_immersive_overlay(
         );
         frame.push_hit(
             more_r,
-            UiAction::OpenTrackMenu(cur_tr.clone(), more_r.right(), more_r.bottom() + 6.0),
+            UiAction::OpenTrackMenu(cur_tr.clone(), more_r.right(), more_r.bottom() + 6.0, TrackOrigin::None),
             true,
         );
     }
@@ -197,8 +197,9 @@ pub(super) fn render_immersive_overlay(
         };
         let gap = 8.0f32;
         let total_avail = cover_sz.max(250.0);
-        let pw = (src_disp.chars().count() as f32 * 10.2 + 34.0).clamp(112.0, (total_avail * 0.56).max(132.0));
-        let tr_w = (tr_disp.chars().count() as f32 * 11.4 + 26.0).clamp(80.0, (total_avail - pw - gap).max(120.0));
+        let tr_w = (gpu.measure_text(&tr_disp, 11.5, if tr_on { 600 } else { 500 }) + 24.0)
+            .min(total_avail * 0.5);
+        let pw = (gpu.measure_text(&src_disp, 11.5, 500) + 38.0).min(total_avail - tr_w - gap);
         let pr = RectF::new(left_x, pill_y, pw, 26.0);
         let hov = pr.contains(state.mouse_x, state.mouse_y) || state.lyrics_source_menu.is_some();
         gpu.fill_squircle(
@@ -231,7 +232,7 @@ pub(super) fn render_immersive_overlay(
         );
         gpu.draw_text(
             &src_disp,
-            RectF::new(pr.x + 26.0, pr.y, pr.w - 34.0, pr.h),
+            RectF::new(pr.x + 26.0, pr.y, pr.w - 38.0, pr.h),
             11.5,
             500,
             if hov { tp } else { ts },
@@ -318,7 +319,8 @@ pub(super) fn render_immersive_glass_chrome(
     gpu.fill_squircle(
         active_pill,
         13.0,
-        if pal.is_light { color_rgba(0xffffff, 0.96) } else { color_rgba(0xffffff, 0.20) },
+        // The light glass track is itself near-white, so the selection has to be darker than it.
+        if pal.is_light { color_rgba(0x11141c, 0.12) } else { color_rgba(0xffffff, 0.20) },
     );
 
     let r_lyr = RectF::new(track_r.x + 4.0, track_r.y + 4.0, pill_w, 26.0);
@@ -530,7 +532,7 @@ pub(super) fn render_cinema_overlay(
     if let Some(cur_tr) = np.cloned() {
         frame.push_hit(
             more_r,
-            UiAction::OpenTrackMenu(cur_tr, more_r.right(), more_r.bottom() + 6.0),
+            UiAction::OpenTrackMenu(cur_tr, more_r.right(), more_r.bottom() + 6.0, TrackOrigin::None),
             true,
         );
     }
@@ -692,7 +694,8 @@ pub(super) fn render_cinema_overlay(
         Icon::Speaker
     };
     let dev_col = if is_sp {
-        color_rgba(SPOTIFY_GREEN, (if dev_hov { 1.0 } else { 0.85 }) * cin_t)
+        let green = if pal.is_light { 0x0d5c2b } else { SPOTIFY_GREEN };
+        color_rgba(green, (if dev_hov { 1.0 } else { 0.85 }) * cin_t)
     } else {
         tm
     };
@@ -743,7 +746,8 @@ pub(super) fn render_cinema_overlay(
     ] {
         let active = !state.cinema_right_collapsed && state.immersive_tab == tab;
         if active {
-            gpu.fill_squircle(r, 8.0, color_rgba(0xffffff, 0.16 * cin_t));
+            let wash = if pal.is_light { color_rgba(0x11141c, 0.12 * cin_t) } else { color_rgba(0xffffff, 0.16 * cin_t) };
+            gpu.fill_squircle(r, 8.0, wash);
         } else if r.contains(mx, my) {
             gpu.fill_squircle(r, 8.0, pal.hover_wash);
         }
@@ -780,7 +784,8 @@ pub(super) fn render_cinema_overlay(
         } else {
             "翻譯：開".to_string()
         };
-        let tr_w = (tr_disp.chars().count() as f32 * 10.6 + 24.0).clamp(80.0, 200.0);
+        let tr_w =
+            (gpu.measure_text(&tr_disp, 11.5, if tr_on { 600 } else { 500 }) + 24.0).min(200.0);
         let tr_r = RectF::new(w - tr_w - 26.0, h - 44.0, tr_w, 28.0);
         let tr_hov = tr_r.contains(mx, my);
         let [ar, ag, ab] = pal.accent_solid_rgb;
@@ -823,7 +828,7 @@ pub(super) fn render_cinema_overlay(
         } else {
             format!("歌詞：{} ▾", state.lyrics_source_pref.label())
         };
-        let pw = (src_disp.chars().count() as f32 * 10.6 + 38.0).clamp(118.0, 250.0);
+        let pw = (gpu.measure_text(&src_disp, 11.5, 500) + 38.0).min(250.0);
         let pr = RectF::new(tr_r.x - pw - 8.0, h - 44.0, pw, 28.0);
         let hov = pr.contains(mx, my) || state.lyrics_source_menu.is_some();
         gpu.fill_squircle(
@@ -856,7 +861,7 @@ pub(super) fn render_cinema_overlay(
         );
         gpu.draw_text(
             &src_disp,
-            RectF::new(pr.x + 26.0, pr.y, pr.w - 34.0, pr.h),
+            RectF::new(pr.x + 26.0, pr.y, pr.w - 38.0, pr.h),
             11.5,
             500,
             if hov { tp } else { ts },
@@ -1329,19 +1334,62 @@ fn render_lyrics_or_queue(
         }
         ImmersiveTab::Queue => {
             let row_h = 54.0f32;
-            let pitch = 58.0f32;
             let qlen = state.snap.queue.len();
-            state.queue_scroll_max = ((qlen as f32) * pitch - area.h + 40.0).max(0.0);
+            state.queue_scroll_max = ((qlen as f32) * QUEUE_PITCH - area.h + 40.0).max(0.0);
+            state.rect_queue_area = Some(area);
             let sy = state.queue_scroll.pos.clamp(0.0, state.queue_scroll_max);
             let queue = state.snap.queue.clone();
-            for (i, q) in queue.iter().enumerate() {
-                let y = area.y + 12.0 + (i as f32) * pitch - sy;
+            let first_upcoming = state.first_upcoming_row();
+            let can_edit = state.can_edit_queue();
+            let drag = state.queue_drag.clone();
+            let dragged = drag.as_ref().map(|d| d.from).filter(|&i| i < qlen);
+            if first_upcoming >= qlen {
+                let mut nc = pal.text_muted;
+                nc.a *= panel_alpha;
+                gpu.draw_text(
+                    if qlen == 0 { "待播清單是空的" } else { "後面沒有待播的歌曲了" },
+                    RectF::new(
+                        area.x + 10.0,
+                        area.y + QUEUE_TOP + (qlen as f32) * QUEUE_PITCH - sy,
+                        area.w - 22.0,
+                        30.0,
+                    ),
+                    13.0,
+                    400,
+                    nc,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                );
+            }
+            // The dragged row goes last, on top of the others.
+            for i in (0..qlen).filter(|&i| Some(i) != dragged).chain(dragged) {
+                let q = &queue[i];
+                let lifted = Some(i) == dragged;
+                let slot_y = area.y + QUEUE_TOP + (i as f32) * QUEUE_PITCH - sy;
+                let y = if lifted {
+                    state.dragged_row_y().unwrap_or(slot_y)
+                } else {
+                    let shift = drag.as_ref().and_then(|d| d.shifts.get(i)).copied().unwrap_or(0.0);
+                    let settle = state.queue_settle.filter(|s| s.0 == i).map_or(0.0, |s| s.1);
+                    slot_y + shift + settle
+                };
                 let rr = RectF::new(area.x, y, area.w - 12.0, row_h);
                 if rr.bottom() < area.y - 20.0 || rr.y > area.bottom() + 20.0 {
                     continue;
                 }
-                let hov = area.contains(mx, my) && rr.contains(mx, my);
-                if q.is_current {
+                let hov = drag.is_none() && area.contains(mx, my) && rr.contains(mx, my);
+                let editable = can_edit && i >= first_upcoming;
+                let text_w = rr.w - if editable { 142.0 } else { 76.0 };
+                if lifted {
+                    gpu.draw_directional_shadow(rr, 11.0, 0.8, pal.is_light, None, panel_alpha);
+                    gpu.fill_squircle(
+                        rr,
+                        11.0,
+                        color_rgba(if pal.is_light { 0xffffff } else { 0x262a36 }, 0.97 * panel_alpha),
+                    );
+                    gpu.stroke_squircle(rr, 11.0, pal.border_bright, 1.0);
+                } else if q.is_current {
                     gpu.fill_squircle(rr, 11.0, pal.accent_soft);
                 } else if hov {
                     gpu.fill_squircle(rr, 11.0, pal.hover_wash);
@@ -1367,7 +1415,7 @@ fn render_lyrics_or_queue(
                 sc.a *= panel_alpha;
                 gpu.draw_text(
                     &q.track.title,
-                    RectF::new(rr.x + 62.0, rr.y + 8.0, rr.w - 76.0, 20.0),
+                    RectF::new(rr.x + 62.0, rr.y + 8.0, text_w, 20.0),
                     13.5,
                     600,
                     tc,
@@ -1377,7 +1425,7 @@ fn render_lyrics_or_queue(
                 );
                 gpu.draw_text(
                     &q.track.artist,
-                    RectF::new(rr.x + 62.0, rr.y + 28.0, rr.w - 76.0, 18.0),
+                    RectF::new(rr.x + 62.0, rr.y + 28.0, text_w, 18.0),
                     12.0,
                     400,
                     sc,
@@ -1390,7 +1438,62 @@ fn render_lyrics_or_queue(
                 if hit_bot > hit_top {
                     let hr = RectF::new(rr.x, hit_top, rr.w, hit_bot - hit_top);
                     frame.push_hit(hr, UiAction::PlayQueueIdx(q.queue_index), true);
-                    frame.push_context_track(hr, q.track.clone());
+                    let origin = if editable {
+                        TrackOrigin::Queue(q.queue_index)
+                    } else {
+                        TrackOrigin::None
+                    };
+                    frame.push_context(hr, ContextTarget::Track(q.track.clone(), origin));
+                }
+                if editable {
+                    let remove_r = RectF::new(rr.right() - 38.0, rr.y + 12.0, 30.0, 30.0);
+                    let grip_r = RectF::new(remove_r.x - 32.0, rr.y + 12.0, 30.0, 30.0);
+                    // The grip stays faintly visible, for touch and pen as well.
+                    let rest_alpha = if hov || lifted { 1.0 } else { 0.4 };
+                    let tool_col = |on: bool| {
+                        let mut c = if on { pal.text_primary } else { pal.text_secondary };
+                        c.a *= panel_alpha * rest_alpha;
+                        c
+                    };
+                    let on_remove = hov && remove_r.contains(mx, my);
+                    let on_grip = lifted || (hov && grip_r.contains(mx, my));
+                    for (r, on) in [(remove_r, on_remove), (grip_r, on_grip && !lifted)] {
+                        if on {
+                            gpu.fill_squircle(r, 9.0, pal.hover_wash);
+                        }
+                    }
+                    for k in 0..3 {
+                        gpu.fill_squircle(
+                            RectF::new(grip_r.x + 8.0, grip_r.y + 9.5 + (k as f32) * 4.7, 14.0, 1.6),
+                            0.8,
+                            tool_col(on_grip),
+                        );
+                    }
+                    let visible_grip = grip_r.y >= area.y && grip_r.bottom() <= area.bottom();
+                    if !lifted && drag.is_none() && visible_grip {
+                        frame.push_hit(grip_r, UiAction::StartQueueDrag(i), true);
+                    }
+                    if hov {
+                        gpu.set_brush(tool_col(on_remove));
+                        draw_icon(
+                            &gpu.dc,
+                            &gpu.d2d_factory,
+                            &gpu.round_stroke,
+                            Icon::WinClose,
+                            remove_r.x + 15.0,
+                            remove_r.y + 15.0,
+                            11.0,
+                            &gpu.brush.clone().into(),
+                        );
+                        frame.push_hit(
+                            remove_r,
+                            UiAction::EditQueue(QueueEdit::Remove {
+                                index: q.queue_index,
+                                id: q.track.effective_id().to_string(),
+                            }),
+                            true,
+                        );
+                    }
                 }
             }
         }

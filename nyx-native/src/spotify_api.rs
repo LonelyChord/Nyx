@@ -15,8 +15,7 @@ use librespot_core::SpotifyUri;
 use librespot_metadata::album::Album;
 use librespot_metadata::artist::Artist;
 use librespot_metadata::image::Images;
-use librespot_metadata::playlist::list::SelectedListContent;
-use librespot_metadata::playlist::Playlist;
+
 use librespot_metadata::track::Track;
 use librespot_metadata::Metadata;
 use librespot_protocol::extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery};
@@ -30,10 +29,10 @@ use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use protobuf::{EnumOrUnknown, Message, MessageField};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -305,9 +304,52 @@ fn build_add_items_changes(
         add: MessageField::some(add),
         ..Default::default()
     };
+    build_list_changes(vec![op], base_revision, username, now_ms)
+}
+
+fn remove_uri_op(uri: &str) -> proto_pl4::Op {
+    proto_pl4::Op {
+        kind: Some(EnumOrUnknown::new(proto_pl4::op::Kind::REM)),
+        rem: MessageField::some(proto_pl4::Rem {
+            items: vec![proto_pl4::Item {
+                uri: Some(uri.to_string()),
+                ..Default::default()
+            }],
+            items_as_key: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn rename_op(name: &str) -> proto_pl4::Op {
+    proto_pl4::Op {
+        kind: Some(EnumOrUnknown::new(
+            proto_pl4::op::Kind::UPDATE_LIST_ATTRIBUTES,
+        )),
+        update_list_attributes: MessageField::some(proto_pl4::UpdateListAttributes {
+            new_attributes: MessageField::some(proto_pl4::ListAttributesPartialState {
+                values: MessageField::some(proto_pl4::ListAttributes {
+                    name: Some(name.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn build_list_changes(
+    ops: Vec<proto_pl4::Op>,
+    base_revision: Option<Vec<u8>>,
+    username: &str,
+    now_ms: i64,
+) -> proto_pl4::ListChanges {
     let delta = proto_pl4::Delta {
         base_version: base_revision.clone(),
-        ops: vec![op],
+        ops,
         info: MessageField::some(proto_pl4::ChangeInfo {
             user: Some(username.to_string()),
             timestamp: Some(now_ms),
@@ -323,34 +365,20 @@ fn build_add_items_changes(
     }
 }
 
-fn build_create_playlist_changes(
+/// The body for a new playlist is a bare `OpList`. The server also accepts `ListChanges`
+/// and `ListUpdateRequest`, but then creates a playlist without a name.
+fn build_create_playlist(
     name: &str,
     first_track_uri: Option<&str>,
-    username: &str,
     now_ms: i64,
-) -> proto_pl4::ListChanges {
-    let mut ops = vec![proto_pl4::Op {
-        kind: Some(EnumOrUnknown::new(
-            proto_pl4::op::Kind::UPDATE_LIST_ATTRIBUTES,
-        )),
-        update_list_attributes: MessageField::some(proto_pl4::UpdateListAttributes {
-            new_attributes: MessageField::some(proto_pl4::ListAttributesPartialState {
-                values: MessageField::some(proto_pl4::ListAttributes {
-                    name: Some(name.to_string()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }];
-    if let Some(u) = first_track_uri.map(str::trim).filter(|s| !s.is_empty()) {
+) -> proto_pl4::OpList {
+    let mut ops = vec![rename_op(name)];
+    if let Some(uri) = first_track_uri.map(str::trim).filter(|s| !s.is_empty()) {
         ops.push(proto_pl4::Op {
             kind: Some(EnumOrUnknown::new(proto_pl4::op::Kind::ADD)),
             add: MessageField::some(proto_pl4::Add {
                 items: vec![proto_pl4::Item {
-                    uri: Some(u.to_string()),
+                    uri: Some(uri.to_string()),
                     attributes: MessageField::some(proto_pl4::ItemAttributes {
                         timestamp: Some(now_ms),
                         ..Default::default()
@@ -363,18 +391,8 @@ fn build_create_playlist_changes(
             ..Default::default()
         });
     }
-    let delta = proto_pl4::Delta {
+    proto_pl4::OpList {
         ops,
-        info: MessageField::some(proto_pl4::ChangeInfo {
-            user: Some(username.to_string()),
-            timestamp: Some(now_ms),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    proto_pl4::ListChanges {
-        deltas: vec![delta],
-        want_resulting_revisions: Some(true),
         ..Default::default()
     }
 }
@@ -400,22 +418,64 @@ fn image_url_from_images(images: &Images, prefer_small: bool) -> String {
         .unwrap_or_default()
 }
 
-fn image_url_from_playlist(pl: &Playlist) -> String {
-    if let Some(ps) = pl.attributes.picture_sizes.iter().last() {
-        if !ps.url.is_empty() {
-            return ps.url.clone();
+/// Loads a playlist as Spotify sends it. librespot's own `Playlist` type rejects the
+/// whole answer when it cannot read a revision, which current answers always trigger.
+async fn fetch_playlist(session: &Session, playlist_id: &str) -> Option<ProtoSelectedListContent> {
+    let Ok(SpotifyUri::Playlist { id, .. }) =
+        SpotifyUri::from_uri(&format!("spotify:playlist:{playlist_id}"))
+    else {
+        return None;
+    };
+    let bytes = session.spclient().get_playlist(&id).await.ok()?;
+    ProtoSelectedListContent::parse_from_bytes(&bytes).ok()
+}
+
+/// Uris of the entries of a list that start with `prefix`.
+fn list_uris<'a>(
+    list: &'a ProtoSelectedListContent,
+    prefix: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    list.contents
+        .items
+        .iter()
+        .map(|item| item.uri())
+        .filter(move |uri| uri.starts_with(prefix))
+        .map(str::to_string)
+}
+
+fn image_url_from_playlist(pl: &ProtoSelectedListContent) -> String {
+    if let Some(ps) = pl.attributes.picture_size.last() {
+        if !ps.url().is_empty() {
+            return ps.url().to_string();
         }
     }
-    if !pl.attributes.picture.is_empty() {
+    if !pl.attributes.picture().is_empty() {
         let hex: String = pl
             .attributes
-            .picture
+            .picture()
             .iter()
             .map(|b| format!("{:02x}", b))
             .collect();
         return format!("https://i.scdn.co/image/{hex}");
     }
     String::new()
+}
+
+/// The name to show, or `None` for a playlist that should stay hidden.
+fn playlist_name(pl: &ProtoSelectedListContent, username: &str) -> Option<String> {
+    match pl.attributes.name() {
+        // Earlier versions of Nyx created playlists without a name.
+        "" if may_edit_playlist(pl, username) => Some("未命名的播放列表".to_string()),
+        "" => None,
+        name => Some(name.to_string()),
+    }
+}
+
+/// Whether the user may rename a playlist and change its songs.
+fn may_edit_playlist(pl: &ProtoSelectedListContent, username: &str) -> bool {
+    // Spotify may leave the capabilities out, so the owner always counts.
+    let owned = !username.is_empty() && pl.owner_username() == username;
+    owned || (pl.capabilities.can_edit_items() && pl.capabilities.can_edit_metadata())
 }
 
 fn spotify_image_uri_to_url(raw: &str) -> String {
@@ -472,6 +532,7 @@ fn album_to_card(al: &Album) -> CollectionCard {
         name: al.name.clone(),
         subtitle,
         artwork: art,
+        can_edit: false,
     }
 }
 
@@ -488,6 +549,7 @@ fn artist_to_card(ar: &Artist) -> CollectionCard {
         name: ar.name.clone(),
         subtitle: "Spotify 藝人".to_string(),
         artwork: art,
+        can_edit: false,
     }
 }
 
@@ -693,6 +755,7 @@ fn parse_homeview_card(item: &Value) -> Option<CollectionCard> {
         name,
         subtitle,
         artwork,
+        can_edit: false,
     })
 }
 
@@ -815,19 +878,13 @@ pub async fn fetch_home() -> Result<
     // If user hasn't played anything yet, seed top_songs from the first playlist/album in homeview
     if top_songs.is_empty() {
         if let Some(first_pl) = top_playlists.first() {
-            if let Ok(uri) = SpotifyUri::from_uri(&format!("spotify:playlist:{}", first_pl.id)) {
-                if let Ok(pl) = Playlist::get(&session, &uri).await {
-                    let uris: Vec<String> = pl
-                        .tracks()
-                        .take(15)
-                        .filter_map(|u| u.to_uri().ok())
-                        .collect();
-                    top_songs = batch_fetch_tracks(&session, &uris)
-                        .await
-                        .iter()
-                        .map(track_to_agent)
-                        .collect();
-                }
+            if let Some(pl) = fetch_playlist(&session, &first_pl.id).await {
+                let uris: Vec<String> = list_uris(&pl, "spotify:track:").take(15).collect();
+                top_songs = batch_fetch_tracks(&session, &uris)
+                    .await
+                    .iter()
+                    .map(track_to_agent)
+                    .collect();
             }
         }
     }
@@ -859,19 +916,17 @@ pub async fn fetch_library() -> Result<
             match session.spclient().get_rootlist(offset, Some(80)).await {
                 Ok(bytes) => {
                     let mut page_items = 0usize;
-                    if let Ok(msg) = ProtoSelectedListContent::parse_from_bytes(&bytes) {
-                        if let Ok(list) = SelectedListContent::try_from(&msg) {
+                    match ProtoSelectedListContent::parse_from_bytes(&bytes) {
+                        Ok(list) => {
                             page_items = list.contents.items.len();
-                            for item in list.contents.items.iter() {
-                                if let SpotifyUri::Playlist { id, .. } = item.id {
-                                    if let Ok(b62) = id.to_base62() {
-                                        if seen_pl.insert(b62.clone()) {
-                                            playlist_ids.push(b62);
-                                        }
-                                    }
+                            for uri in list_uris(&list, "spotify:playlist:") {
+                                let id = uri_base62_id(&uri);
+                                if seen_pl.insert(id.clone()) {
+                                    playlist_ids.push(id);
                                 }
                             }
                         }
+                        Err(e) => eprintln!("[spotify] unreadable rootlist: {e}"),
                     }
                     if page_items < 80 || playlist_ids.len() >= MAX_LIBRARY_ITEMS {
                         break;
@@ -948,6 +1003,7 @@ pub async fn fetch_library() -> Result<
 
     // 1. Playlists from rootlist + public profile playlists
     let mut playlists: Vec<CollectionCard> = Vec::new();
+    let mut profile_art: HashMap<String, String> = HashMap::new();
     if let Ok(pbytes) = profile_res {
         if let Ok(pv) = serde_json::from_slice::<Value>(&pbytes) {
             if let Some(arr) = pv.get("public_playlists").and_then(Value::as_array) {
@@ -955,16 +1011,18 @@ pub async fn fetch_library() -> Result<
                     let uri = p.get("uri").and_then(Value::as_str).unwrap_or("");
                     let id = uri_base62_id(uri);
                     let name = p.get("name").and_then(Value::as_str).unwrap_or("");
+                    let art = spotify_image_uri_to_url(
+                        p.get("image_url").and_then(Value::as_str).unwrap_or(""),
+                    );
+                    profile_art.insert(id.clone(), art.clone());
                     if !id.is_empty() && !name.is_empty() && seen_pl.insert(id.clone()) {
-                        let art = spotify_image_uri_to_url(
-                            p.get("image_url").and_then(Value::as_str).unwrap_or(""),
-                        );
                         playlists.push(CollectionCard {
                             id,
                             col_type: "spotify-playlist".to_string(),
                             name: name.to_string(),
                             subtitle: "Spotify 播放列表".to_string(),
                             artwork: art,
+                            can_edit: false,
                         });
                     }
                 }
@@ -972,30 +1030,55 @@ pub async fn fetch_library() -> Result<
         }
     }
 
-    let fetched_playlists: Vec<CollectionCard> = futures_util::stream::iter(
+    let fetched_playlists: Vec<(CollectionCard, Option<String>)> = futures_util::stream::iter(
         playlist_ids.into_iter().map(|pid| {
             let sess = session.clone();
             async move {
-                let uri = SpotifyUri::from_uri(&format!("spotify:playlist:{pid}")).ok()?;
-                let pl = Playlist::get(&sess, &uri).await.ok()?;
-                if pl.name().is_empty() {
-                    return None;
-                }
-                Some(CollectionCard {
+                let pl = fetch_playlist(&sess, &pid).await?;
+                let name = playlist_name(&pl, &sess.username())?;
+                let first_track = list_uris(&pl, "spotify:track:").next();
+                let card = CollectionCard {
                     id: pid,
                     col_type: "spotify-playlist".to_string(),
-                    name: pl.name().to_string(),
-                    subtitle: format!("{} 首歌曲", pl.length.max(0)),
+                    name,
+                    subtitle: format!("{} 首歌曲", pl.length().max(0)),
                     artwork: image_url_from_playlist(&pl),
-                })
+                    can_edit: may_edit_playlist(&pl, &sess.username()),
+                };
+                Some((card, first_track))
             }
         }),
     )
-    .buffer_unordered(6)
+    // In order, so the sidebar matches Spotify.
+    .buffered(6)
     .filter_map(|x| async move { x })
     .collect()
     .await;
-    playlists.extend(fetched_playlists);
+    // Playlists without a cover of their own show their first song's.
+    let mut without_art: Vec<(usize, String)> = Vec::new();
+    for (mut card, first_track) in fetched_playlists {
+        if card.artwork.is_empty() {
+            card.artwork = profile_art.remove(&card.id).unwrap_or_default();
+        }
+        if let (true, Some(uri)) = (card.artwork.is_empty(), first_track) {
+            without_art.push((playlists.len(), uri));
+        }
+        playlists.push(card);
+    }
+    if !without_art.is_empty() {
+        let uris: Vec<String> = without_art.iter().map(|(_, uri)| uri.clone()).collect();
+        let art: HashMap<String, String> = batch_fetch_tracks(&session, &uris)
+            .await
+            .iter()
+            .map(track_to_agent)
+            .map(|t| (t.id, t.artwork))
+            .collect();
+        for (i, uri) in without_art {
+            if let Some(url) = art.get(&uri_base62_id(&uri)) {
+                playlists[i].artwork = url.clone();
+            }
+        }
+    }
 
     // 2. Liked songs + saved albums (context-resolve fallback if paging was empty)
     if liked_track_uris.is_empty() {
@@ -1066,7 +1149,7 @@ pub async fn search(
         .spclient()
         .get_context(&format!("spotify:search:{query_slug}"))
         .await
-        .map_err(|e| format!("Spotify 搜尋失敗：{e}"))?;
+        .map_err(|e| e.to_string())?;
 
     let track_uris: Vec<String> = ctx
         .pages
@@ -1153,34 +1236,32 @@ pub async fn fetch_collection_detail(
             name: al.name,
             subtitle,
             artwork: art,
-            tracks,
+            tracks: Arc::new(tracks),
         })
     } else {
         let uri_str = format!("spotify:playlist:{id}");
-        if let Ok(uri) = SpotifyUri::from_uri(&uri_str) {
-            if let Ok(pl) = Playlist::get(&session, &uri).await {
-                let track_uris: Vec<String> = pl
-                    .tracks()
-                    .take(10_000)
-                    .filter_map(|u| u.to_uri().ok())
-                    .collect();
-                let resolved = batch_fetch_tracks(&session, &track_uris).await;
-                if !resolved.is_empty() {
-                    let tracks: Vec<AgentTrack> = resolved.iter().map(track_to_agent).collect();
-                    let art = image_url_from_playlist(&pl);
-                    let fallback_art = tracks
-                        .first()
-                        .map(|t| t.artwork.clone())
-                        .unwrap_or_default();
-                    return Ok(CollectionDetail {
-                        id: id.to_string(),
-                        col_type: "spotify-playlist".to_string(),
-                        name: pl.name().to_string(),
-                        subtitle: format!("{} 首歌曲", tracks.len()),
-                        artwork: if art.is_empty() { fallback_art } else { art },
-                        tracks,
-                    });
-                }
+        if let Some(pl) = fetch_playlist(&session, id).await {
+            let track_uris: Vec<String> = list_uris(&pl, "spotify:track:").take(10_000).collect();
+            let resolved = batch_fetch_tracks(&session, &track_uris).await;
+            // Generated mixes come without songs and need the fallback below,
+            // but the user's own playlist may simply be empty.
+            let own_empty =
+                pl.length() == 0 && may_edit_playlist(&pl, &session.username());
+            if !resolved.is_empty() || own_empty {
+                let tracks: Vec<AgentTrack> = resolved.iter().map(track_to_agent).collect();
+                let art = image_url_from_playlist(&pl);
+                let fallback_art = tracks
+                    .first()
+                    .map(|t| t.artwork.clone())
+                    .unwrap_or_default();
+                return Ok(CollectionDetail {
+                    id: id.to_string(),
+                    col_type: "spotify-playlist".to_string(),
+                    name: playlist_name(&pl, &session.username()).unwrap_or_default(),
+                    subtitle: format!("{} 首歌曲", tracks.len()),
+                    artwork: if art.is_empty() { fallback_art } else { art },
+                    tracks: Arc::new(tracks),
+                });
             }
         }
         // Fallback for algorithmic Radio / Daily Mix / Personalized playlists via SpClient context-resolve
@@ -1219,7 +1300,7 @@ pub async fn fetch_collection_detail(
             name: ctx_name,
             subtitle: format!("{} 首歌曲", tracks.len()),
             artwork: ctx_art,
-            tracks,
+            tracks: Arc::new(tracks),
         })
     }
 }
@@ -1600,10 +1681,10 @@ pub async fn control(action: &str, value: Option<f64>) -> Result<(), String> {
     spotify_player::control_local(action, value)
 }
 
-pub async fn queue_track(track_id: &str) -> Result<(), String> {
-    let uri = format!("spotify:track:{track_id}");
+/// Queues a song. Returns whether it went in right after the current one.
+pub async fn queue_track(track: &AgentTrack, play_next: bool) -> Result<bool, String> {
     if spotify_soloist::is_ready() {
-        return spotify_soloist::queue_track(&uri);
+        return spotify_soloist::queue_track(track, play_next);
     }
     Err("純 librespot 模式暫不支援插入待播清單，請於設定頁啟用 Soloist 引擎".to_string())
 }
@@ -1652,37 +1733,73 @@ pub async fn set_saved_track(track_id: &str, saved: bool) -> Result<(), String> 
     Ok(())
 }
 
-pub async fn add_track_to_playlist(playlist_id: &str, track_id: &str) -> Result<(), String> {
-    let session = require_session().await?;
-    let user = session.username();
-    let now_ms = SystemTime::now()
+fn unix_ms() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let base_rev = match SpotifyUri::from_uri(&format!("spotify:playlist:{playlist_id}")) {
-        Ok(SpotifyUri::Playlist { id, .. }) => session
-            .spclient()
-            .get_playlist(&id)
-            .await
-            .ok()
-            .and_then(|b| ProtoSelectedListContent::parse_from_bytes(&b).ok())
-            .and_then(|m| m.revision),
-        _ => None,
-    };
-    let changes = build_add_items_changes(
-        &[format!("spotify:track:{track_id}")],
-        base_rev,
-        &user,
-        now_ms,
-        false,
-    );
-    spclient_proto_post(
-        &session,
-        &format!("/playlist/v2/playlist/{playlist_id}/changes"),
-        &changes,
-    )
-    .await?;
-    Ok(())
+        .unwrap_or(0)
+}
+
+async fn playlist_revision(session: &Session, playlist_id: &str) -> Option<Vec<u8>> {
+    fetch_playlist(session, playlist_id).await?.revision
+}
+
+async fn rootlist_revision(session: &Session) -> Option<Vec<u8>> {
+    let bytes = session.spclient().get_rootlist(0, Some(1)).await.ok()?;
+    ProtoSelectedListContent::parse_from_bytes(&bytes).ok()?.revision
+}
+
+async fn post_playlist_changes(
+    session: &Session,
+    playlist_id: &str,
+    changes: &proto_pl4::ListChanges,
+) -> Result<(), String> {
+    let path = format!("/playlist/v2/playlist/{playlist_id}/changes");
+    spclient_proto_post(session, &path, changes).await.map(|_| ())
+}
+
+/// The rootlist is the user's list of playlists.
+async fn post_rootlist_changes(
+    session: &Session,
+    changes: &proto_pl4::ListChanges,
+) -> Result<(), String> {
+    let user = utf8_percent_encode(&session.username(), NON_ALPHANUMERIC).to_string();
+    let path = format!("/playlist/v2/user/{user}/rootlist/changes");
+    spclient_proto_post(session, &path, changes).await.map(|_| ())
+}
+
+pub async fn add_track_to_playlist(playlist_id: &str, track_id: &str) -> Result<(), String> {
+    let session = require_session().await?;
+    let base_rev = playlist_revision(&session, playlist_id).await;
+    let uris = [format!("spotify:track:{track_id}")];
+    let changes =
+        build_add_items_changes(&uris, base_rev, &session.username(), unix_ms(), false);
+    post_playlist_changes(&session, playlist_id, &changes).await
+}
+
+pub async fn remove_track_from_playlist(playlist_id: &str, track_id: &str) -> Result<(), String> {
+    let session = require_session().await?;
+    let base_rev = playlist_revision(&session, playlist_id).await;
+    let op = remove_uri_op(&format!("spotify:track:{track_id}"));
+    let changes = build_list_changes(vec![op], base_rev, &session.username(), unix_ms());
+    post_playlist_changes(&session, playlist_id, &changes).await
+}
+
+pub async fn rename_playlist(playlist_id: &str, name: &str) -> Result<(), String> {
+    let session = require_session().await?;
+    let base_rev = playlist_revision(&session, playlist_id).await;
+    let changes =
+        build_list_changes(vec![rename_op(name)], base_rev, &session.username(), unix_ms());
+    post_playlist_changes(&session, playlist_id, &changes).await
+}
+
+/// Takes a playlist out of the user's library, which is also how Spotify deletes one's own.
+pub async fn delete_playlist(playlist_id: &str) -> Result<(), String> {
+    let session = require_session().await?;
+    let base_rev = rootlist_revision(&session).await;
+    let op = remove_uri_op(&format!("spotify:playlist:{playlist_id}"));
+    let changes = build_list_changes(vec![op], base_rev, &session.username(), unix_ms());
+    post_rootlist_changes(&session, &changes).await
 }
 
 pub async fn create_playlist(
@@ -1691,16 +1808,13 @@ pub async fn create_playlist(
 ) -> Result<Option<CollectionCard>, String> {
     let session = require_session().await?;
     let user = session.username();
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+    let now_ms = unix_ms();
     let first_uri = first_track_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| format!("spotify:track:{s}"));
     let create_req =
-        build_create_playlist_changes(name, first_uri.as_deref(), &user, now_ms);
+        build_create_playlist(name, first_uri.as_deref(), now_ms);
     let resp = spclient_proto_post(&session, "/playlist/v2/playlist", &create_req).await?;
     let reply = proto_pl4::CreateListReply::parse_from_bytes(&resp)
         .map_err(|e| format!("解析新建歌單回應失敗：{e}"))?;
@@ -1709,27 +1823,16 @@ pub async fn create_playlist(
         return Err("Spotify 未回傳新歌單識別碼".to_string());
     }
     let pl_id = uri_base62_id(&uri);
-    let root_rev = session
-        .spclient()
-        .get_rootlist(0, Some(1))
-        .await
-        .ok()
-        .and_then(|b| ProtoSelectedListContent::parse_from_bytes(&b).ok())
-        .and_then(|m| m.revision);
-    let enc_user = utf8_percent_encode(&user, NON_ALPHANUMERIC).to_string();
+    let root_rev = rootlist_revision(&session).await;
     let root_changes = build_add_items_changes(&[uri], root_rev, &user, now_ms, true);
-    spclient_proto_post(
-        &session,
-        &format!("/playlist/v2/user/{enc_user}/rootlist/changes"),
-        &root_changes,
-    )
-    .await?;
+    post_rootlist_changes(&session, &root_changes).await?;
     Ok(Some(CollectionCard {
         id: pl_id,
-        col_type: "playlists".to_string(),
+        col_type: "spotify-playlist".to_string(),
         name: name.to_string(),
         subtitle: get_auth_snapshot().user_name,
         artwork: String::new(),
+        can_edit: true,
     }))
 }
 
@@ -1753,7 +1856,7 @@ pub async fn fetch_track_radio(track_id: &str) -> Result<(String, Vec<AgentTrack
                 if !pl_id.is_empty() {
                     if let Ok(detail) = fetch_collection_detail("playlists", &pl_id).await {
                         if !detail.tracks.is_empty() {
-                            return Ok((detail.name, detail.tracks));
+                            return Ok((detail.name, Arc::unwrap_or_clone(detail.tracks)));
                         }
                     }
                 }
@@ -1860,32 +1963,64 @@ mod tests {
     }
 
     #[test]
-    fn playlist_create_changes_protobuf_roundtrip() {
-        let empty = build_create_playlist_changes("Nyx Mix", None, "alice", 12345);
-        let parsed_empty = proto_pl4::ListChanges::parse_from_bytes(&empty.write_to_bytes().unwrap()).unwrap();
-        assert_eq!(parsed_empty.deltas.len(), 1);
-        assert_eq!(parsed_empty.deltas[0].ops.len(), 1);
-        let upd = &parsed_empty.deltas[0].ops[0];
-        assert_eq!(
-            upd.kind.and_then(|k| k.enum_value().ok()),
-            Some(proto_pl4::op::Kind::UPDATE_LIST_ATTRIBUTES)
-        );
-        assert_eq!(
-            upd.update_list_attributes.new_attributes.values.name.as_deref(),
-            Some("Nyx Mix")
-        );
+    fn playlist_lists_survive_unreadable_revisions() {
+        let item = |uri: &str| proto_pl4::Item { uri: Some(uri.into()), ..Default::default() };
+        let msg = ProtoSelectedListContent {
+            // Not a 16 byte id, which librespot refuses.
+            resulting_revisions: vec![vec![1; 24]],
+            owner_username: Some("alice".into()),
+            contents: MessageField::some(proto_pl4::ListItems {
+                items: vec![
+                    item("spotify:playlist:a"),
+                    item("spotify:start-group:1:x"),
+                    item("spotify:playlist:b"),
+                ],
+                pos: Some(0),
+                truncated: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let list =
+            ProtoSelectedListContent::parse_from_bytes(&msg.write_to_bytes().unwrap()).unwrap();
+        let ids: Vec<String> = list_uris(&list, "spotify:playlist:").collect();
+        assert_eq!(ids, ["spotify:playlist:a", "spotify:playlist:b"]);
+        assert!(may_edit_playlist(&list, "alice"));
+        assert!(!may_edit_playlist(&list, "bob"));
+        assert!(!may_edit_playlist(&list, ""));
+    }
 
-        let with_track = build_create_playlist_changes(
-            "Seeded",
-            Some("spotify:track:abc123"),
-            "alice",
-            99999,
+    #[test]
+    fn playlist_remove_and_rename_changes_protobuf_roundtrip() {
+        let ops = vec![remove_uri_op("spotify:track:abc"), rename_op("新名稱")];
+        let msg = build_list_changes(ops, Some(vec![9, 8]), "alice", 7);
+        let parsed = proto_pl4::ListChanges::parse_from_bytes(&msg.write_to_bytes().unwrap()).unwrap();
+        assert_eq!(parsed.base_revision.as_deref(), Some(&[9u8, 8][..]));
+        let ops = &parsed.deltas[0].ops;
+        assert_eq!(ops[0].kind.and_then(|k| k.enum_value().ok()), Some(proto_pl4::op::Kind::REM));
+        assert_eq!(ops[0].rem.items_as_key, Some(true));
+        assert_eq!(ops[0].rem.items[0].uri.as_deref(), Some("spotify:track:abc"));
+        // A position would make Spotify remove whatever is there instead.
+        assert_eq!((ops[0].rem.from_index, ops[0].rem.length), (None, None));
+        assert_eq!(
+            ops[1].update_list_attributes.new_attributes.values.name.as_deref(),
+            Some("新名稱")
         );
-        let parsed_wt = proto_pl4::ListChanges::parse_from_bytes(&with_track.write_to_bytes().unwrap()).unwrap();
-        assert_eq!(parsed_wt.deltas[0].ops.len(), 2);
-        let add_op = &parsed_wt.deltas[0].ops[1];
-        assert_eq!(add_op.kind.and_then(|k| k.enum_value().ok()), Some(proto_pl4::op::Kind::ADD));
-        assert_eq!(add_op.add.add_last, Some(true));
-        assert_eq!(add_op.add.items[0].uri.as_deref(), Some("spotify:track:abc123"));
+    }
+
+    #[test]
+    fn playlist_create_protobuf_roundtrip() {
+        let roundtrip = |name: &str, track: Option<&str>| {
+            let bytes = build_create_playlist(name, track, 12345).write_to_bytes().unwrap();
+            proto_pl4::OpList::parse_from_bytes(&bytes).unwrap().ops
+        };
+        let empty = roundtrip("Nyx Mix", None);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].update_list_attributes.new_attributes.values.name(), "Nyx Mix");
+
+        let seeded = roundtrip("Seeded", Some("spotify:track:abc123"));
+        assert_eq!(seeded.len(), 2);
+        assert_eq!(seeded[1].add.items[0].uri(), "spotify:track:abc123");
+        assert_eq!(seeded[1].add.add_last, Some(true));
     }
 }

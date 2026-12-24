@@ -26,6 +26,7 @@ pub(super) fn parse_card(v: &Value, default_type: &str) -> Option<CollectionCard
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
+        can_edit: v.get("canEdit").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
@@ -148,15 +149,23 @@ impl AppState {
                     albums,
                     songs,
                     recent,
+                    status,
                 } => {
-                    if platform == ActivePlatform::Spotify && !spotify_api::is_authorized() {
+                    let authorized = match platform {
+                        ActivePlatform::AppleMusic => am_api::is_authorized(),
+                        ActivePlatform::Spotify => spotify_api::is_authorized(),
+                    };
+                    if !authorized {
                         continue;
                     }
+                    let (albums, songs, recent) =
+                        (Arc::new(albums), Arc::new(songs), Arc::new(recent));
                     if platform == self.active_platform {
                         self.playlists = playlists;
                         self.lib_albums = albums;
                         self.lib_songs = songs;
                         self.recent_tracks = recent;
+                        self.library_status = status;
                         self.loading_text = None;
                     } else {
                         let c = match platform {
@@ -167,7 +176,20 @@ impl AppState {
                         c.lib_albums = albums;
                         c.lib_songs = songs;
                         c.recent_tracks = recent;
+                        c.library_status = status;
                     }
+                }
+                UiMsg::LibraryFailed { platform, message } => {
+                    if platform == self.active_platform {
+                        self.library_status = LibraryStatus::Failed;
+                    } else {
+                        match platform {
+                            ActivePlatform::AppleMusic => &mut self.apple_cache,
+                            ActivePlatform::Spotify => &mut self.spotify_cache,
+                        }
+                        .library_status = LibraryStatus::Failed;
+                    }
+                    let _ = self.tx.send(UiMsg::ContentLoadFailed { platform, message });
                 }
                 UiMsg::SearchLoaded {
                     gen,
@@ -187,7 +209,16 @@ impl AppState {
                         self.search_artists = artists;
                         self.search_albums = albums;
                         self.search_playlists = playlists;
+                        self.search_status = SearchStatus::Done;
                         self.loading_text = None;
+                    }
+                }
+                UiMsg::SearchFailed { gen, message } => {
+                    if gen == self.search_gen {
+                        self.search_status = SearchStatus::Failed;
+                        self.loading_text = None;
+                        let now = Instant::now();
+                        self.toast = Some((message, true, now, now + Duration::from_secs(5)));
                     }
                 }
                 UiMsg::SpotifyAuthDone(res) => {
@@ -421,7 +452,7 @@ impl AppState {
                     match st {
                         SoloistStatus::Downloading => {
                             self.toast = Some((
-                                "正在從 Spotify 官方下載 Soloist 無損音訊引擎…".to_string(),
+                                "正在下載 Spotify Soloist…".to_string(),
                                 false,
                                 now,
                                 now + Duration::from_secs(6),
@@ -443,7 +474,7 @@ impl AppState {
                             self.soloist_key_edit_open = false;
                             if !matches!(prev, SoloistStatus::Ready) {
                                 self.toast = Some((
-                                    "Spotify Soloist 無損引擎「Nyx Soloist」已就緒，可直接出聲播放！"
+                                    "「Nyx Soloist」已就緒，可以開始播放"
                                         .to_string(),
                                     false,
                                     now,
@@ -568,6 +599,9 @@ impl AppState {
                         self.is_loved = loved;
                     }
                 }
+                UiMsg::PlaylistChanged { platform, id, change } => {
+                    self.apply_playlist_change(platform, &id, change)
+                }
                 UiMsg::PlaylistCreated { platform, card } => {
                     // Route to the platform the playlist was created on, even
                     // if the user switched platforms while it was in flight.
@@ -597,7 +631,7 @@ impl AppState {
                         } else {
                             format!("已開始播放電台「{}」", name.trim())
                         };
-                        self.play_tracks(tracks, 0, false);
+                        self.play_tracks(Arc::new(tracks), 0, false);
                         let now = Instant::now();
                         self.toast = Some((msg, false, now, now + Duration::from_secs(3)));
                     }
@@ -781,6 +815,7 @@ impl AppState {
                 || fresh.repeat_mode != self.snap.repeat_mode
                 || fresh.audio_format != self.snap.audio_format
                 || track_changed
+                || fresh.queue_rev != self.snap.queue_rev
                 || fresh.queue.len() != self.snap.queue.len();
             let dragging_seek = matches!(self.drag_target, DragTarget::DockSeek | DragTarget::CinemaSeek);
             let dragging_vol = matches!(self.drag_target, DragTarget::DockVol | DragTarget::CinemaVol);

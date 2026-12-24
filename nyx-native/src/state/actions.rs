@@ -56,7 +56,8 @@ impl AppState {
         });
     }
 
-    pub fn play_tracks(&mut self, tracks: Vec<AgentTrack>, start_index: usize, shuffle: bool) {
+    pub fn play_tracks(&mut self, tracks: Arc<Vec<AgentTrack>>, start_index: usize, shuffle: bool) {
+        let tracks = Arc::unwrap_or_clone(tracks);
         if self.active_platform == ActivePlatform::Spotify {
             let pref_dev = self
                 .spotify_active_device
@@ -138,6 +139,50 @@ impl AppState {
             .send(PlaybackCmd::SpotifyQueueIndex { idx });
     }
 
+    /// Whether the upcoming songs can be removed and reordered.
+    pub fn can_edit_queue(&self) -> bool {
+        match self.active_platform {
+            ActivePlatform::AppleMusic => self.snap.connected,
+            ActivePlatform::Spotify => spotify_soloist::is_ready(),
+        }
+    }
+
+    pub fn edit_queue(&mut self, edit: QueueEdit) {
+        self.track_menu = None;
+        // Show the result at once; the engine's own list replaces it shortly after.
+        let base = self.snap.queue.first().map_or(0, |q| q.queue_index);
+        let current = self.snap.queue.iter().position(|q| q.is_current);
+        let local = match edit.clone() {
+            QueueEdit::Remove { index, id } => QueueEdit::Remove {
+                index: index.saturating_sub(base),
+                id,
+            },
+            QueueEdit::Move { from, to, id } => QueueEdit::Move {
+                from: from.saturating_sub(base),
+                to: to.saturating_sub(base),
+                id,
+            },
+        };
+        let mut tracks: Vec<AgentTrack> =
+            self.snap.queue.iter().map(|q| q.track.clone()).collect();
+        if am_agent::apply_queue_edit(&mut tracks, current.map_or(0, |i| i + 1), &local).is_err() {
+            return;
+        }
+        self.snap.queue = tracks
+            .into_iter()
+            .enumerate()
+            .map(|(i, track)| am_agent::QueueTrackItem {
+                track,
+                queue_index: base + i,
+                is_current: Some(i) == current,
+            })
+            .collect();
+        let _ = self.playback_cmd_tx.send(match self.active_platform {
+            ActivePlatform::AppleMusic => PlaybackCmd::AppleQueueEdit(edit),
+            ActivePlatform::Spotify => PlaybackCmd::SpotifyQueueEdit(edit),
+        });
+    }
+
     pub fn open_collection(&mut self, card: CollectionCard, card_key: Option<&str>) {
         if card.col_type == "spotify-artist"
             || card.col_type == "artists"
@@ -182,7 +227,7 @@ impl AppState {
             name: card.name.clone(),
             subtitle: card.subtitle.clone(),
             artwork: card.artwork.clone(),
-            tracks: Vec::new(),
+            tracks: Arc::default(),
         });
         if same_detail {
             self.trigger_page_transition(PageTransitionDir::Forward, 0.36);
@@ -248,7 +293,7 @@ impl AppState {
                             .filter(|s| !s.is_empty())
                             .unwrap_or(&fallback_art)
                             .to_string(),
-                        tracks,
+                        tracks: Arc::new(tracks),
                     };
                     let _ = tx.send(UiMsg::DetailLoaded { gen, detail });
                 }
@@ -352,7 +397,8 @@ impl AppState {
         });
     }
 
-    pub fn load_library(&self) {
+    pub fn load_library(&mut self) {
+        self.library_status = LibraryStatus::Loading;
         let tx = self.tx.clone();
         if self.active_platform == ActivePlatform::Spotify {
             if !spotify_api::is_authorized() {
@@ -367,12 +413,13 @@ impl AppState {
                             albums,
                             songs,
                             recent,
+                            status: LibraryStatus::Ready,
                         });
                     }
                     Err(e) => {
                         // Surface failure and clear loading instead of
                         // silently leaving the spinner up forever.
-                        let _ = tx.send(UiMsg::ContentLoadFailed {
+                        let _ = tx.send(UiMsg::LibraryFailed {
                             platform: ActivePlatform::Spotify,
                             message: format!("Spotify 曲庫載入失敗：{e}"),
                         });
@@ -382,44 +429,59 @@ impl AppState {
             return;
         }
         self.rt.spawn(async move {
-            let lib = match am_api::rpc_get_library().await {
-                Ok(v) => Some(v),
+            let send = |v: &Value, status: LibraryStatus| {
+                let list = |key: &str| {
+                    v.get(key).and_then(Value::as_array).cloned().unwrap_or_default()
+                };
+                let cards = |key: &str, kind: &str| -> Vec<CollectionCard> {
+                    list(key).iter().filter_map(|x| parse_card(x, kind)).collect()
+                };
+                let tracks = |key: &str| -> Vec<AgentTrack> {
+                    list(key).iter().filter_map(parse_track).collect()
+                };
+                let _ = tx.send(UiMsg::LibraryLoaded {
+                    platform: ActivePlatform::AppleMusic,
+                    playlists: cards("playlists", "library-playlists"),
+                    albums: cards("albums", "library-albums"),
+                    songs: tracks("songs"),
+                    recent: tracks("recentTracks"),
+                    status,
+                });
+            };
+            match am_api::rpc_get_library(|first| send(&first, LibraryStatus::Partial)).await {
+                Ok(lib) => {
+                    send(&lib, LibraryStatus::Ready);
+                    if lib.get("complete").and_then(Value::as_bool) == Some(false) {
+                        let _ = tx.send(UiMsg::Toast {
+                            text: "部分資料庫內容沒有載入，請稍後重新開啟 Nyx".to_string(),
+                            is_error: true,
+                        });
+                    }
+                }
                 Err(e) => {
-                    let _ = tx.send(UiMsg::ContentLoadFailed {
+                    let _ = tx.send(UiMsg::LibraryFailed {
                         platform: ActivePlatform::AppleMusic,
                         message: format!("Apple Music 曲庫載入失敗：{e}"),
                     });
-                    return;
                 }
-            };
-            let playlists = lib
-                .as_ref()
-                .and_then(|v| v.get("playlists").and_then(Value::as_array))
-                .map(|a| a.iter().filter_map(|x| parse_card(x, "library-playlists")).collect())
-                .unwrap_or_default();
-            let albums = lib
-                .as_ref()
-                .and_then(|v| v.get("albums").and_then(Value::as_array))
-                .map(|a| a.iter().filter_map(|x| parse_card(x, "library-albums")).collect())
-                .unwrap_or_default();
-            let songs = lib
-                .as_ref()
-                .and_then(|v| v.get("songs").and_then(Value::as_array))
-                .map(|a| a.iter().filter_map(parse_track).collect())
-                .unwrap_or_default();
-            let recent = lib
-                .as_ref()
-                .and_then(|v| v.get("recentTracks").and_then(Value::as_array))
-                .map(|a| a.iter().filter_map(parse_track).collect())
-                .unwrap_or_default();
-            let _ = tx.send(UiMsg::LibraryLoaded {
-                platform: ActivePlatform::AppleMusic,
-                playlists,
-                albums,
-                songs,
-                recent,
-            });
+            }
         });
+    }
+
+    /// Returns the search page to its start state (recent searches and suggestions).
+    pub fn reset_search(&mut self) {
+        if self.search_status == SearchStatus::Loading {
+            self.loading_text = None;
+        }
+        self.search_gen += 1;
+        self.search_status = SearchStatus::Done;
+        self.search_query.clear();
+        self.search_term_shown.clear();
+        self.search_songs.clear();
+        self.search_artists.clear();
+        self.search_albums.clear();
+        self.search_playlists.clear();
+        self.page_scroll.snap(0.0);
     }
 
     pub fn run_search(&mut self) {
@@ -428,9 +490,17 @@ impl AppState {
             return;
         }
         self.navigate_to(ActiveView::Search);
+        self.page_scroll.snap(0.0);
         self.search_gen += 1;
         let gen = self.search_gen;
         self.search_term_shown = term.clone();
+        self.search_status = SearchStatus::Loading;
+        self.search_songs.clear();
+        self.search_artists.clear();
+        self.search_albums.clear();
+        self.search_playlists.clear();
+        settings::remember_search(&mut self.settings.recent_searches, &term);
+        self.save_settings();
         self.loading_text = Some(format!("搜尋「{term}」…"));
         let tx = self.tx.clone();
         let plat = self.active_platform;
@@ -449,9 +519,9 @@ impl AppState {
                         });
                     }
                     Err(e) => {
-                        let _ = tx.send(UiMsg::Toast {
-                            text: format!("Spotify 搜尋失敗：{e}"),
-                            is_error: true,
+                        let _ = tx.send(UiMsg::SearchFailed {
+                            gen,
+                            message: format!("Spotify 搜尋失敗：{e}"),
                         });
                     }
                 }
@@ -492,9 +562,9 @@ impl AppState {
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send(UiMsg::Toast {
-                        text: format!("搜尋失敗：{e}"),
-                        is_error: true,
+                    let _ = tx.send(UiMsg::SearchFailed {
+                        gen,
+                        message: format!("搜尋失敗：{e}"),
                     });
                 }
             }
@@ -808,26 +878,192 @@ impl AppState {
         }
     }
 
-    pub fn open_track_menu(&mut self, track: AgentTrack, x: f32, y: f32) {
-        self.create_playlist_modal = None;
+    pub fn open_track_menu(&mut self, track: AgentTrack, x: f32, y: f32, origin: TrackOrigin) {
+        self.playlist_modal = None;
+        self.playlist_menu = None;
         self.track_menu = Some(TrackMenuState {
             track,
             x,
             y,
             show_playlists: false,
+            origin,
             opened_at: Instant::now(),
         });
     }
 
-    pub fn open_create_playlist_modal(&mut self, pending_track: Option<AgentTrack>) {
+    pub fn open_playlist_menu(&mut self, card: CollectionCard, x: f32, y: f32) {
         self.track_menu = None;
-        self.new_playlist_input.clear();
-        self.focused_input = InputField::NewPlaylistName;
-        self.input_all_selected = false;
-        self.create_playlist_modal = Some(CreatePlaylistModal {
-            pending_track,
+        self.playlist_modal = None;
+        self.playlist_menu = Some(PlaylistMenuState {
+            card,
+            x,
+            y,
             opened_at: Instant::now(),
         });
+    }
+
+    /// The library entry of the playlist on the detail page.
+    pub fn detail_playlist(&self) -> Option<&CollectionCard> {
+        let detail = self.detail.as_ref()?;
+        if !detail.col_type.contains("playlist") {
+            return None;
+        }
+        self.playlists.iter().find(|c| c.id == detail.id)
+    }
+
+    pub fn open_playlist_modal(&mut self, kind: PlaylistModalKind) {
+        self.track_menu = None;
+        self.playlist_menu = None;
+        self.new_playlist_input.clear();
+        self.input_all_selected = false;
+        self.focused_input = InputField::NewPlaylistName;
+        match &kind {
+            PlaylistModalKind::Create { .. } => {}
+            PlaylistModalKind::Rename(card) => {
+                self.new_playlist_input = card.name.clone();
+                self.input_all_selected = true;
+            }
+            // No text field, so Enter cannot delete by accident.
+            PlaylistModalKind::Delete(_) => self.focused_input = InputField::None,
+        }
+        self.playlist_modal = Some(PlaylistModal {
+            kind,
+            opened_at: Instant::now(),
+        });
+    }
+
+    pub fn close_playlist_modal(&mut self) {
+        self.playlist_modal = None;
+        if self.focused_input == InputField::NewPlaylistName {
+            self.focused_input = InputField::None;
+        }
+    }
+
+    pub fn submit_playlist_modal(&mut self) {
+        match self.playlist_modal.as_ref().map(|m| m.kind.clone()) {
+            Some(PlaylistModalKind::Create { .. }) => self.submit_create_playlist(),
+            Some(PlaylistModalKind::Rename(card)) => {
+                let name = self.new_playlist_input.trim().to_string();
+                if name.is_empty() {
+                    self.show_error("請輸入播放列表名稱");
+                    return;
+                }
+                self.close_playlist_modal();
+                if name != card.name {
+                    self.change_playlist(card, PlaylistChange::Renamed(name), String::new());
+                }
+            }
+            Some(PlaylistModalKind::Delete(card)) => {
+                self.close_playlist_modal();
+                self.change_playlist(card, PlaylistChange::Deleted, String::new());
+            }
+            None => {}
+        }
+    }
+
+    pub fn remove_track_from_playlist(&mut self, card: CollectionCard, track: AgentTrack) {
+        self.track_menu = None;
+        self.change_playlist(card, PlaylistChange::TrackRemoved(track.id), track.title);
+    }
+
+    /// Changes a playlist on the service, then in the app once the service accepted it.
+    fn change_playlist(&mut self, card: CollectionCard, change: PlaylistChange, track_title: String) {
+        let tx = self.tx.clone();
+        let platform = self.active_platform;
+        self.rt.spawn(async move {
+            let id = card.id.as_str();
+            let is_sp = platform == ActivePlatform::Spotify;
+            let res = match (&change, is_sp) {
+                (PlaylistChange::Renamed(name), true) => spotify_api::rename_playlist(id, name).await,
+                (PlaylistChange::Renamed(name), false) => am_api::rename_playlist(id, name).await,
+                (PlaylistChange::Deleted, true) => spotify_api::delete_playlist(id).await,
+                (PlaylistChange::Deleted, false) => am_api::delete_playlist(id).await,
+                (PlaylistChange::TrackRemoved(t), true) => {
+                    spotify_api::remove_track_from_playlist(id, t).await
+                }
+                (PlaylistChange::TrackRemoved(t), false) => {
+                    am_api::remove_track_from_playlist(id, t).await
+                }
+            };
+            let (text, is_error) = match (&res, &change) {
+                (Ok(()), PlaylistChange::Renamed(name)) => {
+                    (format!("已重新命名為「{name}」"), false)
+                }
+                (Ok(()), PlaylistChange::Deleted) if card.can_edit => {
+                    (format!("已刪除「{}」", card.name), false)
+                }
+                (Ok(()), PlaylistChange::Deleted) => {
+                    (format!("已從資料庫移除「{}」", card.name), false)
+                }
+                (Ok(()), PlaylistChange::TrackRemoved(_)) => {
+                    (format!("已移除「{track_title}」"), false)
+                }
+                (Err(e), PlaylistChange::Renamed(_)) => (format!("無法重新命名：{e}"), true),
+                (Err(e), PlaylistChange::Deleted) => (format!("無法刪除播放列表：{e}"), true),
+                (Err(e), PlaylistChange::TrackRemoved(_)) => (format!("無法移除歌曲：{e}"), true),
+            };
+            if res.is_ok() {
+                let _ = tx.send(UiMsg::PlaylistChanged { platform, id: card.id, change });
+            }
+            let _ = tx.send(UiMsg::Toast { text, is_error });
+        });
+    }
+
+    pub(super) fn apply_playlist_change(
+        &mut self,
+        platform: ActivePlatform,
+        id: &str,
+        change: PlaylistChange,
+    ) {
+        let on_screen = platform == self.active_platform;
+        let list = match platform {
+            _ if on_screen => &mut self.playlists,
+            ActivePlatform::AppleMusic => &mut self.apple_cache.playlists,
+            ActivePlatform::Spotify => &mut self.spotify_cache.playlists,
+        };
+        let detail = self
+            .detail
+            .as_mut()
+            .filter(|d| on_screen && d.id == id && d.col_type.contains("playlist"));
+        match change {
+            PlaylistChange::Renamed(name) => {
+                for card in list.iter_mut().filter(|c| c.id == id) {
+                    card.name = name.clone();
+                }
+                if let Some(d) = detail {
+                    d.name = name;
+                }
+            }
+            PlaylistChange::Deleted => {
+                list.retain(|c| c.id != id);
+                if detail.is_some() && self.active_view == ActiveView::Detail {
+                    if self.nav_history.is_empty() {
+                        self.navigate_to(ActiveView::Home);
+                    } else {
+                        self.navigate_back();
+                    }
+                }
+            }
+            PlaylistChange::TrackRemoved(track_id) => {
+                let Some(d) = detail else {
+                    return;
+                };
+                let old_count = format!("{} 首歌曲", d.tracks.len());
+                Arc::make_mut(&mut d.tracks).retain(|t| t.id != track_id);
+                let count = format!("{} 首歌曲", d.tracks.len());
+                if d.subtitle == old_count {
+                    d.subtitle = count.clone();
+                }
+                for card in list.iter_mut().filter(|c| c.id == id && c.subtitle == old_count) {
+                    card.subtitle = count.clone();
+                }
+            }
+        }
+    }
+
+    fn show_error(&mut self, text: &str) {
+        let now = Instant::now();
+        self.toast = Some((text.to_string(), true, now, now + Duration::from_secs(3)));
     }
 
     pub fn add_track_to_playlist(
@@ -875,19 +1111,13 @@ impl AppState {
     pub fn submit_create_playlist(&mut self) {
         let name = self.new_playlist_input.trim().to_string();
         if name.is_empty() {
-            let now = Instant::now();
-            self.toast = Some((
-                "請輸入播放列表名稱".to_string(),
-                true,
-                now,
-                now + Duration::from_secs(3),
-            ));
+            self.show_error("請輸入播放列表名稱");
             return;
         }
-        let pending = self
-            .create_playlist_modal
-            .take()
-            .and_then(|m| m.pending_track);
+        let pending = match self.playlist_modal.take().map(|m| m.kind) {
+            Some(PlaylistModalKind::Create { pending_track }) => pending_track,
+            _ => None,
+        };
         self.new_playlist_input.clear();
         self.focused_input = InputField::None;
         let tx = self.tx.clone();
@@ -929,6 +1159,7 @@ impl AppState {
                     if let Some(card) = v
                         .get("playlist")
                         .and_then(|p| parse_card(p, "library-playlists"))
+                        .map(|card| CollectionCard { can_edit: true, ..card })
                     {
                         let _ = tx.send(UiMsg::PlaylistCreated {
                             platform: ActivePlatform::AppleMusic,
@@ -1000,23 +1231,22 @@ impl AppState {
         let title = track.title.clone();
         self.rt.spawn(async move {
             let res = if is_sp {
-                spotify_api::queue_track(&track.id).await
+                spotify_api::queue_track(&track, play_next).await
             } else {
                 tokio::task::spawn_blocking(move || am_agent::queue_track(track, play_next))
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()))
+                    .map(|_| play_next)
             };
             match res {
-                Ok(_) => {
+                Ok(is_next) => {
                     let _ = tx.send(UiMsg::Toast {
-                        // Spotify's queue API only appends; there is no
-                        // insert-next, so don't claim play-next there.
-                        // Apple goes through am_agent::queue_track, which
-                        // honours the play_next flag.
-                        text: if play_next && !is_sp {
+                        // Spotify cannot insert next while it plays an album or
+                        // playlist by itself, so don't claim play-next there.
+                        text: if is_next {
                             format!("已將「{title}」排入下一首播放")
                         } else if play_next {
-                            format!("已將「{title}」加入待播清單（Spotify 不支援插隊至下一首）")
+                            format!("已將「{title}」加入待播清單（Spotify 目前無法插隊至下一首）")
                         } else {
                             format!("已將「{title}」加入待播清單末尾")
                         },
@@ -1141,7 +1371,7 @@ impl AppState {
         let now = Instant::now();
         self.toast = Some((
             if restart {
-                format!("Spotify 音質已設為「{label}」，正在重啟 Soloist 引擎套用…")
+                format!("Spotify 音質已設為「{label}」，正在重新連線…")
             } else {
                 format!("Spotify 音質已設為「{label}」")
             },
@@ -1457,7 +1687,7 @@ impl AppState {
                 let _ = tx.send(UiMsg::FontsReady);
                 if notify_toast {
                     let _ = tx.send(UiMsg::Toast {
-                        text: "字體已下載並即時套用".to_string(),
+                        text: "字體已套用".to_string(),
                         is_error: false,
                     });
                 }

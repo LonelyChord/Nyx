@@ -15,6 +15,34 @@ pub(super) fn render_topbar(
     let drag_r = RectF::new(SIDEBAR_W, 0.0, (w - SIDEBAR_W - 140.0).max(100.0), TOPBAR_H);
     frame.drag_caption_rect = drag_r;
 
+    // Back button for drill-in pages. It lives in the topbar so scrolled content never runs under it.
+    let back_a = smoothstep01(1.0 - state.imm_anim / 0.38) * alpha;
+    if matches!(state.active_view, ActiveView::Detail | ActiveView::Artist)
+        && !state.nav_history.is_empty()
+        && back_a > 0.05
+    {
+        let br = RectF::new(SIDEBAR_W + 8.0, 8.0, 30.0, 28.0);
+        if br.contains(mx, my) {
+            let mut wash = pal.hover_wash;
+            wash.a *= back_a;
+            gpu.fill_squircle(br, 8.0, wash);
+        }
+        let mut ic_c = pal.text_primary;
+        ic_c.a *= back_a;
+        gpu.set_brush(ic_c);
+        draw_icon(
+            &gpu.dc,
+            &gpu.d2d_factory,
+            &gpu.round_stroke,
+            Icon::Back,
+            br.x + 15.0,
+            br.y + 14.0,
+            15.0,
+            &gpu.brush.clone().into(),
+        );
+        frame.push_hit(br, UiAction::Back, true);
+    }
+
     // Centered Now Playing title
     if let Some(ref np) = state.snap.now_playing {
         if !np.title.is_empty() {
@@ -112,7 +140,7 @@ pub(super) fn render_topbar(
                     .to_string()
             };
             let pill_txt = format!("{dev_name} ▾");
-            let pw = (pill_txt.chars().count() as f32 * 7.6 + 34.0).clamp(112.0, 224.0);
+            let pw = (gpu.measure_text(&pill_txt, 11.0, 600) + 34.0).min(224.0);
             let pr = RectF::new(rx - pw - 6.0, 10.0, pw, 24.0);
             let hov = pr.contains(mx, my) || state.spotify_device_menu_open;
             let bg = if hov {
@@ -143,7 +171,7 @@ pub(super) fn render_topbar(
             tc.a = alpha;
             gpu.draw_text(
                 &pill_txt,
-                RectF::new(pr.x + 22.0, pr.y, pr.w - 30.0, pr.h),
+                RectF::new(pr.x + 22.0, pr.y, pr.w - 34.0, pr.h),
                 11.0,
                 600,
                 tc,
@@ -189,7 +217,7 @@ pub(super) fn render_topbar(
             }
         };
         if !q_badge.is_empty() {
-            let bw = (q_badge.chars().count() as f32 * 6.8 + 16.0).clamp(42.0, 126.0);
+            let bw = (gpu.measure_text(&q_badge, 10.5, 600) + 16.0).clamp(42.0, 140.0);
             let br = RectF::new(rx - bw - 4.0, 12.0, bw, 20.0);
             let mut bg = pal.accent_soft;
             bg.a *= alpha;
@@ -212,7 +240,7 @@ pub(super) fn render_topbar(
     match &state.update_status {
         UpdateStatus::Available(info) => {
             let txt = format!("↑ 更新 v{}", info.version);
-            let pw = (txt.chars().count() as f32 * 7.8 + 20.0).clamp(96.0, 148.0);
+            let pw = gpu.measure_text(&txt, 11.0, 700) + 24.0;
             let pr = RectF::new(rx - pw - 6.0, 10.0, pw, 24.0);
             let hov = pr.contains(mx, my);
             let mut bg = pal.accent_soft;
@@ -460,8 +488,8 @@ pub(super) fn render_sidebar_content(
             None,
             &[
                 (Icon::Home, "首頁", ActiveView::Home),
-                (Icon::Discover, "新發現與排行", ActiveView::Discover),
-                (Icon::Search, "搜尋結果", ActiveView::Search),
+                (Icon::Discover, discover_labels(state.active_platform).0, ActiveView::Discover),
+                (Icon::Search, "搜尋", ActiveView::Search),
             ],
         ),
         (
@@ -569,7 +597,11 @@ pub(super) fn render_sidebar_content(
             13.0,
             &gpu.brush.clone().into(),
         );
-        frame.push_hit(add_pl_r, UiAction::OpenCreatePlaylistModal(None), true);
+        frame.push_hit(
+            add_pl_r,
+            UiAction::OpenPlaylistModal(PlaylistModalKind::Create { pending_track: None }),
+            true,
+        );
     }
     y += 22.0;
 
@@ -610,6 +642,7 @@ pub(super) fn render_sidebar_content(
                     UiAction::OpenCollection(pl.clone(), Some(sb_key)),
                     true,
                 );
+                frame.push_context(row, ContextTarget::Playlist(pl.clone()));
             }
             y += 36.0;
         }
@@ -729,7 +762,57 @@ pub(super) fn render_sidebar_user_pill(
     frame.push_hit(pill, UiAction::Nav(ActiveView::Settings), true);
 }
 
-// ---- Floating Optical Liquid Glass Playbar Capsule (880×70, Live Content Refraction!) ----
+/// Horizontal playbar layout: track info, transport + scrubber, actions + volume.
+/// The side zones shrink towards the minimum window width and the centre takes what is left,
+/// so the three zones never overlap.
+struct PlaybarLayout {
+    left_w: f32,
+    vol_w: f32,
+    zone_l: f32,
+    zone_r: f32,
+    cx: f32,
+    bar_w: f32,
+}
+
+const PLAYBAR_ICON: f32 = 28.0;
+const PLAYBAR_ICON_GAP: f32 = 2.0;
+const PLAYBAR_TIME_W: f32 = 42.0;
+
+fn playbar_layout(cap: RectF) -> PlaybarLayout {
+    let roomy = ((cap.w - 672.0) / 288.0).clamp(0.0, 1.0);
+    let left_w = lerp(178.0, 274.0, roomy);
+    let vol_w = lerp(56.0, 88.0, roomy);
+    let right_w = 16.0 + vol_w + 8.0 + PLAYBAR_ICON * 5.0 + PLAYBAR_ICON_GAP * 4.0;
+    let zone_l = cap.x + 12.0 + left_w + 12.0;
+    let zone_r = cap.right() - right_w - 12.0;
+    // Centred in the capsule when there is room, otherwise nudged to stay inside its zone.
+    let half_min = ((zone_r - zone_l) * 0.5).clamp(0.0, 180.0);
+    let cx = (cap.x + cap.w * 0.5).max(zone_l + half_min).min(zone_r - half_min);
+    let bar_w = (2.0 * ((cx - zone_l).min(zone_r - cx) - PLAYBAR_TIME_W - 6.0)).max(40.0);
+    PlaybarLayout { left_w, vol_w, zone_l, zone_r, cx, bar_w }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playbar_zones_never_overlap() {
+        // Capsule widths from the 960px minimum window up to the 960px capsule cap.
+        for w in 672..=960 {
+            let cap = RectF::new(250.0, 0.0, w as f32, 70.0);
+            let l = playbar_layout(cap);
+            let transport_half = 88.0f32 + 14.0;
+            let scrubber_half = l.bar_w * 0.5 + 6.0 + PLAYBAR_TIME_W;
+            let half = transport_half.max(scrubber_half);
+            assert!(l.cx - half >= l.zone_l - 0.01, "left overlap at {w}");
+            assert!(l.cx + half <= l.zone_r + 0.01, "right overlap at {w}");
+            assert!(l.bar_w >= 120.0, "scrubber too short at {w}: {}", l.bar_w);
+        }
+    }
+}
+
+// ---- Floating Optical Liquid Glass Playbar Capsule (up to 960×70, Live Content Refraction!) ----
 
 pub(super) fn render_playbar_capsule(
     gpu: &mut GpuEngine,
@@ -738,7 +821,7 @@ pub(super) fn render_playbar_capsule(
     stage: RectF,
     frame: &mut UiFrame,
 ) {
-    let cap_w = (stage.w - 36.0).min(880.0);
+    let cap_w = (stage.w - 36.0).min(960.0);
     let cap_h = 70.0f32;
     let cap_x = stage.x + (stage.w - cap_w) * 0.5;
     let cap_y = stage.bottom() - cap_h - 16.0;
@@ -763,8 +846,12 @@ pub(super) fn render_playbar_capsule(
     // Occlude entire playbar capsule so clicks NEVER bleed through to cards behind it!
     frame.push_hit(cap, UiAction::Occlude, false);
 
+    let PlaybarLayout { left_w, vol_w, cx, bar_w, .. } = playbar_layout(cap);
+    let (icon_sz, icon_gap, time_w) = (PLAYBAR_ICON, PLAYBAR_ICON_GAP, PLAYBAR_TIME_W);
+
     // Left: Artwork + Title/Artist (subtle pill background shown ONLY on hover!)
-    let left_pill = RectF::new(cap.x + 12.0, cap.y + 9.0, 226.0, 52.0);
+    let left_pill = RectF::new(cap.x + 12.0, cap.y + 9.0, left_w, 52.0);
+    let info_w = left_w - 68.0;
     if left_pill.contains(mx, my) {
         gpu.fill_squircle(
             left_pill,
@@ -791,11 +878,11 @@ pub(super) fn render_playbar_capsule(
     let artist = np
         .map(|t| t.artist.as_str())
         .unwrap_or("點選任一曲目開始播放");
-    let artist_r = RectF::new(art_r.right() + 10.0, left_pill.y + 27.0, 158.0, 18.0);
+    let artist_r = RectF::new(art_r.right() + 10.0, left_pill.y + 27.0, info_w, 18.0);
     let artist_hov = has_artist && artist_r.contains(mx, my);
     gpu.draw_text(
         title,
-        RectF::new(art_r.right() + 10.0, left_pill.y + 7.0, 158.0, 20.0),
+        RectF::new(art_r.right() + 10.0, left_pill.y + 7.0, info_w, 20.0),
         13.0,
         600,
         pal.text_primary,
@@ -815,7 +902,7 @@ pub(super) fn render_playbar_capsule(
     );
     frame.push_hit(left_pill, UiAction::ToggleImmersive, true);
     if let Some(cur_tr) = np.cloned() {
-        frame.push_context_track(left_pill, cur_tr);
+        frame.push_context(left_pill, ContextTarget::Track(cur_tr, TrackOrigin::None));
     }
     if has_artist {
         frame.push_hit(
@@ -829,7 +916,6 @@ pub(super) fn render_playbar_capsule(
     }
 
     // Center: Transport Controls + 240Hz Draggable Scrubber with Tabular Numerals
-    let cx = cap.x + cap.w * 0.5 + 12.0;
     let ty = cap.y + 23.0;
     let play_scale = state.play_press_spring.pos;
     let trans_btns = [
@@ -887,7 +973,7 @@ pub(super) fn render_playbar_capsule(
     } else {
         0.0
     };
-    let bar_w = (cap.w - 520.0).clamp(220.0, 340.0);
+
     let bar_x = cx - bar_w * 0.5;
     let bar_y = cap.y + 44.0;
     let bar_hit = RectF::new(bar_x, bar_y, bar_w, 18.0);
@@ -895,7 +981,7 @@ pub(super) fn render_playbar_capsule(
 
     gpu.draw_text(
         &format_time(pos),
-        RectF::new(bar_x - 42.0, bar_y, 36.0, 18.0),
+        RectF::new(bar_x - 6.0 - time_w, bar_y, time_w, 18.0),
         11.0,
         400,
         pal.text_secondary,
@@ -908,7 +994,7 @@ pub(super) fn render_playbar_capsule(
     } else {
         format_time(dur)
     };
-    let rem_r = RectF::new(bar_x + bar_w + 6.0, bar_y, 42.0, 18.0);
+    let rem_r = RectF::new(bar_x + bar_w + 6.0, bar_y, time_w, 18.0);
     gpu.draw_text(
         &rem_str,
         rem_r,
@@ -935,7 +1021,6 @@ pub(super) fn render_playbar_capsule(
     frame.push_hit(bar_hit, UiAction::StartDrag(DragTarget::DockSeek), true);
 
     // Right: Heart | Lyrics | Queue | Mute | Volume Bar
-    let vol_w = 82.0f32;
     let vol_r = RectF::new(cap.right() - 16.0 - vol_w, cap.y + 26.0, vol_w, 18.0);
     state.rect_dock_vol = Some(vol_r);
     let vol_pct = state.snap.volume.clamp(0.0, 1.0) as f32;
@@ -952,7 +1037,7 @@ pub(super) fn render_playbar_capsule(
     );
     frame.push_hit(vol_r, UiAction::StartDrag(DragTarget::DockVol), true);
 
-    let mut ix = vol_r.x - 10.0;
+    let mut ix = vol_r.x - 8.0;
     let np_for_menu = state.snap.now_playing.clone();
     let right_btns = [
         (
@@ -983,8 +1068,8 @@ pub(super) fn render_playbar_capsule(
         ),
     ];
     for (ic, lit, act) in right_btns {
-        ix -= 28.0;
-        let br = RectF::new(ix, cap.y + 21.0, 28.0, 28.0);
+        ix -= icon_sz;
+        let br = RectF::new(ix, cap.y + 21.0, icon_sz, icon_sz);
         if br.contains(mx, my) {
             gpu.fill_squircle(br, 14.0, pal.hover_wash);
         } else if lit && !matches!(ic, Icon::HeartFilled) {
@@ -1022,11 +1107,11 @@ pub(super) fn render_playbar_capsule(
             other => other,
         };
         frame.push_hit(br, final_act, true);
-        ix -= 4.0;
+        ix -= icon_gap;
     }
     if let Some(cur_tr) = np_for_menu {
-        ix -= 28.0;
-        let mr = RectF::new(ix, cap.y + 21.0, 28.0, 28.0);
+        ix -= icon_sz;
+        let mr = RectF::new(ix, cap.y + 21.0, icon_sz, icon_sz);
         if mr.contains(mx, my) {
             gpu.fill_squircle(mr, 14.0, pal.hover_wash);
         }
@@ -1043,7 +1128,7 @@ pub(super) fn render_playbar_capsule(
         );
         frame.push_hit(
             mr,
-            UiAction::OpenTrackMenu(cur_tr, mr.x, mr.y - 6.0),
+            UiAction::OpenTrackMenu(cur_tr, mr.x, mr.y - 6.0, TrackOrigin::None),
             true,
         );
     }
