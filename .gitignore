@@ -1,6 +1,4 @@
 # Build artifacts
-src-tauri/target/
-src-tauri/gen/schemas/
 nyx-native/target/
 
 # Signing keys & updater signatures (never commit!)
@@ -13,6 +11,3 @@ node_modules/
 .DS_Store
 Thumbs.db
 *.log
-
-# Local dev launcher
-launch.bat

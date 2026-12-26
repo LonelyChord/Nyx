@@ -75,10 +75,7 @@ Windows 上的 Apple Music 與 Spotify 桌面播放器，以 Rust 和 Direct2D �
 cargo build --release --manifest-path nyx-native/Cargo.toml
 ```
 
-| 資料夾 | 內容 |
-| --- | --- |
-| `nyx-native` | 目前的版本 |
-| `src-tauri`、`ui` | 舊的 Tauri 版 |
+程式碼都在 `nyx-native`。舊的 Tauri 版可以從 `v0.2.8` 標籤取得。
 
 第三方元件的授權請見 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
 

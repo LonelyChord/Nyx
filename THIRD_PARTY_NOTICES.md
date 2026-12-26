@@ -6,8 +6,8 @@ This project incorporates components and protocol definitions derived from the f
 - **Repository**: https://github.com/N20xDuli/AM-Light
 - **License**: MIT License
 - **Used components**:
-  - `src-tauri/c_proxy/amp_proxy.dll` — Registration-free COM proxy/stub DLL for marshaling `IAMPLibrary` and `IPlaybackEventDelegate` interfaces.
-  - `src-tauri/src/bplist.rs` — Binary plist (`bplist00`) encoder/decoder.
+  - `nyx-native/assets/amp_proxy.dll` — Registration-free COM proxy/stub DLL for marshaling `IAMPLibrary` and `IPlaybackEventDelegate` interfaces.
+  - `nyx-native/src/shared/bplist.rs` — Binary plist (`bplist00`) encoder/decoder.
   - `AMPLibraryAgent` COM interface definitions, manifest proxy/stub declarations, and command table mappings.
 
 ```text
