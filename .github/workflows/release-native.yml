@@ -32,7 +32,7 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          if (-not $tag -or $tag -eq "feat/native-d2d-hlsl") { $tag = "native-v0.6.2" }
+          if (-not $tag) { $tag = "main" }
           $stage = "dist-native"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "nyx-native/target/release/nyx-native.exe" "$stage/nyx-native.exe"
