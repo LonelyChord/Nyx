@@ -5,7 +5,8 @@ use super::*;
 /// Minutes offered in the menu.
 pub const SLEEP_MINUTES: [u64; 5] = [15, 30, 45, 60, 90];
 
-/// Pausing this long before the end keeps the next song from being heard.
+/// Pausing this long before the end keeps the next song from being heard. It must stay longer
+/// than the 200 ms that the main loop may sleep while the window is hidden.
 const END_MARGIN_SEC: f64 = 0.35;
 /// A song that changes with no more than this left ended by itself instead of being skipped.
 const NATURAL_END_SEC: f64 = 3.0;
@@ -17,6 +18,8 @@ pub enum SleepTimer {
         song: String,
         /// Time left in `song` when last checked.
         left_sec: f64,
+        /// The user has just skipped, so the next change of song is not its end.
+        manual_skip_until: Option<Instant>,
     },
 }
 
@@ -33,7 +36,14 @@ impl SleepTimer {
     fn step(&mut self, now: Instant, head: Playhead) -> bool {
         match self {
             Self::At(at) => now >= *at,
-            Self::EndOfTrack { song, left_sec } => {
+            Self::EndOfTrack { song, left_sec, manual_skip_until } => {
+                if manual_skip_until.is_some_and(|until| now < until) {
+                    if head.song.is_empty() || head.song == song {
+                        return false;
+                    }
+                    *manual_skip_until = None;
+                    *song = head.song.to_string();
+                }
                 if head.song.is_empty() {
                     return false;
                 }
@@ -52,6 +62,13 @@ impl SleepTimer {
 }
 
 impl AppState {
+    /// The user picks another song, so an "end of the song" timer moves on to that one.
+    pub fn note_manual_skip(&mut self) {
+        if let Some(SleepTimer::EndOfTrack { manual_skip_until, .. }) = self.sleep_timer.as_mut() {
+            *manual_skip_until = Some(Instant::now() + Duration::from_secs(3));
+        }
+    }
+
     fn sleep_playhead(&self) -> (String, bool, f64) {
         let song = self
             .snap
@@ -71,7 +88,7 @@ impl AppState {
 
     pub fn set_sleep_end_of_track(&mut self) {
         let (song, _, left_sec) = self.sleep_playhead();
-        self.sleep_timer = Some(SleepTimer::EndOfTrack { song, left_sec });
+        self.sleep_timer = Some(SleepTimer::EndOfTrack { song, left_sec, manual_skip_until: None });
         self.sleep_toast("播完這首歌後暫停");
     }
 
@@ -132,7 +149,20 @@ mod tests {
     }
 
     fn after(song: &str) -> SleepTimer {
-        SleepTimer::EndOfTrack { song: song.to_string(), left_sec: 100.0 }
+        SleepTimer::EndOfTrack { song: song.to_string(), left_sec: 100.0, manual_skip_until: None }
+    }
+
+    #[test]
+    fn explicit_skip_near_end_follows_new_song() {
+        let now = Instant::now();
+        let mut t = SleepTimer::EndOfTrack {
+            song: "a".into(),
+            left_sec: 0.4,
+            manual_skip_until: Some(now + Duration::from_secs(3)),
+        };
+        assert!(!t.step(now, head("a", 0.02)));
+        assert!(!t.step(now, head("b", 160.0)));
+        assert!(t.step(now, head("b", 0.2)));
     }
 
     #[test]

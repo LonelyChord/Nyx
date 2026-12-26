@@ -4,6 +4,9 @@ impl AppState {
     // ---- Dual-Platform API & Playback Controls ----
 
     pub fn send_control(&mut self, action: &str, value: Option<f64>) {
+        if matches!(action, "next" | "prev") {
+            self.note_manual_skip();
+        }
         // Optimistic shuffle/repeat: update the snapshot immediately so a
         // rapid second click computes its target from the new value instead
         // of re-sending the same one. Server snapshots are held off for a

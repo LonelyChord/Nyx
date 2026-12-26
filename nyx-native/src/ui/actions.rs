@@ -20,6 +20,15 @@ pub fn handle_action(
         state.focused_input = InputField::None;
         state.input_all_selected = false;
     }
+    if matches!(
+        action,
+        UiAction::PlayQueueIdx(_)
+            | UiAction::PlayStrip(..)
+            | UiAction::PlayTrack { .. }
+            | UiAction::PlayCollection(..)
+    ) {
+        state.note_manual_skip();
+    }
     match action {
         UiAction::None | UiAction::Occlude => {}
         UiAction::Nav(v) => {
