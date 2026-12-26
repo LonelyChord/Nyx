@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, ManuallyDrop};
 use std::time::Instant;
-use windows::core::{Interface, HSTRING, PCSTR, PCWSTR};
+use windows::core::{w, Interface, HSTRING, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F,
@@ -55,13 +55,14 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection,
-    IDWriteFontSetBuilder1, IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFactory2, IDWriteFactory5, IDWriteFontCollection,
+    IDWriteFontFallback, IDWriteFontSetBuilder1, IDWriteTextFormat, IDWriteTextFormat1,
+    IDWriteTextLayout, IDWriteTypography,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
-    DWRITE_TRIMMING,
+    DWRITE_TRIMMING, DWRITE_UNICODE_RANGE,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -230,6 +231,7 @@ pub struct GpuEngine {
     pub d2d_target: ID2D1Bitmap1,
     pub dwrite: IDWriteFactory,
     pub dwrite5: Option<IDWriteFactory5>,
+    font_fallback: Option<IDWriteFontFallback>,
     pub custom_font_col: Option<IDWriteFontCollection>,
     pub active_cjk_family: String,
     pub active_en_family: Option<String>,
@@ -270,6 +272,7 @@ pub struct GpuEngine {
     base_copy: Option<(ID3D11Texture2D, ID2D1BitmapBrush1)>,
     last_aurora_art_url: String,
     last_aurora_light: bool,
+    last_aurora_inputs: Option<(f32, [f32; 3], [f32; 3], bool)>,
     last_aurora_tick: Instant,
     aurora_fade_start: Instant,
 
@@ -434,6 +437,7 @@ impl GpuEngine {
             DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?
         };
+        let font_fallback = kanji_fallback(&dwrite).ok();
         let tnum_typography = unsafe {
             let typo = dwrite.CreateTypography().map_err(|e| e.to_string())?;
             typo.AddFontFeature(DWRITE_FONT_FEATURE {
@@ -683,6 +687,7 @@ impl GpuEngine {
             d2d_target,
             dwrite,
             dwrite5: None,
+            font_fallback,
             custom_font_col: None,
             active_cjk_family: "Noto Sans TC".to_string(),
             active_en_family: Some("Plus Jakarta Sans".to_string()),
@@ -717,6 +722,7 @@ impl GpuEngine {
             base_copy: None,
             last_aurora_art_url: String::new(),
             last_aurora_light: false,
+            last_aurora_inputs: None,
             last_aurora_tick: now - std::time::Duration::from_secs(1),
             aurora_fade_start: now - std::time::Duration::from_secs(2),
             art_bitmaps: HashMap::new(),
@@ -1452,8 +1458,14 @@ impl GpuEngine {
         self.end_d2d();
         let now = Instant::now();
         let art_changed = art_url != self.last_aurora_art_url || is_light != self.last_aurora_light;
-        let should_update_fp16 =
-            art_changed || now.duration_since(self.last_aurora_tick).as_millis() >= 33;
+        // Static frames reuse the blurred texture, including when hovering while paused.
+        let inputs = (phase, accent1, accent2, self.art_srvs.contains_key(art_url));
+        if !ambient_on || art_changed {
+            self.last_aurora_inputs = None;
+        }
+        let should_update_fp16 = self.last_aurora_inputs.is_none()
+            || (self.last_aurora_inputs != Some(inputs)
+                && now.duration_since(self.last_aurora_tick).as_millis() >= 33);
 
         if art_changed {
             // Snapshot current aurora into aurora_prev for smooth 700ms crossfade
@@ -1467,6 +1479,7 @@ impl GpuEngine {
         }
 
         if ambient_on && should_update_fp16 {
+            self.last_aurora_inputs = Some(inputs);
             self.last_aurora_tick = now;
             let art_srv = self.art_srvs.get(art_url).cloned();
             let has_art = if art_srv.is_some() { 1.0 } else { 0.0 };
@@ -1533,7 +1546,7 @@ impl GpuEngine {
 
         // Present to main SwapChain backbuffer with TPDF dithering + Apple Squircle window mask
         let fade_raw = (now.duration_since(self.aurora_fade_start).as_secs_f32() / 0.72).clamp(0.0, 1.0);
-        let fade_t = 1.0 - (1.0 - fade_raw).powi(3);
+        let fade_t = fade_raw * fade_raw * (3.0 - 2.0 * fade_raw);
         let cb_pres = RectCB {
             rect_ndc: [-1.0, 1.0, 1.0, -1.0],
             uv_rect: [0.0, 0.0, 1.0, 1.0],
@@ -2066,6 +2079,11 @@ impl GpuEngine {
                 )
                 .ok()?
         };
+        if let (Some(fallback), Ok(fmt1)) = (&self.font_fallback, fmt.cast::<IDWriteTextFormat1>()) {
+            unsafe {
+                let _ = fmt1.SetFontFallback(fallback);
+            }
+        }
         unsafe {
             let _ = fmt.SetWordWrapping(if wrap {
                 DWRITE_WORD_WRAPPING_WRAP
@@ -2632,6 +2650,26 @@ impl Drop for GpuEngine {
                 let _ = CloseHandle(h);
             }
         }
+    }
+}
+
+/// Fonts for characters missing in the chosen one. Noto Sans TC lacks kanji that only Japanese
+/// uses, and the Windows fallback draws those in a thin font whatever weight was asked for.
+fn kanji_fallback(dwrite: &IDWriteFactory) -> windows::core::Result<IDWriteFontFallback> {
+    let factory: IDWriteFactory2 = dwrite.cast()?;
+    let ranges = [
+        DWRITE_UNICODE_RANGE { first: 0x3005, last: 0x3007 },
+        DWRITE_UNICODE_RANGE { first: 0x3400, last: 0x4dbf },
+        DWRITE_UNICODE_RANGE { first: 0x4e00, last: 0x9fff },
+        DWRITE_UNICODE_RANGE { first: 0xf900, last: 0xfaff },
+    ];
+    let families = [w!("Noto Sans JP"), w!("Yu Gothic UI"), w!("Yu Gothic"), w!("Meiryo")];
+    let families = families.map(|f| f.as_ptr());
+    unsafe {
+        let builder = factory.CreateFontFallbackBuilder()?;
+        builder.AddMapping(&ranges, &families, None, PCWSTR::null(), PCWSTR::null(), 1.0)?;
+        builder.AddMappings(&factory.GetSystemFontFallback()?)?;
+        builder.CreateFontFallback()
     }
 }
 
