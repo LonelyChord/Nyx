@@ -39,7 +39,17 @@ pub(super) fn render_mini_player(
     frame.main_stage_rect = full;
 
     let cover = RectF::new(16.0, (h - COVER) * 0.5, COVER, COVER);
-    gpu.draw_squircle_artwork(cover, 11.0, art_url, pal.card_bg, 1.0);
+    if pal.flat {
+        gpu.draw_squircle_artwork(cover, 11.0, art_url, pal.card_bg, 1.0);
+    } else {
+        draw_song_cover(gpu, state, pal, cover, 11.0, 1.0);
+    }
+    let expanded = full.contains(mx, my) || state.drag_target == DragTarget::DockSeek;
+    let reveal = if state.settings.anim_speed <= 0.01 {
+        expanded as u8 as f32
+    } else {
+        state.hover_fade("mini:controls", expanded)
+    };
 
     let x = cover.right() + 14.0;
     let col_w = (w - 16.0 - x).max(80.0);
@@ -56,17 +66,25 @@ pub(super) fn render_mini_player(
             gpu.fill_squircle(r, 8.0, if is_close { color_rgba(0xe81123, 0.95) } else { pal.hover_wash });
         }
         let color = if hov && is_close { color_rgba(0xffffff, 1.0) } else { pal.text_secondary };
-        icon_in(gpu, icon, r, size, color);
+        let mut tint = color;
+        tint.a *= reveal;
+        icon_in(gpu, icon, r, size, tint);
         frame.push_hit(r, action, true);
     }
 
     let np = state.snap.now_playing.as_ref();
     let title = np.map_or("尚未播放", |t| t.title.as_str());
     let artist = np.map_or("", |t| t.artist.as_str());
+    let bar = RectF::new(x, 55.0, col_w, 16.0);
+    let scrubbing =
+        state.snap.duration_sec > 0.0 && (bar.contains(mx, my) || state.drag_target == DragTarget::DockSeek);
     for (text, y, height, size, weight, color) in [
         (title, 13.0, 21.0, 14.0, 600, pal.text_primary),
         (artist, 34.0, 18.0, 12.0, 400, pal.text_secondary),
     ] {
+        if scrubbing {
+            break;
+        }
         gpu.draw_text(
             text,
             RectF::new(x, y, expand.x - 6.0 - x, height),
@@ -80,7 +98,6 @@ pub(super) fn render_mini_player(
     }
 
     // Scrubber
-    let bar = RectF::new(x, 55.0, col_w, 16.0);
     state.rect_dock_seek = Some(bar);
     let dur = state.snap.duration_sec;
     let frac = if dur > 0.0 { (state.smooth_position_sec() / dur) as f32 } else { 0.0 };
@@ -97,9 +114,27 @@ pub(super) fn render_mini_player(
     );
     frame.push_hit(bar, UiAction::StartDrag(DragTarget::DockSeek), true);
 
+    if reveal < 0.99 {
+        let mut ink = pal.text_secondary;
+        ink.a *= 1.0 - reveal;
+        let elapsed = format_time(state.smooth_position_sec());
+        let clock = if dur > 0.0 { format!("{elapsed}    /    {}", format_time(dur)) } else { elapsed };
+        gpu.draw_text(
+            &clock,
+            RectF::new(x, 76.0, col_w, 32.0),
+            13.0,
+            500,
+            ink,
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+    }
+    seek_hint(gpu, state, pal, bar, DragTarget::DockSeek);
+
     // Transport
     let cx = x + col_w * 0.5;
-    let cy = 92.0;
+    let cy = 92.0 + 5.0 * (1.0 - reveal);
     let muted = state.snap.volume <= 0.01;
     let (love, love_color) = if state.is_loved {
         (Icon::HeartFilled, color_rgba(HEART_PINK, 1.0))
@@ -119,7 +154,9 @@ pub(super) fn render_mini_player(
         if r.contains(mx, my) {
             gpu.fill_squircle(r, box_size * 0.5, pal.hover_wash);
         }
-        icon_in(gpu, icon, r, size, color);
+        let mut tint = color;
+        tint.a *= reveal;
+        icon_in(gpu, icon, r, size, tint);
         frame.push_hit(r, action, true);
     }
 

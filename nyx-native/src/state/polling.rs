@@ -103,6 +103,13 @@ impl AppState {
     /// monotonic drift-corrected playhead clock. Returns true if visual redraw is needed.
     pub fn poll_updates(&mut self) -> bool {
         let mut dirty = false;
+        if self.active_view == ActiveView::Settings && self.settings_section == SettingsTab::Connections {
+            let flags = am_agent::connection_flags();
+            if flags != self.apple_flags {
+                self.apple_flags = flags;
+                dirty = true;
+            }
+        }
         while let Ok(msg) = self.rx.try_recv() {
             dirty = true;
             match msg {

@@ -33,6 +33,9 @@ impl AppState {
     }
 
     fn target_tone(&self) -> Tone {
+        if let Some(preset) = crate::personal::preset(&self.settings) {
+            return Tone { hue: preset.hue, pop_hue: preset.pop, chroma: 0.76 };
+        }
         if !self.settings.dynamic_accent || self.snap.now_playing.is_none() {
             return Tone::default();
         }

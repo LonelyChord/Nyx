@@ -12,6 +12,7 @@ mod gpu;
 mod icons;
 mod lyrics_ext;
 mod moon;
+mod personal;
 mod physics;
 mod smtc;
 mod spotify_api;
@@ -59,7 +60,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
     VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F11, VK_LEFT, VK_MEDIA_NEXT_TRACK,
     VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MENU, VK_RETURN, VK_RIGHT,
     VK_SPACE, VK_TAB, VK_UP,
@@ -87,6 +88,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_KILLFOCUS: u32 = 0x0008;
+const WM_NCMOUSEMOVE: u32 = 0x00A0;
+const WM_NCMOUSELEAVE: u32 = 0x02A2;
 const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
 const WM_IME_COMPOSITION: u32 = 0x010F;
 
@@ -906,8 +910,41 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
 
-        WM_MOUSELEAVE => {
-            ctx.tracking_leave = false;
+        // The draggable part of the mini window is HTCAPTION. Track it too
+        // so moving between buttons doesn't collapse the transport.
+        WM_NCMOUSEMOVE if ctx.is_mini => {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE | TME_NONCLIENT,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut track);
+            let mut pt = POINT { x: signed_x(lparam), y: signed_y(lparam) };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            if ctx.state.mouse_x < 0.0 || ctx.state.mouse_y < 0.0 {
+                ctx.dirty = true;
+            }
+            ctx.state.mouse_x = pt.x as f32 / ctx.dpr;
+            ctx.state.mouse_y = pt.y as f32 / ctx.dpr;
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
+            if msg == WM_MOUSELEAVE {
+                ctx.tracking_leave = false;
+            }
+            if ctx.is_mini {
+                let mut pt = POINT::default();
+                if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok()
+                    && windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(pt) == hwnd
+                {
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                    ctx.state.mouse_x = pt.x as f32 / ctx.dpr;
+                    ctx.state.mouse_y = pt.y as f32 / ctx.dpr;
+                    ctx.dirty = true;
+                    return LRESULT(0);
+                }
+            }
             ctx.state.mouse_x = -1000.0;
             ctx.state.mouse_y = -1000.0;
             ctx.state.hovered_lyric_idx = None;
@@ -934,6 +971,8 @@ unsafe extern "system" fn wnd_proc(
                     ctx.state.track_menu = None;
                 } else if ctx.state.playlist_menu.is_some() {
                     ctx.state.playlist_menu = None;
+                } else if ctx.state.queue_selection.is_some() {
+                    ctx.state.queue_selection = None;
                 } else if ctx.state.cinema_mode {
                     ctx.state.set_cinema(false);
                 } else if ctx.state.immersive_open {
@@ -969,7 +1008,12 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
 
+        WM_KILLFOCUS => {
+            ctx.dirty |= ctx.state.record_key.take().is_some();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_LBUTTONDOWN => {
+            ctx.dirty |= ctx.state.record_key.take().is_some();
             let _ = SetFocus(Some(hwnd));
             let x = signed_x(lparam) as f32 / ctx.dpr;
             let y = signed_y(lparam) as f32 / ctx.dpr;
@@ -1141,10 +1185,10 @@ unsafe extern "system" fn wnd_proc(
                 let showing_lyrics = ctx.state.immersive_tab == ImmersiveTab::Lyrics
                     && (!ctx.state.cinema_mode || !ctx.state.cinema_right_collapsed);
                 if showing_lyrics {
-                    let next = (ctx.state.lyrics_scroll_spring.target + step).clamp(0.0, 20000.0);
+                    let next = (ctx.state.lyrics_scroll_spring.target + step)
+                        .clamp(0.0, ctx.state.lyrics_scroll_max);
                     ctx.state.lyrics_scroll_spring.set_target(next);
-                    ctx.state.manual_lyrics_scroll_until =
-                        Some(Instant::now() + Duration::from_secs(3));
+                    ctx.state.begin_lyric_reading();
                 } else {
                     let max_s = ctx.state.queue_scroll_max.max(0.0);
                     let next = (ctx.state.queue_scroll.target + step).clamp(0.0, max_s);
@@ -1229,6 +1273,46 @@ unsafe extern "system" fn wnd_proc(
                 wparam.0 as u16
             };
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+
+            if let Some(index) = ctx.state.record_key {
+                if ctx.state.focused_input != InputField::None
+                    || ctx.state.active_view != state::ActiveView::Settings
+                    || ctx.state.settings_section != state::SettingsTab::Shortcuts
+                    || ctx.state.immersive_open
+                    || ctx.is_mini
+                {
+                    ctx.state.record_key = None;
+                } else {
+                    if vk == VK_CONTROL.0 || vk == 0x10 || (lparam.0 >> 30) & 1 != 0 {
+                        return LRESULT(0);
+                    }
+                    ctx.dirty = true;
+                    if vk == VK_ESCAPE.0 {
+                        ctx.state.record_key = None;
+                        return LRESULT(0);
+                    }
+                    let shifted = (GetKeyState(0x10) as u16 & 0x8000) != 0;
+                    let chord = personal::chord(vk, ctrl);
+                    let result = if shifted {
+                        Err("不支援 Shift 組合鍵".to_string())
+                    } else {
+                        personal::bind(&mut ctx.state.settings.shortcuts, index, chord)
+                    };
+                    match result {
+                        Ok(()) => {
+                            ctx.state.record_key = None;
+                            ctx.state.toast = None;
+                            ctx.state.save_settings();
+                        }
+                        Err(reason) => {
+                            let now = std::time::Instant::now();
+                            ctx.state.toast =
+                                Some((reason, true, now, now + std::time::Duration::from_secs(3)));
+                        }
+                    }
+                    return LRESULT(0);
+                }
+            }
 
             // Global Ctrl+C copies highlighted text anywhere (Track/Detail/Artist/Immersive/Cinema/Inputs)!
             if ctrl && vk == b'C' as u16 {
@@ -1365,6 +1449,10 @@ unsafe extern "system" fn wnd_proc(
                 // Playback shortcuts (no text input focused).
                 let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
                 let repeat = (lparam.0 >> 30) & 1 != 0;
+                // Resolve app bindings only outside text fields, after editing shortcuts.
+                let Some((vk, ctrl)) = personal::resolve(&ctx.state.settings.shortcuts, vk, ctrl) else {
+                    return LRESULT(0);
+                };
                 // Search, lyrics, queue and full screen only exist in the full window.
                 let needs_full = vk == VK_F11.0
                     || (ctrl && [b'F', b'K', b'L'].contains(&(vk as u8)))
@@ -1373,6 +1461,20 @@ unsafe extern "system" fn wnd_proc(
                     ctx.state.set_mini_mode(false);
                 }
                 let handled = match vk {
+                    v if ctrl && !alt && v == b'A' as u16 && ctx.state.queue_selection.is_some() => {
+                        if !repeat {
+                            ctx.state.select_upcoming();
+                        }
+                        true
+                    }
+                    v if ctrl && !alt && v == b'J' as u16 && !ctx.is_mini => {
+                        if !repeat {
+                            ctx.state.set_immersive(true);
+                            ctx.state.set_immersive_tab(ImmersiveTab::Lyrics);
+                            ctx.state.manual_lyrics_scroll_until = None;
+                        }
+                        true
+                    }
                     v if v == VK_SPACE.0 || v == VK_MEDIA_PLAY_PAUSE.0 => {
                         if !repeat { ctx.state.send_control("toggle", None); }
                         true
@@ -1504,6 +1606,7 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_SYSKEYDOWN => {
+            ctx.dirty |= ctx.state.record_key.take().is_some();
             // Windows routes Alt+<key> through WM_SYSKEYDOWN; handle Alt+Left
             // for back navigation while forwarding Alt+F4 etc. to DefWindowProcW.
             let vk = wparam.0 as u16;
@@ -1570,8 +1673,11 @@ unsafe extern "system" fn wnd_proc(
                     ctx.state.send_control("prev", None);
                 }
                 TRAY_CMD_QUIT => {
+                    remember_placement(ctx);
                     ctx.force_quit = true;
-                    ctx.state.send_control("pause", None);
+                    if ctx.state.snap.playing {
+                        ctx.state.send_control("pause", None);
+                    }
                     remove_tray_icon(hwnd);
                     let _ = DestroyWindow(hwnd);
                 }
@@ -1945,6 +2051,7 @@ fn main() {
         }
 
         let poll_dirty = ctx.state.poll_updates() | ctx.state.step_sleep_timer();
+        ctx.dirty |= ctx.state.check_selection();
         if ctx.state.request_quit_for_update {
             ctx.state.request_quit_for_update = false;
             ctx.force_quit = true;
@@ -1996,7 +2103,11 @@ fn main() {
             fps_tracker.record(current_mode_label(&ctx.state), ui_ms, d2d_ms, pres_ms, 0.0);
         } else {
             // Truly idle or playing in background tray: block in OS kernel -> 0% GPU & ~0% CPU!
-            let wait_ms = if hidden_or_min { 200 } else { 50 };
+            let idle = Duration::from_millis(if hidden_or_min { 200 } else { 50 });
+            let now = Instant::now();
+            let next_main = if hidden_or_min { Duration::MAX } else { ctx.state.next_frame_in(now) };
+            let wait = idle.min(next_main);
+            let wait_ms = wait.as_micros().div_ceil(1000) as u32;
             unsafe {
                 let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }

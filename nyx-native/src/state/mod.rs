@@ -275,6 +275,29 @@ pub struct DecodedArt {
     pub tone: Tone,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsTab {
+    Appearance,
+    Lyrics,
+    Services,
+    General,
+    Shortcuts,
+    Connections,
+    About,
+}
+
+impl SettingsTab {
+    pub const ALL: [(Self, &'static str); 7] = [
+        (Self::Appearance, "外觀與動態"),
+        (Self::Lyrics, "歌詞"),
+        (Self::Services, "帳號與音質"),
+        (Self::General, "一般"),
+        (Self::Shortcuts, "快捷鍵"),
+        (Self::Connections, "連線"),
+        (Self::About, "關於"),
+    ];
+}
+
 #[derive(Clone, Debug)]
 pub enum UpdateStatus {
     Idle,
@@ -538,7 +561,22 @@ pub struct AppState {
     pub lyrics_scroll_spring: Spring1D,
     pub lyrics_scroll_max: f32,
     pub lyrics_scroll_initialized: bool,
+    /// Songs picked in the queue while several are selected.
+    pub queue_selection: Option<selection::Selection>,
+    pub settings_section: SettingsTab,
+    /// Shortcut in `personal::KEYS` that waits for its new key.
+    pub record_key: Option<usize>,
+    /// Whether the Apple Music player is connected, and whether it reported an error.
+    pub apple_flags: (bool, bool),
+    /// Top, height, scale, unscaled text height and translation height of each line.
+    pub lyric_geometry: Vec<[f32; 5]>,
+    /// Measured heights of each line and its translation, for `lyric_measure_key`.
+    pub lyric_heights: Vec<(f32, f32)>,
+    pub lyric_measure_key: (u32, u32, bool),
+    pub last_transport_frame: Instant,
     pub manual_lyrics_scroll_until: Option<Instant>,
+    /// 0 while the lyrics follow the song, 1 while they are read.
+    pub lyrics_reading: f32,
     pub hovered_lyric_idx: Option<usize>,
 
     // Page & Sidebar scrolling (smooth 240Hz Spring1D!)
@@ -695,6 +733,8 @@ fn empty_playback_snap(volume: f64) -> NativePlaybackSnapshot {
     }
 }
 
+mod selection;
+
 impl AppState {
     pub fn new(rt: tokio::runtime::Handle, rpc: Arc<DiscordRpcState>) -> Self {
         let (tx, rx) = mpsc::channel();
@@ -837,7 +877,16 @@ impl AppState {
             lyrics_scroll_spring: Spring1D::settled(0.0),
             lyrics_scroll_max: 0.0,
             lyrics_scroll_initialized: false,
+            queue_selection: None,
+            settings_section: SettingsTab::Appearance,
+            record_key: None,
+            apple_flags: (false, false),
+            lyric_geometry: Vec::new(),
+            lyric_heights: Vec::new(),
+            lyric_measure_key: (0, 0, false),
+            last_transport_frame: now,
             manual_lyrics_scroll_until: None,
+            lyrics_reading: 1.0,
             hovered_lyric_idx: None,
             page_scroll: Spring1D::settled(0.0),
             page_scroll_max: 0.0,

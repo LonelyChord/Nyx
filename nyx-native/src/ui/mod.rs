@@ -15,7 +15,7 @@ use crate::state::{
     format_ms, format_time, rgb_f32_to_u32, ActivePlatform, ActiveView, AppState, CollectionCard,
     DragTarget, FlightTarget, ImmersiveTab, InputField, LibrarySort, LibraryStatus,
     PageTransitionDir, PlaylistModalKind, SearchStatus, SleepTimer, SortOrder, TrackOrigin,
-    UpdateStatus, QUEUE_PITCH, QUEUE_TOP, SLEEP_MINUTES, SONG_STRIPS,
+    SettingsTab, UpdateStatus, QUEUE_PITCH, QUEUE_TOP, SLEEP_MINUTES, SONG_STRIPS,
 };
 use crate::spotify_api;
 use crate::spotify_player::EmbeddedPlayerStatus;
@@ -141,6 +141,7 @@ pub enum UiAction {
     WinMin,
     WinMax,
     WinClose,
+    QuitApp,
     ToggleSidebar,
     SetMiniMode(bool),
     /// Top right corner of the menu.
@@ -158,11 +159,22 @@ pub enum UiAction {
     SetStyle(&'static str),
     /// Plays a queue entry from its cover strip on the song page.
     PlayStrip(usize, RectF),
+    SetAccent(u8),
+    SetLyricLayout(usize, u8),
+    RecordKey(usize),
+    ResetKeys,
     ToggleDynamicAccent,
     ToggleAmbientGlow,
     ToggleFluidMotion,
     ToggleKaraoke,
     ToggleLyricsTranslation,
+    QueueSelectMode,
+    QueueSelect(usize),
+    QueueAll,
+    QueueApply(bool),
+    ToggleCrispLyrics,
+    FollowLyrics,
+    SettingsSection(SettingsTab),
     ToggleThirdPartyLyrics,
     ToggleDiscordRpc,
     AdjustLyricsSize(f32),
@@ -185,6 +197,7 @@ pub enum UiAction {
     TransferSpotifyDevice(String, String),
     StartEmbeddedSpotify,
     StopEmbeddedSpotify,
+    SyncSoloist,
     StartSoloist,
     StopSoloist,
     ToggleSoloistKeyEdit,
@@ -572,10 +585,12 @@ pub fn render_frame(
         state.reload_fonts_flag = false;
         let dir = AppState::fonts_cache_dir();
         gpu.reload_custom_fonts(&dir);
+        state.lyric_heights.clear();
     }
     gpu.set_font_preset(&state.settings.font_family, &state.settings.english_font);
     if state.clear_blur_lyrics_flag {
         state.clear_blur_lyrics_flag = false;
+        state.lyric_heights.clear();
         gpu.clear_blurred_lyrics_cache();
     }
     // Freeze the clean pre-playbar snapshot of the previous page in 0.015ms GPU CopyResource
@@ -846,9 +861,9 @@ fn render_page(
         let base_y = stage.y + 26.0 - state.page_scroll.pos;
         state.rect_detail_hero = Some(RectF::new(stage.x + 30.0, base_y, 210.0, 210.0));
     }
-    let in_a = smoothstep01((pt - 0.14) / 0.56);
+    let in_a = smoothstep01((pt - 0.08) / 0.56);
     if in_a > 0.01 {
-        let rest = 1.0 - pt;
+        let rest = (1.0 - pt).powi(2);
         let moved = RectF::new(stage.x + in_dx * rest, stage.y + in_dy * rest, stage.w, stage.h);
         render_main_stage(gpu, state, pal.scaled(in_a), moved, frame);
     }
@@ -925,6 +940,77 @@ fn render_toast(
     frame.push_hit(tr, UiAction::Occlude, false);
 }
 
+/// Place on a progress bar under the pointer, and the time in the song there.
+fn scrub_target(x: f32, bar: RectF, duration: f64) -> Option<(f32, f64)> {
+    if bar.w <= 0.0 || !duration.is_finite() || duration <= 0.0 {
+        return None;
+    }
+    let fraction = ((x - bar.x) / bar.w).clamp(0.0, 1.0);
+    Some((bar.x + bar.w * fraction, duration * fraction as f64))
+}
+
+/// Text sung at `ms`.
+fn preview_line(lines: &[am_api::LyricLine], ms: i64) -> Option<&str> {
+    let line = lines.iter().rev().find(|l| l.start.is_some_and(|s| s <= ms))?;
+    if line.end.is_some_and(|end| end <= ms) || line.text.trim().is_empty() {
+        return None;
+    }
+    Some(line.text.trim())
+}
+
+/// Time and lyric at the pointer while it is on a progress bar.
+fn seek_hint(gpu: &mut GpuEngine, state: &AppState, pal: Palette, bar: RectF, drag: DragTarget) {
+    if !bar.contains(state.mouse_x, state.mouse_y) && state.drag_target != drag {
+        return;
+    }
+    let Some((x, sec)) = scrub_target(state.mouse_x, bar, state.snap.duration_sec) else { return };
+    let ms = (sec * 1000.0).round() as i64 + state.lyrics_offset_ms();
+    let line = preview_line(&state.lyrics_lines, ms);
+    let width = if line.is_none() {
+        76.0
+    } else if state.mini_mode {
+        194.0
+    } else {
+        256.0
+    };
+    let left = (x - width * 0.5).clamp(6.0, (gpu.width_dip() - width - 6.0).max(6.0));
+    let (left, top) = if state.mini_mode {
+        (bar.x, 14.0)
+    } else if drag == DragTarget::DockSeek {
+        (left, bar.y - 84.0)
+    } else {
+        (left, bar.y - 36.0)
+    };
+    let bubble = RectF::new(left, top, width, 32.0);
+    let (bg, ink) = if pal.is_light { (0xfaf9ff, 0x181822) } else { (0x20202c, 0xffffff) };
+    gpu.fill_squircle(bubble, 12.0, color_rgba(bg, 0.98 * pal.alpha));
+    gpu.stroke_squircle(bubble, 12.0, color_rgba(ink, 0.16 * pal.alpha), 1.0);
+    let clock_w = if line.is_some() { 68.0 } else { width };
+    gpu.draw_text(
+        &format_time(sec),
+        RectF::new(left, bubble.y, clock_w, 32.0),
+        12.0,
+        700,
+        color_rgba(ink, pal.alpha),
+        false,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        true,
+    );
+    if let Some(text) = line {
+        gpu.draw_text(
+            text,
+            RectF::new(left + clock_w, bubble.y, width - clock_w - 10.0, 32.0),
+            12.5,
+            500,
+            color_rgba(ink, 0.86 * pal.alpha),
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            false,
+        );
+    }
+    gpu.fill_squircle(RectF::new(x - 1.0, bar.y + 2.0, 2.0, 14.0), 1.0, pal.text_primary);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_slider(
     gpu: &mut GpuEngine,
@@ -983,5 +1069,36 @@ fn draw_slider(
             },
             &gpu.brush,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_bar_ends_at_its_edges_and_ignores_live_streams() {
+        let bar = RectF::new(30.0, 0.0, 100.0, 18.0);
+        assert_eq!(scrub_target(-5.0, bar, 90.0), Some((30.0, 0.0)));
+        assert_eq!(scrub_target(80.0, bar, 90.0), Some((80.0, 45.0)));
+        assert_eq!(scrub_target(140.0, bar, 90.0), Some((130.0, 90.0)));
+        assert_eq!(scrub_target(40.0, bar, 0.0), None);
+    }
+
+    #[test]
+    fn no_lyric_is_shown_between_two_lines() {
+        let lines = [am_api::LyricLine {
+            start: Some(500),
+            end: Some(1200),
+            text: " verse ".into(),
+            words: None,
+            bg_text: String::new(),
+            bg_words: None,
+            is_alt_voice: false,
+            translation: String::new(),
+        }];
+        assert_eq!(preview_line(&lines, 499), None);
+        assert_eq!(preview_line(&lines, 500), Some("verse"));
+        assert_eq!(preview_line(&lines, 1200), None);
     }
 }

@@ -203,6 +203,14 @@ pub fn handle_action(
         UiAction::WinMax => unsafe {
             let _ = ShowWindow(hwnd, if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
         },
+        UiAction::QuitApp => unsafe {
+            let _ = PostMessageW(
+                Some(hwnd),
+                windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
+                windows::Win32::Foundation::WPARAM(crate::TRAY_CMD_QUIT),
+                Default::default(),
+            );
+        },
         UiAction::WinClose => unsafe {
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, Default::default(), Default::default());
         },
@@ -234,6 +242,26 @@ pub fn handle_action(
             state.strip_clicked = Some((from, Instant::now()));
             handle_action(state, UiAction::PlayQueueIdx(idx), mouse_x, mouse_y, hwnd);
         }
+        UiAction::SetAccent(i) => {
+            state.settings.dynamic_accent = i == 0;
+            state.settings.accent_preset = i.saturating_sub(1);
+            state.save_settings();
+        }
+        UiAction::SetLyricLayout(row, choice) => {
+            state.settings.lyric_layout[row] = choice;
+            state.clear_blur_lyrics_flag = true;
+            state.lyrics_scroll_initialized = false;
+            state.save_settings();
+        }
+        UiAction::RecordKey(i) => {
+            state.record_key = Some(i);
+            state.toast = None;
+        }
+        UiAction::ResetKeys => {
+            state.record_key = None;
+            state.settings.shortcuts.clear();
+            state.save_settings();
+        }
         UiAction::ToggleDynamicAccent => {
             state.settings.dynamic_accent = !state.settings.dynamic_accent;
             state.save_settings();
@@ -249,6 +277,21 @@ pub fn handle_action(
         UiAction::ToggleKaraoke => {
             state.settings.karaoke_words = !state.settings.karaoke_words;
             state.save_settings();
+        }
+        UiAction::QueueSelectMode => state.toggle_selection(),
+        UiAction::QueueSelect(i) => state.select_upcoming_row(i),
+        UiAction::QueueAll => state.select_upcoming(),
+        UiAction::QueueApply(front) => state.apply_selection(front),
+        UiAction::ToggleCrispLyrics => {
+            state.settings.crisp_lyrics = !state.settings.crisp_lyrics;
+            state.save_settings();
+        }
+        UiAction::FollowLyrics => {
+            state.manual_lyrics_scroll_until = None;
+        }
+        UiAction::SettingsSection(section) => {
+            state.settings_section = section;
+            state.page_scroll.snap(0.0);
         }
         UiAction::ToggleLyricsTranslation => {
             state.settings.lyrics_translation = !state.settings.lyrics_translation;
@@ -333,6 +376,20 @@ pub fn handle_action(
         UiAction::TransferSpotifyDevice(id, name) => state.transfer_spotify_device(id, name),
         UiAction::StartEmbeddedSpotify => state.start_embedded_spotify(),
         UiAction::StopEmbeddedSpotify => state.stop_embedded_spotify(),
+        UiAction::SyncSoloist => {
+            let now = Instant::now();
+            let sent = spotify_soloist::probe();
+            if sent {
+                state.refresh_spotify_devices();
+            }
+            // The connection is checked every few seconds, so its status is up to date.
+            let (label, is_error) = match spotify_soloist::get_status() {
+                SoloistStatus::Ready if sent => ("Soloist 連線正常，已配對", false),
+                SoloistStatus::WaitingPair if sent => ("Soloist 連線正常，等待配對", false),
+                _ => ("Soloist 沒有回應", true),
+            };
+            state.toast = Some((label.into(), is_error, now, now + std::time::Duration::from_secs(3)));
+        }
         UiAction::StartSoloist => state.start_soloist(),
         UiAction::StopSoloist => state.stop_soloist(),
         UiAction::ToggleSoloistKeyEdit => {

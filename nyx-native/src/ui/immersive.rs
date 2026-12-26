@@ -367,7 +367,7 @@ pub(super) fn render_immersive_glass_chrome(
             dispersion_px: 1.0,
             accent_rgb: pal.accent_solid_rgb,
             accent_mix: 0.15,
-            extra_glow: if hov { 0.9 } else { 0.0 },
+            extra_glow: if hov { 0.3 } else { 0.0 },
         });
         gpu.begin_d2d();
         gpu.set_brush(pal.text_primary);
@@ -559,6 +559,7 @@ pub(super) fn render_cinema_overlay(
         seek_r.contains(mx, my) || state.drag_target == DragTarget::CinemaSeek,
     );
     frame.push_hit(seek_r, UiAction::StartDrag(DragTarget::CinemaSeek), true);
+    seek_hint(gpu, state, pal, seek_r, DragTarget::CinemaSeek);
 
     let time_y = seek_r.bottom() + 2.0;
     gpu.draw_text(
@@ -1023,27 +1024,61 @@ fn render_song_tab(
                     let fits = (area.w / 12.0).min(area.h / 10.0).round();
                     font_px = font_px.min(fits.max(24.0));
                 }
-                let inactive_scale = 0.72f32;
+                let inactive_scale = 0.84f32;
                 let max_w = (area.w - 28.0).max(160.0);
                 let pos_ms = state.lyrics_pos_ms();
                 let offset_ms = state.lyrics_offset_ms();
                 let active_idx = state.current_active_lyric_idx();
 
-                // Measure total & active line target Y for AM-Light Spring1D auto-scroll (42% viewport anchor)
+                // Measure total & active line target Y for AM-Light Spring1D auto-scroll (user-selected viewport anchor)
                 let show_tr = state.settings.lyrics_translation;
-                let mut line_ys = Vec::with_capacity(state.lyrics_lines.len());
-                let mut line_hs = Vec::with_capacity(state.lyrics_lines.len());
-                let mut line_scales = Vec::with_capacity(state.lyrics_lines.len());
-                let mut line_base_lhs = Vec::with_capacity(state.lyrics_lines.len());
-                let mut line_tr_hs = Vec::with_capacity(state.lyrics_lines.len());
-                let mut cur_y = 64.0f32;
+                // The translation keeps its size while the line itself grows.
+                let [gap, translation, anchor] = state.settings.lyric_layout;
+                let tr_px = match translation {
+                    1 => (font_px * 0.39).clamp(12.0, 17.0),
+                    2 => (font_px * 0.56).clamp(16.0, 26.0),
+                    _ => (font_px * 0.46).clamp(13.0, 20.0),
+                };
+                let focus_y = match anchor {
+                    1 => 0.34,
+                    2 => 0.50,
+                    _ => 0.42,
+                };
+                let row_gap = match gap {
+                    1 => 0.0,
+                    2 => 18.0,
+                    _ => 6.0,
+                };
+                let key = (max_w.round() as u32, (font_px * 10.0).round() as u32, show_tr);
+                if state.lyric_measure_key != key || state.lyric_heights.len() != state.lyrics_lines.len() {
+                    state.lyric_measure_key = key;
+                    state.lyric_heights.clear();
+                    state.lyric_heights.extend(state.lyrics_lines.iter().map(|line| {
+                        let main = gpu
+                            .create_lyric_layout(&line.text, max_w, font_px, 700)
+                            .map(|(_, _, h)| h)
+                            .unwrap_or(font_px * 1.32);
+                        let sub = if show_tr && !line.translation.is_empty() {
+                            gpu.create_lyric_layout(&line.translation, max_w, tr_px, 500)
+                                .map(|(_, _, h)| h)
+                                .unwrap_or(tr_px * 1.35)
+                                + 6.0
+                        } else {
+                            0.0
+                        };
+                        (main, sub)
+                    }));
+                }
+                state.lyric_geometry.clear();
+                let mut cur_y = if state.lyrics_lines.iter().any(|line| line.start.is_some()) {
+                    (area.h * (focus_y - 0.08)).max(64.0)
+                } else {
+                    64.0
+                };
                 let mut active_center_y = None;
 
                 for (i, line) in state.lyrics_lines.iter().enumerate() {
-                    let text_lh = gpu
-                        .create_lyric_layout(&line.text, max_w, font_px, 700)
-                        .map(|(_, _, h)| h)
-                        .unwrap_or(font_px * 1.32);
+                    let (text_lh, tr_h) = state.lyric_heights[i];
                     let is_active = active_idx == Some(i);
                     let is_hov_prev = state.hovered_lyric_idx == Some(i);
                     let focus = state
@@ -1067,42 +1102,27 @@ fn render_song_tab(
                     let l_scale = (lerp(inactive_scale, 1.0, focus)
                         + if is_hov_prev && !is_active { 0.05 } else { 0.0 })
                     .clamp(inactive_scale, 1.0);
-                    let tr_h = if show_tr && !line.translation.is_empty() {
-                        let tr_px = (font_px * 0.48 * l_scale).clamp(12.5, 20.0);
-                        let mh = gpu
-                            .create_lyric_layout(&line.translation, max_w, tr_px, 500)
-                            .map(|(_, _, h)| h)
-                            .unwrap_or(tr_px * 1.35);
-                        mh + 5.0
-                    } else {
-                        0.0
-                    };
                     let extra_bg = if line.bg_text.is_empty() {
                         0.0
                     } else {
                         font_px * 0.74 * l_scale
                     };
                     let row_h = base_lh * l_scale + tr_h + extra_bg + lerp(14.0, 26.0, focus);
-                    line_ys.push(cur_y);
-                    line_hs.push(row_h);
-                    line_scales.push(l_scale);
-                    line_base_lhs.push(base_lh);
-                    line_tr_hs.push(tr_h);
+                    state.lyric_geometry.push([cur_y, row_h, l_scale, base_lh, tr_h]);
                     if is_active {
                         active_center_y = Some(cur_y + row_h * 0.5);
                     }
-                    cur_y += row_h + 6.0;
+                    cur_y += row_h + row_gap;
                 }
-                let total_h = cur_y + 220.0;
+                let total_h = cur_y + (area.h * (0.96 - focus_y)).max(120.0);
                 let max_scroll = (total_h - area.h).max(0.0);
                 state.lyrics_scroll_max = max_scroll;
 
-                let user_override = state
-                    .manual_lyrics_scroll_until
-                    .is_some_and(|until| Instant::now() < until);
+                let user_override = state.manual_lyrics_scroll_until.is_some();
+                let reading = state.lyrics_reading;
                 if !user_override {
                     if let Some(acy) = active_center_y {
-                        let desired = (acy - area.h * 0.42).clamp(0.0, max_scroll);
+                        let desired = (acy - area.h * focus_y).clamp(0.0, max_scroll);
                         if !state.lyrics_scroll_initialized {
                             state.lyrics_scroll_spring.snap(desired);
                             state.lyrics_scroll_initialized = true;
@@ -1120,20 +1140,14 @@ fn render_song_tab(
                 let lines_count = state.lyrics_lines.len();
 
                 for i in 0..lines_count {
-                    let y = area.y + line_ys[i] - scroll_y;
-                    let rh = line_hs[i];
-                    let l_scale = line_scales[i];
-                    let base_lh = line_base_lhs[i];
+                    let [line_y, rh, l_scale, base_lh, tr_height] = state.lyric_geometry[i];
+                    let y = area.y + line_y - scroll_y;
                     if y + rh < area.y - 30.0 || y > area.bottom() + 30.0 {
                         continue;
                     }
 
                     let row_r = RectF::new(area.x - 10.0, y - 6.0, max_w + 20.0, rh);
                     let is_hov = area.contains(mx, my) && row_r.contains(mx, my);
-                    if is_hov {
-                        new_hovered = Some(i);
-                        gpu.fill_squircle(row_r, 12.0, pal.hover_wash);
-                    }
 
                     let is_active = active_idx == Some(i);
                     let dist = active_idx.map(|a| a.abs_diff(i)).unwrap_or(99);
@@ -1146,21 +1160,34 @@ fn render_song_tab(
                     let blur_sigma = state
                         .lyric_blur_springs
                         .get(i)
-                        .map(|s| if pal.flat { 0.0 } else { s.pos.max(0.0) })
+                        .map(|s| if pal.flat || state.settings.crisp_lyrics { 0.0 } else { s.pos.max(0.0) })
                         .unwrap_or(if is_active || is_hov { 0.0 } else { 2.2 });
 
                     let base_op = match dist {
                         0 => 1.0,
-                        1 => if pal.is_light { 0.50 } else { 0.46 },
-                        2 => if pal.is_light { 0.36 } else { 0.30 },
-                        3 => if pal.is_light { 0.27 } else { 0.22 },
-                        _ => if pal.is_light { 0.20 } else { 0.16 },
+                        1 => 0.68,
+                        2 => 0.50,
+                        3 => 0.39,
+                        _ => 0.30,
                     };
+                    let base_op =
+                        lerp(base_op, f32::max(base_op, if pal.is_light { 0.78 } else { 0.72 }), reading);
                     // The horizon already ends the moon style's page, so lines fade later there.
                     let (top_fade, bot_fade) = if pal.flat { (24.0, 24.0) } else { (62.0, 86.0) };
                     let top_f = ((y - area.y - 4.0) / top_fade).clamp(0.0, 1.0);
                     let bot_f = ((area.bottom() - (y + rh) - 6.0) / bot_fade).clamp(0.0, 1.0);
-                    let edge_f = top_f * bot_f;
+                    // Keep long wrapped verses visible through both fades.
+                    let edge_f = if rh + top_fade + bot_fade > area.h {
+                        smoothstep01(((y + rh - area.y).min(area.bottom() - y) / 48.0).clamp(0.0, 1.0))
+                    } else {
+                        smoothstep01(top_f) * smoothstep01(bot_f)
+                    };
+                    let interactive = edge_f * panel_alpha > 0.42 && state.lyrics_lines[i].start.is_some();
+                    let is_hov = is_hov && interactive;
+                    if is_hov {
+                        new_hovered = Some(i);
+                        gpu.fill_squircle(row_r, 12.0, pal.scaled(panel_alpha).hover_wash);
+                    }
                     let op = lerp_clamped(base_op, 1.0, focus)
                         .max(if is_hov { 0.90 } else { 0.0 })
                         * edge_f
@@ -1255,10 +1282,9 @@ fn render_song_tab(
 
                         let mut sub_y = y + base_lh * l_scale + 6.0;
                         if show_tr && !line.translation.is_empty() {
-                            let tr_px = (font_px * 0.48 * l_scale).clamp(12.5, 20.0);
                             let mut tr_c = pal.text_primary;
-                            tr_c.a = op * if is_active || is_hov { 0.80 } else { 0.56 };
-                            let tr_h = line_tr_hs[i].max(tr_px * 1.35);
+                            tr_c.a = op * lerp(0.68 + 0.18 * focus, 0.84, if is_hov { 1.0 } else { reading });
+                            let tr_h = tr_height.max(tr_px * 1.35);
                             if blur_sigma <= 0.35 || is_active || is_hov {
                                 if let Some((tr_layout, _, _)) =
                                     gpu.create_lyric_layout(&line.translation, max_w, tr_px, 500)
@@ -1313,7 +1339,7 @@ fn render_song_tab(
                         }
                     }
 
-                    if let Some(ms) = state.lyrics_lines[i].start {
+                    if let Some(ms) = state.lyrics_lines[i].start.filter(|_| interactive) {
                         // Clip lyric hit region strictly to `area` so scrolled rows NEVER bleed over topbar/playbar!
                         let hit_top = row_r.y.max(area.y);
                         let hit_bot = row_r.bottom().min(area.bottom());
@@ -1375,13 +1401,90 @@ fn render_song_tab(
                 } else {
                     state.rect_lyrics_track = None;
                 }
+                if user_override && active_idx.is_some() && panel_alpha > 0.6 {
+                    let b = RectF::new(area.right() - 152.0, area.bottom() - 46.0, 124.0, 34.0);
+                    gpu.fill_squircle(b, 17.0, pal.accent_solid);
+                    gpu.draw_text(
+                        "回到目前歌詞",
+                        b,
+                        12.5,
+                        600,
+                        pal.on_accent,
+                        false,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        false,
+                    );
+                    frame.push_hit(b, UiAction::FollowLyrics, true);
+                }
             }
         }
         ImmersiveTab::Queue => {
+            let first = state.first_upcoming_row();
+            let upcoming = &state.snap.queue[first..];
+            let selecting = state.queue_selection.is_some();
+            let total: u64 = upcoming.iter().map(|q| q.track.duration_ms).sum();
+            let count = upcoming.len();
+            let editable_list = state.can_edit_queue() && count > 0;
+            let p = pal.scaled(panel_alpha);
+            let mut right = area.right() - 8.;
+            let mut tag = |label: &str, width: f32, action: UiAction, enabled: bool| {
+                let r = RectF::new(right - width, area.y + 2., width, 31.);
+                let hover = enabled && r.contains(mx, my);
+                gpu.fill_squircle(r, 12., if hover { p.hover_wash } else { p.input_bg });
+                gpu.draw_text(
+                    label,
+                    r,
+                    12.,
+                    600,
+                    if enabled { p.text_primary } else { p.text_muted },
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                );
+                if enabled {
+                    frame.push_hit(r, action, true);
+                }
+                right = r.x - 6.;
+            };
+            let caption = if let Some(s) = &state.queue_selection {
+                let n = s.rows.len();
+                let bw = ((area.w - 36.) / 4.).clamp(42., 64.);
+                tag("取消", bw, UiAction::QueueSelectMode, true);
+                tag("移除", bw, UiAction::QueueApply(false), n > 0);
+                tag("置前", bw, UiAction::QueueApply(true), n > 0);
+                tag(if n == count { "取消全選" } else { "全選" }, bw, UiAction::QueueAll, true);
+                format!("已選 {n} 首")
+            } else {
+                if editable_list {
+                    tag("多選", 66., UiAction::QueueSelectMode, true);
+                }
+                if total > 0 && upcoming.iter().all(|q| q.track.duration_ms > 0) {
+                    format!("接下來 {count} 首，共 {}", format_ms(total))
+                } else {
+                    format!("接下來 {count} 首")
+                }
+            };
+            if right - area.x > 74. {
+                gpu.draw_text(
+                    &caption,
+                    RectF::new(area.x + 10., area.y + 2., right - area.x - 14., 31.),
+                    13.,
+                    600,
+                    p.text_secondary,
+                    false,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                );
+            }
+            let area = RectF::new(area.x, area.y + 39., area.w, (area.h - 39.).max(1.));
+            gpu.push_clip(area);
             let row_h = 54.0f32;
             let qlen = state.snap.queue.len();
             state.queue_scroll_max = ((qlen as f32) * QUEUE_PITCH - area.h + 40.0).max(0.0);
             state.rect_queue_area = Some(area);
+            if state.queue_scroll.target > state.queue_scroll_max {
+                state.queue_scroll.set_target(state.queue_scroll_max);
+            }
             let sy = state.queue_scroll.pos.clamp(0.0, state.queue_scroll_max);
             let queue = state.snap.queue.clone();
             let first_upcoming = state.first_upcoming_row();
@@ -1425,7 +1528,10 @@ fn render_song_tab(
                 }
                 let hov = drag.is_none() && area.contains(mx, my) && rr.contains(mx, my);
                 let editable = can_edit && i >= first_upcoming;
-                let text_w = rr.w - if editable { 142.0 } else { 76.0 };
+                let selected = i >= first_upcoming
+                    && state.queue_selection.as_ref().is_some_and(|s| s.rows.contains(&(i - first_upcoming)));
+                let meta_w = if rr.w >= 440.0 { 124.0 } else { 0.0 };
+                let text_w = rr.w - meta_w - if editable { 142.0 } else { 76.0 };
                 if lifted {
                     gpu.draw_directional_shadow(rr, 11.0, 0.8, pal.is_light, None, panel_alpha);
                     gpu.fill_squircle(
@@ -1438,7 +1544,7 @@ fn render_song_tab(
                         },
                     );
                     gpu.stroke_squircle(rr, 11.0, pal.border_bright, 1.0);
-                } else if q.is_current {
+                } else if q.is_current || selected {
                     gpu.fill_squircle(rr, 11.0, pal.accent_soft);
                 } else if hov {
                     gpu.fill_squircle(rr, 11.0, pal.hover_wash);
@@ -1482,10 +1588,28 @@ fn render_song_tab(
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     false,
                 );
+                if meta_w > 0.0 {
+                    let dur =
+                        if q.track.duration_ms > 0 { format_ms(q.track.duration_ms) } else { String::new() };
+                    let meta = if i == first_upcoming { format!("下一首    {dur}") } else { dur };
+                    gpu.draw_text(
+                        &meta,
+                        RectF::new(rr.x + 62.0 + text_w, rr.y, meta_w - 10.0, rr.h),
+                        12.0,
+                        500,
+                        if i == first_upcoming { pal.scaled(panel_alpha).accent_ink } else { sc },
+                        false,
+                        DWRITE_TEXT_ALIGNMENT_TRAILING,
+                        true,
+                    );
+                }
                 let hit_top = rr.y.max(area.y);
                 let hit_bot = rr.bottom().min(area.bottom());
                 if hit_bot > hit_top {
                     let hr = RectF::new(rr.x, hit_top, rr.w, hit_bot - hit_top);
+                    if selecting {
+                        if editable {frame.push_hit(hr,UiAction::QueueSelect(i-first_upcoming),true);}
+                    } else {
                     frame.push_hit(hr, UiAction::PlayQueueIdx(q.queue_index), true);
                     let origin = if editable {
                         TrackOrigin::Queue(q.queue_index)
@@ -1493,8 +1617,26 @@ fn render_song_tab(
                         TrackOrigin::None
                     };
                     frame.push_context(hr, ContextTarget::Track(q.track.clone(), origin));
+                    }
                 }
-                if editable {
+                if selecting && editable {
+                    let mark = RectF::new(rr.right() - 42., rr.y + 16., 22., 22.);
+                    if selected {
+                        gpu.fill_squircle(mark, 11., p.accent_solid);
+                        gpu.draw_text(
+                            "✓",
+                            mark,
+                            14.,
+                            700,
+                            p.on_accent,
+                            false,
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            false,
+                        );
+                    } else {
+                        gpu.stroke_squircle(mark, 11., p.text_muted, 1.3);
+                    }
+                } else if editable {
                     let remove_r = RectF::new(rr.right() - 38.0, rr.y + 12.0, 30.0, 30.0);
                     let grip_r = RectF::new(remove_r.x - 32.0, rr.y + 12.0, 30.0, 30.0);
                     // The grip stays faintly visible, for touch and pen as well.
@@ -1545,6 +1687,7 @@ fn render_song_tab(
                     }
                 }
             }
+            gpu.pop_clip();
         }
     }
 
@@ -1608,7 +1751,7 @@ fn draw_karaoke_line(
     let mut cx = x0;
     let mut cy = y0;
     let line_step = font_px * 1.32;
-    let pending_a = 0.34f32;
+    let pending_a = if pal.is_light { 0.51 } else { 0.43 };
     // Soft feathered light frontier width (~1.05 em for silky Apple Music intra-glyph gradient!)
     let feather_px = (font_px * 1.05).clamp(22.0, 48.0);
 
@@ -1684,7 +1827,9 @@ fn draw_karaoke_line(
         } else {
             0.0
         };
-        let lift = lift_env * 1.6;
+        // Short syllables need less vertical travel than sustained notes.
+        let duration_weight = smoothstep01((raw_dur - 115.0) / 580.0);
+        let lift = lift_env * (0.8 + 1.6 * duration_weight) * (font_px / 36.0).clamp(0.75, 1.2);
 
         // Average CJK stroke-density attenuation for subtle moving frontier luminance (zero overexposure on dense kanji)
         let mut att_sum = 0.0f32;

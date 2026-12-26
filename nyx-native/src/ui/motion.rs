@@ -3,7 +3,7 @@
 use super::*;
 use crate::state::SongText;
 
-/// Cover of the current song. When the song changes, the next cover pushes the last one aside.
+/// Cover of the current song. When the song changes, the next cover fades in over the last one.
 pub(super) fn draw_song_cover(
     gpu: &mut GpuEngine,
     state: &AppState,
@@ -18,13 +18,20 @@ pub(super) fn draw_song_cover(
         gpu.draw_squircle_artwork(rect, radius, &face.art, pal.card_bg, alpha);
         return;
     }
-    let shift = rect.w * face.dir;
-    let old = RectF::new(rect.x - shift * t * 0.4, rect.y, rect.w, rect.h);
-    let new = RectF::new(rect.x + shift * (1.0 - t), rect.y, rect.w, rect.h);
+    let blend = smoothstep01(t.clamp(0.0, 1.0));
+    let zoom = |amount: f32| {
+        let pad = rect.w * amount * 0.5;
+        RectF::new(rect.x - pad, rect.y - pad, rect.w + pad * 2.0, rect.h + pad * 2.0)
+    };
     gpu.push_rounded_clip(rect, radius);
-    gpu.draw_squircle_artwork(old, 0.0, &face.old_art, pal.card_bg, alpha);
-    gpu.fill_squircle(rect, 0.0, color_rgba(0x000000, 0.45 * t * alpha));
-    gpu.draw_squircle_artwork(new, 0.0, &face.art, pal.card_bg, alpha);
+    gpu.draw_squircle_artwork(
+        zoom(0.035 * blend),
+        0.0,
+        &face.old_art,
+        pal.card_bg,
+        alpha * (1.0 - blend * (1.0 - alpha)),
+    );
+    gpu.draw_squircle_artwork(zoom(0.075 * (1.0 - blend)), 0.0, &face.art, pal.card_bg, alpha * blend);
     gpu.pop_clip();
 }
 

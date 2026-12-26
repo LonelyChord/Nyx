@@ -242,7 +242,7 @@ pub(super) fn render_topbar(
 
     // Now Playing title: centred in the bar, or moved left as far as the buttons require.
     // The moon style leaves it to its playbar, which is always in full view.
-    if pal.flat {
+    if pal.flat || state.immersive_open {
         return;
     }
     if let Some(np) = state.snap.now_playing.as_ref().filter(|t| !t.title.is_empty()) {
@@ -807,7 +807,7 @@ pub(super) fn render_sidebar_user_pill(
         dispersion_px: 1.4,
         accent_rgb: pal.accent_solid_rgb,
         accent_mix: 0.25,
-        extra_glow: if hov { 0.8 } else { 0.0 },
+        extra_glow: if hov { 0.28 } else { 0.0 },
     });
 
     let (label, avatar_src, plat_dot) = if state.active_platform == ActivePlatform::Spotify {
@@ -969,6 +969,11 @@ pub(super) fn render_playbar_capsule(
     let my = state.mouse_y;
 
     // Zero-top-halo elevation shadow + TRUE AM-Light Optical Liquid Glass refracting live content!
+    let presence = if state.settings.anim_speed <= 0.01 {
+        0.0
+    } else {
+        state.hover_fade("bar:glass", cap.contains(mx, my))
+    };
     gpu.draw_directional_shadow(cap, 22.0, 0.85, pal.is_light, None, 0.90);
     gpu.draw_liquid_glass(GlassParams {
         rect: cap,
@@ -976,11 +981,11 @@ pub(super) fn render_playbar_capsule(
         is_light: pal.is_light,
         tint_rgb: pal.glass_tint_rgb,
         tint_strength: if pal.is_light { 0.46 } else { 0.54 },
-        refraction_px: 14.0,
-        dispersion_px: 1.8,
+        refraction_px: 10.0 + 2.0 * presence,
+        dispersion_px: 0.9 + 0.3 * presence,
         accent_rgb: pal.accent_solid_rgb,
-        accent_mix: 0.30,
-        extra_glow: 0.15,
+        accent_mix: 0.23 + 0.05 * presence,
+        extra_glow: 0.025 + 0.055 * presence,
     });
     // Occlude entire playbar capsule so clicks NEVER bleed through to cards behind it!
     frame.push_hit(cap, UiAction::Occlude, false);
@@ -1062,19 +1067,24 @@ pub(super) fn render_playbar_capsule(
 
     // Center: Transport Controls + 240Hz Draggable Scrubber with Tabular Numerals
     let ty = cap.y + 23.0;
-    let play_scale = state.play_press_spring.pos;
+    let play_hover = if state.settings.anim_speed <= 0.01 {
+        0.0
+    } else {
+        state.hover_fade("bar:play", (mx - cx).abs() <= 18.0 && (my - ty).abs() <= 18.0)
+    };
+    let play_scale = state.play_press_spring.pos * (1.0 + 0.045 * play_hover);
     let trans_btns = [
         (cx - 88.0, 28.0, Icon::Shuffle, 15.0, state.snap.shuffle_mode > 0, UiAction::ToggleShuffle),
-        (cx - 46.0, 30.0, Icon::Prev, 17.0, false, UiAction::Prev),
+        (cx - 46.0, 34.0, Icon::Prev, 20.0, false, UiAction::Prev),
         (
             cx,
             36.0,
             if state.snap.playing { Icon::Pause } else { Icon::Play },
-            22.0 * play_scale,
+            24.0 * play_scale,
             false,
             UiAction::TogglePlay,
         ),
-        (cx + 46.0, 30.0, Icon::Next, 17.0, false, UiAction::Next),
+        (cx + 46.0, 34.0, Icon::Next, 20.0, false, UiAction::Next),
         (
             cx + 88.0,
             28.0,
@@ -1089,7 +1099,15 @@ pub(super) fn render_playbar_capsule(
         if br.contains(mx, my) {
             gpu.fill_squircle(br, bsz * 0.5, pal.hover_wash);
         }
-        let col = if lit {
+        let col = if matches!(ic, Icon::Play | Icon::Pause) {
+            let size = 35.0 * play_scale;
+            gpu.fill_squircle(
+                RectF::new(bx - size * 0.5, ty - size * 0.5, size, size),
+                size * 0.5,
+                pal.text_primary,
+            );
+            color_rgba(if pal.is_light { 0xffffff } else { 0x15151b }, pal.alpha)
+        } else if lit {
             pal.accent_ink
         } else if matches!(ic, Icon::Play | Icon::Pause | Icon::Prev | Icon::Next) {
             pal.text_primary
@@ -1164,11 +1182,24 @@ pub(super) fn render_playbar_capsule(
         bar_hit.contains(mx, my) || state.drag_target == DragTarget::DockSeek,
     );
     frame.push_hit(bar_hit, UiAction::StartDrag(DragTarget::DockSeek), true);
+    seek_hint(gpu, state, pal, bar_hit, DragTarget::DockSeek);
 
     // Right: Heart | Lyrics | Queue | Mute | Volume Bar
     let vol_r = RectF::new(cap.right() - 16.0 - vol_w, cap.y + 26.0, vol_w, 18.0);
     state.rect_dock_vol = Some(vol_r);
     let vol_pct = state.snap.volume.clamp(0.0, 1.0) as f32;
+    if vol_r.contains(mx, my) || state.drag_target == DragTarget::DockVol {
+        gpu.draw_text(
+            &format!("{:.0}%", vol_pct * 100.0),
+            RectF::new(vol_r.x, vol_r.y - 19.0, vol_r.w, 18.0),
+            11.0,
+            600,
+            pal.text_primary,
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            true,
+        );
+    }
     draw_slider(
         gpu,
         vol_r,

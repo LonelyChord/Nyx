@@ -20,6 +20,16 @@ pub struct WindowPlacement {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuiSettings {
+    /// 0 is the colour of the music service, the rest count from `personal::PRESETS`.
+    #[serde(default)]
+    pub accent_preset: u8,
+    /// In the order of `personal::KEYS`. Empty while nothing was changed.
+    #[serde(default)]
+    pub shortcuts: Vec<u16>,
+    /// Line spacing, translation size and place of the current line: 0 is standard,
+    /// 1 is less or higher up, 2 is more or centred.
+    #[serde(default)]
+    pub lyric_layout: [u8; 3],
     #[serde(default)]
     pub light_theme: bool,
     /// Keep `light_theme` in step with the Windows app colour setting.
@@ -38,6 +48,8 @@ pub struct GpuiSettings {
     pub karaoke_words: bool,
     #[serde(default = "default_true")]
     pub lyrics_translation: bool,
+    #[serde(default)]
+    pub crisp_lyrics: bool,
     #[serde(default = "default_true")]
     pub third_party_lyrics: bool,
     #[serde(default = "default_true")]
@@ -111,11 +123,24 @@ mod tests {
     }
 
     #[test]
+    fn settings_file_is_replaced_whole() {
+        let dir = std::env::temp_dir().join(format!("nyx-settings-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gpui_settings.json");
+        fs::write(&path, "a much longer file from before").unwrap();
+        write_whole(&path, b"{}").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"{}");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn settings_from_an_older_version_still_load() {
         let old = r#"{"lightTheme":true,"volume":0.4,"recentSearches":["Ado"]}"#;
         let s: GpuiSettings = serde_json::from_str(old).unwrap();
         assert!(s.light_theme && !s.follow_system_theme);
         assert_eq!(s.style, "glass");
+        assert_eq!((s.accent_preset, s.lyric_layout, s.shortcuts.len()), (0, [0; 3], 0));
         assert_eq!((s.window, s.mini_pos, s.lyrics_offsets.len()), (None, None, 0));
 
         let mut s = s;
@@ -172,6 +197,9 @@ fn default_lyrics_size() -> f32 {
 impl Default for GpuiSettings {
     fn default() -> Self {
         Self {
+            accent_preset: 0,
+            shortcuts: Vec::new(),
+            lyric_layout: [0; 3],
             light_theme: false,
             follow_system_theme: false,
             style: default_style(),
@@ -180,6 +208,7 @@ impl Default for GpuiSettings {
             fluid_motion: true,
             karaoke_words: true,
             lyrics_translation: true,
+            crisp_lyrics: false,
             third_party_lyrics: true,
             discord_rpc: true,
             lyrics_size: 28.0,
@@ -211,11 +240,19 @@ fn settings_path() -> PathBuf {
 }
 
 pub fn load_settings() -> GpuiSettings {
-    let path = settings_path();
-    fs::read_to_string(&path)
+    let mut s = fs::read_to_string(settings_path())
         .ok()
         .and_then(|s| serde_json::from_str::<GpuiSettings>(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    crate::personal::normalize(&mut s);
+    s
+}
+
+/// Replaces the file in one step, so that a crash cannot leave half of it behind.
+fn write_whole(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let temporary = path.with_extension("json.tmp");
+    fs::write(&temporary, data)?;
+    fs::rename(temporary, path)
 }
 
 pub fn save_settings(s: &GpuiSettings) {
@@ -224,6 +261,6 @@ pub fn save_settings(s: &GpuiSettings) {
         let _ = fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(s) {
-        let _ = fs::write(&path, json);
+        let _ = write_whole(&path, json.as_bytes());
     }
 }

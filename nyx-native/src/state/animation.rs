@@ -1,5 +1,22 @@
 use super::*;
 
+/// Redraw interval while a song plays and nothing but the progress and the glow moves.
+const TRANSPORT_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Blur of a line by its distance from the current one. Nothing is blurred while reading.
+fn lyric_blur(distance: usize, reading: bool) -> f32 {
+    if reading {
+        return 0.0;
+    }
+    match distance {
+        0 => 0.0,
+        1 => 0.7,
+        2 => 1.6,
+        3 => 2.4,
+        _ => 3.2,
+    }
+}
+
 impl AppState {
     pub fn smooth_position_sec(&self) -> f64 {
         if let Some(preview) = self.scrub_preview_sec {
@@ -140,6 +157,13 @@ impl AppState {
     }
 
     pub fn target_palette(&self) -> (u32, u32, u32) {
+        if let Some(preset) = crate::personal::preset(&self.settings) {
+            return (
+                if self.settings.light_theme { preset.solid } else { preset.ink },
+                preset.solid,
+                preset.glow,
+            );
+        }
         if self.active_platform == ActivePlatform::Spotify {
             let def_ink = if self.settings.light_theme { 0x15803d } else { 0x1db954 };
             let def_solid = 0x1db954;
@@ -186,6 +210,38 @@ impl AppState {
     /// Playback position in lyric time, with the user's correction for this song applied.
     pub fn lyrics_pos_ms(&self) -> i64 {
         (self.smooth_position_sec() * 1000.0) as i64 + self.lyrics_offset_ms()
+    }
+
+    /// Moving lyrics are drawn at the full rate of the display.
+    fn lyrics_in_view(&self) -> bool {
+        let panel_open = if self.cinema_mode {
+            !self.cinema_right_collapsed
+        } else {
+            self.imm_anim > 0.0 || self.cinema_anim > 0.0
+        };
+        !self.mini_mode
+            && panel_open
+            && self.immersive_tab == ImmersiveTab::Lyrics
+            && self.lyrics_lines.iter().any(|l| l.start.is_some())
+    }
+
+    /// Time until the progress of the current song has to be drawn again.
+    pub fn next_frame_in(&self, now: Instant) -> Duration {
+        if !self.snap.playing {
+            return Duration::MAX;
+        }
+        TRANSPORT_INTERVAL.saturating_sub(now.duration_since(self.last_transport_frame))
+    }
+
+    /// Whether the lyrics are read rather than followed, so that all lines have to be legible.
+    fn is_reading_lyrics(&self) -> bool {
+        !self.snap.playing
+            || self.manual_lyrics_scroll_until.is_some()
+            || self.current_active_lyric_idx().is_none()
+    }
+
+    pub fn begin_lyric_reading(&mut self) {
+        self.manual_lyrics_scroll_until = Some(Instant::now() + Duration::from_secs(5));
     }
 
     pub fn current_active_lyric_idx(&self) -> Option<usize> {
@@ -296,10 +352,13 @@ impl AppState {
 
         // Living FP16 aurora phase + smooth 240Hz playback clock
         if self.snap.playing {
-            if self.settings.fluid_motion && (self.settings.ambient_glow || self.is_moon()) {
-                self.fluid_phase = (self.fluid_phase + dt * 0.42) % (std::f32::consts::TAU * 8.0);
+            if speed > 0.01 && self.settings.fluid_motion && (self.settings.ambient_glow || self.is_moon()) {
+                self.fluid_phase = (self.fluid_phase + dt * 0.31) % (std::f32::consts::TAU * 8.0);
             }
-            active = true;
+            if self.lyrics_in_view() || self.next_frame_in(now).is_zero() {
+                self.last_transport_frame = now;
+                active = true;
+            }
         }
 
         let dt_scroll = if speed <= 0.01 {
@@ -308,6 +367,19 @@ impl AppState {
             (dt * speed.clamp(0.65, 2.2)).min(0.08)
         };
 
+        if speed <= 0.01 {
+            for spring in [
+                &mut self.page_scroll,
+                &mut self.sidebar_scroll,
+                &mut self.queue_scroll,
+                &mut self.lyrics_scroll_spring,
+            ] {
+                if spring.pos != spring.target {
+                    active = true;
+                }
+                spring.snap(spring.target);
+            }
+        }
         // Smooth 240Hz wheel scroll springs
         if self.page_scroll.step(dt_scroll, SPRING_PAGE_SCROLL, 0.25, 1.0) {
             active = true;
@@ -342,24 +414,38 @@ impl AppState {
                 self.lyric_focus_springs = vec![Spring1D::settled(0.0); n];
                 self.lyric_blur_springs = vec![Spring1D::settled(2.2); n];
             }
+            if self.snap.playing
+                && self.drag_target != DragTarget::LyricsScroll
+                && self.manual_lyrics_scroll_until.is_some_and(|t| now >= t)
+            {
+                self.manual_lyrics_scroll_until = None;
+                active = true;
+            }
             let active_idx = self.current_active_lyric_idx();
+            let reading = self.is_reading_lyrics();
+            let read_target = if reading { 1.0 } else { 0.0 };
+            if (self.lyrics_reading - read_target).abs() > 0.004 {
+                let ease = if speed <= 0.01 { 1.0 } else { 1.0 - (-14.0 * dt_spring).exp() };
+                self.lyrics_reading += (read_target - self.lyrics_reading) * ease;
+                active = true;
+            } else {
+                self.lyrics_reading = read_target;
+            }
+            let sharp = reading || self.settings.crisp_lyrics || self.is_moon();
             let hov = self.hovered_lyric_idx;
             for i in 0..n {
                 let is_act = active_idx == Some(i);
                 let is_hov = hov == Some(i);
                 let dist = active_idx.map(|a| a.abs_diff(i)).unwrap_or(99);
                 self.lyric_focus_springs[i].set_target(if is_act { 1.0 } else { 0.0 });
-                let t_blur = if is_act || is_hov {
-                    0.0
-                } else {
-                    match dist {
-                        1 => 1.5,
-                        2 => 2.5,
-                        3 => 3.5,
-                        _ => 4.5,
-                    }
-                };
+                let t_blur = lyric_blur(dist, sharp || is_hov);
                 self.lyric_blur_springs[i].set_target(t_blur);
+                if speed <= 0.01 {
+                    let f = &mut self.lyric_focus_springs[i];
+                    active |= f.pos != f.target;
+                    f.snap(f.target);
+                    self.lyric_blur_springs[i].snap(t_blur);
+                }
                 if self.lyric_focus_springs[i].step(dt_spring, SPRING_LYRIC_FOCUS, 0.002, 0.01) {
                     active = true;
                 }
@@ -638,7 +724,7 @@ impl AppState {
             let next = frac * self.lyrics_scroll_max;
             self.lyrics_scroll_spring.snap(next);
             self.lyrics_scroll_initialized = true;
-            self.manual_lyrics_scroll_until = Some(Instant::now() + Duration::from_secs(5));
+            self.begin_lyric_reading();
             return;
         }
         let rect = match target {
@@ -806,7 +892,7 @@ impl AppState {
                 self.send_control("volume", Some(self.snap.volume));
             }
             DragTarget::LyricsScroll => {
-                self.manual_lyrics_scroll_until = Some(Instant::now() + Duration::from_secs(4));
+                self.begin_lyric_reading();
             }
             DragTarget::QueueRow => self.drop_queue_row(),
             DragTarget::None => {}
