@@ -301,6 +301,27 @@ pub struct GpuEngine {
     pub glass_alpha: f32,
 }
 
+/// Picture of a second window, drawn by the main window's engine with its fonts and caches.
+pub struct Surface {
+    swap_chain: IDXGISwapChain1,
+    target: ID2D1Bitmap1,
+    visual: IDCompositionVisual,
+    _window: IDCompositionTarget,
+    width_px: u32,
+    height_px: u32,
+    dpr: f32,
+}
+
+impl Surface {
+    pub fn scale(&self) -> f32 {
+        self.dpr
+    }
+
+    pub fn fits(&self, width_px: u32, height_px: u32, dpr: f32) -> bool {
+        (self.width_px, self.height_px) == (width_px, height_px) && (self.dpr - dpr).abs() < 0.001
+    }
+}
+
 #[derive(Clone)]
 enum ClipShape {
     Rect(RectF),
@@ -744,6 +765,105 @@ impl GpuEngine {
             flat_panel: None,
             glass_alpha: 1.0,
         })
+    }
+
+    fn surface_picture(
+        &self,
+        w: u32,
+        h: u32,
+        dpr: f32,
+    ) -> windows::core::Result<(IDXGISwapChain1, ID2D1Bitmap1)> {
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            ..Default::default()
+        };
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0 * dpr,
+            dpiY: 96.0 * dpr,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        unsafe {
+            let factory: IDXGIFactory2 = self.device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
+            let swap_chain = factory.CreateSwapChainForComposition(&self.device, &desc, None)?;
+            let picture: IDXGISurface = swap_chain.GetBuffer(0)?;
+            let target = self.dc.CreateBitmapFromDxgiSurface(&picture, Some(&props))?;
+            Ok((swap_chain, target))
+        }
+    }
+
+    pub fn create_surface(&self, hwnd: HWND, w: u32, h: u32, dpr: f32) -> windows::core::Result<Surface> {
+        let (w, h) = (w.max(1), h.max(1));
+        let (swap_chain, target) = self.surface_picture(w, h, dpr)?;
+        unsafe {
+            let window = self.dcomp_device.CreateTargetForHwnd(hwnd, true)?;
+            let visual = self.dcomp_device.CreateVisual()?;
+            visual.SetContent(&swap_chain)?;
+            window.SetRoot(&visual)?;
+            self.dcomp_device.Commit()?;
+            Ok(Surface { swap_chain, target, visual, _window: window, width_px: w, height_px: h, dpr })
+        }
+    }
+
+    /// Gives `surface` a picture of another size. Its window stays the same, because Windows
+    /// allows only one composition target for each.
+    pub fn resize_surface(
+        &self,
+        surface: &mut Surface,
+        w: u32,
+        h: u32,
+        dpr: f32,
+    ) -> windows::core::Result<()> {
+        let (w, h) = (w.max(1), h.max(1));
+        let (swap_chain, target) = self.surface_picture(w, h, dpr)?;
+        unsafe {
+            surface.visual.SetContent(&swap_chain)?;
+            self.dcomp_device.Commit()?;
+        }
+        surface.swap_chain = swap_chain;
+        surface.target = target;
+        (surface.width_px, surface.height_px, surface.dpr) = (w, h, dpr);
+        Ok(())
+    }
+
+    /// Runs `draw` with `surface` in place of the main window, and shows the result.
+    pub fn draw_on(&mut self, surface: &Surface, draw: impl FnOnce(&mut Self)) {
+        self.end_d2d();
+        let main = (self.d2d_target.clone(), self.width_px, self.height_px, self.dpr);
+        self.set_target((surface.target.clone(), surface.width_px, surface.height_px, surface.dpr));
+        draw(self);
+        self.end_d2d();
+        self.set_target(main);
+        let hr = unsafe { surface.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        self.device_lost |= is_device_lost(hr);
+    }
+
+    fn set_target(&mut self, (target, width_px, height_px, dpr): (ID2D1Bitmap1, u32, u32, f32)) {
+        unsafe {
+            self.dc.SetTarget(&target);
+            self.dc.SetDpi(96.0 * dpr, 96.0 * dpr);
+        }
+        self.d2d_target = target;
+        self.width_px = width_px;
+        self.height_px = height_px;
+        self.dpr = dpr;
+    }
+
+    /// The graphics device is gone and the engine has to be built anew.
+    pub fn is_lost(&self) -> bool {
+        self.device_lost
     }
 
     fn bind_backbuffer(
@@ -2634,9 +2754,7 @@ impl GpuEngine {
         let hr = unsafe {
             self.swap_chain.Present(if vsync { 1 } else { 0 }, DXGI_PRESENT(0))
         };
-        let device_lost = self.device_lost
-            || hr == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED
-            || hr == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET;
+        let device_lost = self.device_lost || is_device_lost(hr);
         let occluded = hr.0 == 0x087A_0001u32 as i32; // DXGI_STATUS_OCCLUDED
         let pres_ms = t1.elapsed().as_secs_f64() * 1000.0;
         (d2d_ms, pres_ms, device_lost, occluded)
@@ -2651,6 +2769,11 @@ impl Drop for GpuEngine {
             }
         }
     }
+}
+
+fn is_device_lost(hr: windows::core::HRESULT) -> bool {
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
+    hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET
 }
 
 /// Fonts for characters missing in the chosen one. Noto Sans TC lacks kanji that only Japanese

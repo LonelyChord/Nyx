@@ -4,7 +4,7 @@ use crate::settings::WindowPlacement;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, POINT, RECT};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
@@ -13,7 +13,7 @@ use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY,
     RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 
 /// Passed when Windows starts Nyx at sign-in: stay in the tray.
 pub const TRAY_ARG: &str = "--tray";
@@ -227,6 +227,31 @@ pub fn mini_window_rect(saved: Option<(i32, i32)>, near: RECT, size: (f32, f32))
     let (left, top) =
         saved.unwrap_or((work.right - w - margin, work.bottom - h - margin));
     fit_rect(RECT { left, top, right: left + w, bottom: top + h }, work, (w, h))
+}
+
+/// Pixels per DIP on the monitor that shows most of `hwnd`.
+pub fn window_scale(hwnd: HWND) -> f32 {
+    unsafe { GetDpiForWindow(hwnd) }.max(48) as f32 / 96.0
+}
+
+/// Screen rectangle for the desktop lyrics, `height` DIPs high: where they were, or above the
+/// lower edge of the monitor showing `near`.
+pub fn caption_rect(saved: Option<(i32, i32)>, near: RECT, height: f32) -> RECT {
+    let anchor = match saved {
+        Some((x, y)) => RECT { left: x, top: y, right: x + 420, bottom: y + height as i32 },
+        None => near,
+    };
+    let mon = unsafe { MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST) };
+    let work = work_area(mon);
+    let s = monitor_dpi(mon) as f32 / 96.0;
+    let room = (work.right - work.left) as f32 / s;
+    let width = (room * 0.55).clamp(420.0, 860.0).min(room);
+    let (w, h) = ((width * s).round() as i32, (height * s).round() as i32);
+    let (left, top) = saved.unwrap_or((
+        work.left + (work.right - work.left - w) / 2,
+        work.bottom - h - (48.0 * s).round() as i32,
+    ));
+    fit_rect(RECT { left, top, right: left + w, bottom: top + h }, work, (0, 0))
 }
 
 #[cfg(test)]

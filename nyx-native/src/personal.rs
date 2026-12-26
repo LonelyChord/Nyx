@@ -30,7 +30,8 @@ pub const fn chord(key: u16, ctrl: bool) -> u16 {
 }
 
 // Persist in this order. Each original chord also identifies its dispatch action.
-pub const KEYS: [(&str, u16); 11] = [
+pub const KEYS: [(&str, u16); 12] = [
+    ("桌面歌詞", CTRL | 0x44),
     ("回到目前歌詞", CTRL | 0x4a),
     ("沉浸模式", CTRL | 0x4c),
     ("待播清單", 0x51),
@@ -45,7 +46,7 @@ pub const KEYS: [(&str, u16); 11] = [
 ];
 
 /// How many of `KEYS`, from the first, are about lyrics and windows.
-pub const VIEW_KEYS: usize = 5;
+pub const VIEW_KEYS: usize = 6;
 
 pub fn current(keys: &[u16], i: usize) -> u16 {
     keys.get(i).copied().unwrap_or(KEYS[i].1)
@@ -124,7 +125,7 @@ mod tests {
     #[test]
     fn custom_keys_replace_the_old_action_and_keep_reserved_commands() {
         let mut keys = vec![];
-        bind(&mut keys, 2, chord(0x50, true)).unwrap();
+        bind(&mut keys, 3, chord(0x50, true)).unwrap();
         assert_eq!(resolve(&keys, 0x50, true), Some((0x51, false)));
         assert_eq!(resolve(&keys, 0x51, false), None);
         assert_eq!(resolve(&keys, 0x50, false), Some((0x50, false)));
@@ -152,7 +153,7 @@ mod tests {
         normalize(&mut s);
         assert!(preset(&s).is_none());
         assert_eq!(s.lyric_layout, [0; 3]);
-        assert_eq!(current(&s.shortcuts, 0), 0x14a);
+        assert_eq!(current(&s.shortcuts, 0), 0x144);
         s.accent_preset = 3;
         s.lyric_layout = [2, 1, 2];
         bind(&mut s.shortcuts, 0, 0x54).unwrap();

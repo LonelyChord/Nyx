@@ -31,6 +31,14 @@ pub struct GpuiSettings {
     #[serde(default)]
     pub lyric_layout: [u8; 3],
     #[serde(default)]
+    pub desktop_lyrics: bool,
+    /// Top left corner of the desktop lyrics.
+    #[serde(default)]
+    pub desktop_lyrics_pos: Option<(i32, i32)>,
+    /// Clicks go through locked desktop lyrics.
+    #[serde(default)]
+    pub desktop_lyrics_locked: bool,
+    #[serde(default)]
     pub light_theme: bool,
     /// Keep `light_theme` in step with the Windows app colour setting.
     #[serde(default)]
@@ -141,6 +149,7 @@ mod tests {
         assert!(s.light_theme && !s.follow_system_theme);
         assert_eq!(s.style, "glass");
         assert_eq!((s.accent_preset, s.lyric_layout, s.shortcuts.len()), (0, [0; 3], 0));
+        assert_eq!((s.desktop_lyrics, s.desktop_lyrics_pos), (false, None));
         assert_eq!((s.window, s.mini_pos, s.lyrics_offsets.len()), (None, None, 0));
 
         let mut s = s;
@@ -200,6 +209,9 @@ impl Default for GpuiSettings {
             accent_preset: 0,
             shortcuts: Vec::new(),
             lyric_layout: [0; 3],
+            desktop_lyrics: false,
+            desktop_lyrics_pos: None,
+            desktop_lyrics_locked: false,
             light_theme: false,
             follow_system_theme: false,
             style: default_style(),

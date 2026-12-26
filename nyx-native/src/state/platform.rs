@@ -281,6 +281,22 @@ impl AppState {
         self.save_settings();
     }
 
+    pub fn toggle_desktop_lyrics(&mut self) {
+        self.settings.desktop_lyrics = !self.settings.desktop_lyrics;
+        self.save_settings();
+        if self.settings.desktop_lyrics && self.snap.now_playing.is_none() {
+            let now = Instant::now();
+            let text = "播放歌曲時就會顯示桌面歌詞".to_string();
+            self.toast = Some((text, false, now, now + Duration::from_secs(3)));
+        }
+    }
+
+    pub fn toggle_desktop_lyrics_lock(&mut self) {
+        self.settings.desktop_lyrics_locked = !self.settings.desktop_lyrics_locked;
+        self.desktop_lyrics_locked_at = Some(Instant::now());
+        self.save_settings();
+    }
+
     pub fn set_mini_mode(&mut self, on: bool) {
         self.mini_mode = on;
         self.focused_input = InputField::None;

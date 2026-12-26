@@ -1,5 +1,8 @@
 use super::*;
 
+/// Lines come into focus this much before they are sung.
+pub const LYRIC_LEAD_MS: i64 = 140;
+
 /// Redraw interval while a song plays and nothing but the progress and the glow moves.
 const TRANSPORT_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -248,7 +251,7 @@ impl AppState {
         if self.lyrics_lines.is_empty() {
             return None;
         }
-        let pos_ms = self.lyrics_pos_ms() + 140;
+        let pos_ms = self.lyrics_pos_ms() + LYRIC_LEAD_MS;
         let mut active = None;
         for (i, line) in self.lyrics_lines.iter().enumerate() {
             if let Some(st) = line.start {

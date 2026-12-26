@@ -349,6 +349,31 @@ pub(super) fn render_immersive_glass_chrome(
     frame.push_hit(r_lyr, UiAction::SetImmersiveTab(ImmersiveTab::Lyrics), true);
     frame.push_hit(r_que, UiAction::SetImmersiveTab(ImmersiveTab::Queue), true);
 
+    let caption_r = RectF::new(track_r.right() + 12.0, track_r.y, 108.0, 34.0);
+    if caption_r.right() < stage.right() - 122.0 {
+        let on = state.settings.desktop_lyrics;
+        let hov = caption_r.contains(state.mouse_x, state.mouse_y);
+        let back = if on {
+            pal.accent_soft
+        } else if hov {
+            pal.hover_wash
+        } else {
+            pal.input_bg
+        };
+        gpu.fill_squircle(caption_r, 17.0, back);
+        gpu.draw_text(
+            if on { "收起桌面歌詞" } else { "桌面歌詞" },
+            caption_r,
+            12.5,
+            600,
+            if on { pal.accent_ink } else { pal.text_secondary },
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+        );
+        frame.push_hit(caption_r, UiAction::ToggleDesktopLyrics, true);
+    }
+
     // Top-right Cinema Expand & Collapse Liquid Glass Circles
     let btn_close = RectF::new(stage.right() - 70.0, stage.y + 20.0, 34.0, 34.0);
     let btn_cin = RectF::new(btn_close.x - 42.0, stage.y + 20.0, 34.0, 34.0);
@@ -1736,7 +1761,7 @@ fn measure_karaoke_height(
 /// Smoothly glides a velvety S-curve light edge *inside* every letter & kanji stroke at 240Hz (`NO_SNAP`),
 /// preserving 100% native DirectWrite kerning, with smooth asymmetric float & CJK-attenuated frontier glow.
 #[allow(clippy::too_many_arguments)]
-fn draw_karaoke_line(
+pub(super) fn draw_karaoke_line(
     gpu: &mut GpuEngine,
     pal: Palette,
     words: &[TimedWord],

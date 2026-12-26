@@ -1651,6 +1651,18 @@ fn render_preferences(
     let mut toggles = vec![
         ("封面光暈背景", "在背景加上封面顏色的柔和光暈", state.settings.ambient_glow, UiAction::ToggleAmbientGlow),
         ("背景緩慢流動", "播放時光暈會慢慢飄動，暫停時靜止", state.settings.fluid_motion, UiAction::ToggleFluidMotion),
+        (
+            "桌面歌詞",
+            "在其他視窗上方顯示目前的歌詞，可以拖曳移動",
+            state.settings.desktop_lyrics,
+            UiAction::ToggleDesktopLyrics,
+        ),
+        (
+            "鎖定桌面歌詞",
+            "固定位置，滑鼠會直接點到後面的視窗",
+            state.settings.desktop_lyrics_locked,
+            UiAction::ToggleDesktopLyricsLock,
+        ),
         ("清晰歌詞", "播放時保留每一行的清晰度，只用亮度區分目前歌詞", state.settings.crisp_lyrics, UiAction::ToggleCrispLyrics),
         ("逐字歌詞動畫", "歌詞會隨歌聲逐字亮起", state.settings.karaoke_words, UiAction::ToggleKaraoke),
         ("歌詞中文翻譯", "在外語歌詞下方顯示繁體中文翻譯", state.settings.lyrics_translation, UiAction::ToggleLyricsTranslation),

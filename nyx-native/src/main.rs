@@ -8,6 +8,7 @@ pub(crate) use shared::{
 
 mod apple_login;
 mod desktop;
+mod floating;
 mod gpu;
 mod icons;
 mod lyrics_ext;
@@ -587,6 +588,23 @@ fn set_ime_enabled(hwnd: HWND, on: bool) {
 /// IME only while a text input is focused; otherwise Zhuyin eats Space/S/R as composition
 /// keys and shortcuts never fire. Runs after every batch of messages, because the focus can
 /// change without anything being resized or repainted by Windows.
+/// Starts over after the graphics device was removed or reset.
+fn rebuild_gpu(ctx: &mut WindowCtx) {
+    let mut cr = RECT::default();
+    unsafe {
+        let _ = GetClientRect(ctx.hwnd, &mut cr);
+    }
+    let w = (cr.right - cr.left).max(1) as u32;
+    let h = (cr.bottom - cr.top).max(1) as u32;
+    if let Ok(rebuilt) = GpuEngine::new(ctx.hwnd, w, h, ctx.dpr) {
+        ctx.gpu = rebuilt;
+        ctx.state.art_decode_requested.clear();
+        ctx.state.pending_gpu_art.clear();
+        ctx.state.reload_fonts_flag = true;
+        ctx.dirty = true;
+    }
+}
+
 fn sync_ime(ctx: &mut WindowCtx) {
     let disable = ctx.state.focused_input == InputField::None;
     if disable != ctx.ime_disabled {
@@ -1461,6 +1479,12 @@ unsafe extern "system" fn wnd_proc(
                     ctx.state.set_mini_mode(false);
                 }
                 let handled = match vk {
+                    v if ctrl && !alt && v == b'D' as u16 => {
+                        if !repeat {
+                            ctx.state.toggle_desktop_lyrics();
+                        }
+                        true
+                    }
                     v if ctrl && !alt && v == b'A' as u16 && ctx.state.queue_selection.is_some() => {
                         if !repeat {
                             ctx.state.select_upcoming();
@@ -2016,6 +2040,8 @@ fn main() {
     let mut fps_tracker = FpsTracker::new();
     let mut msg = MSG::default();
 
+    let mut floating = floating::FloatingLyrics::default();
+
     // 5. Native 240Hz DwmFlush VSync Event & Render Loop (0% idle CPU when paused)
     loop {
         unsafe {
@@ -2052,6 +2078,11 @@ fn main() {
 
         let poll_dirty = ctx.state.poll_updates() | ctx.state.step_sleep_timer();
         ctx.dirty |= ctx.state.check_selection();
+        ctx.dirty |= floating.sync(hwnd, &mut ctx.gpu, &mut ctx.state);
+        if ctx.gpu.is_lost() {
+            rebuild_gpu(&mut ctx);
+            floating.reset();
+        }
         if ctx.state.request_quit_for_update {
             ctx.state.request_quit_for_update = false;
             ctx.force_quit = true;
@@ -2087,18 +2118,8 @@ fn main() {
                 ctx.occluded_until = Some(Instant::now() + Duration::from_millis(250));
             }
             if device_lost {
-                let mut cr = RECT::default();
-                unsafe {
-                    let _ = GetClientRect(hwnd, &mut cr);
-                }
-                let rw = (cr.right - cr.left).max(1) as u32;
-                let rh = (cr.bottom - cr.top).max(1) as u32;
-                if let Ok(rebuilt) = GpuEngine::new(hwnd, rw, rh, ctx.dpr) {
-                    ctx.gpu = rebuilt;
-                    ctx.state.art_decode_requested.clear();
-                    ctx.state.pending_gpu_art.clear();
-                    ctx.dirty = true;
-                }
+                rebuild_gpu(&mut ctx);
+                floating.reset();
             }
             fps_tracker.record(current_mode_label(&ctx.state), ui_ms, d2d_ms, pres_ms, 0.0);
         } else {
@@ -2106,7 +2127,7 @@ fn main() {
             let idle = Duration::from_millis(if hidden_or_min { 200 } else { 50 });
             let now = Instant::now();
             let next_main = if hidden_or_min { Duration::MAX } else { ctx.state.next_frame_in(now) };
-            let wait = idle.min(next_main);
+            let wait = idle.min(next_main).min(floating.next_draw_in(&ctx.state, now));
             let wait_ms = wait.as_micros().div_ceil(1000) as u32;
             unsafe {
                 let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);

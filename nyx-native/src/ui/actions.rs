@@ -278,6 +278,8 @@ pub fn handle_action(
             state.settings.karaoke_words = !state.settings.karaoke_words;
             state.save_settings();
         }
+        UiAction::ToggleDesktopLyrics => state.toggle_desktop_lyrics(),
+        UiAction::ToggleDesktopLyricsLock => state.toggle_desktop_lyrics_lock(),
         UiAction::QueueSelectMode => state.toggle_selection(),
         UiAction::QueueSelect(i) => state.select_upcoming_row(i),
         UiAction::QueueAll => state.select_upcoming(),

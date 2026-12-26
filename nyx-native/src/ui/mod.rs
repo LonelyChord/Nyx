@@ -15,7 +15,7 @@ use crate::state::{
     format_ms, format_time, rgb_f32_to_u32, ActivePlatform, ActiveView, AppState, CollectionCard,
     DragTarget, FlightTarget, ImmersiveTab, InputField, LibrarySort, LibraryStatus,
     PageTransitionDir, PlaylistModalKind, SearchStatus, SleepTimer, SortOrder, TrackOrigin,
-    SettingsTab, UpdateStatus, QUEUE_PITCH, QUEUE_TOP, SLEEP_MINUTES, SONG_STRIPS,
+    SettingsTab, UpdateStatus, LYRIC_LEAD_MS, QUEUE_PITCH, QUEUE_TOP, SLEEP_MINUTES, SONG_STRIPS,
 };
 use crate::spotify_api;
 use crate::spotify_player::EmbeddedPlayerStatus;
@@ -34,6 +34,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 
 mod actions;
+pub mod caption;
 mod chrome;
 mod immersive;
 mod mini;
@@ -168,6 +169,8 @@ pub enum UiAction {
     ToggleFluidMotion,
     ToggleKaraoke,
     ToggleLyricsTranslation,
+    ToggleDesktopLyrics,
+    ToggleDesktopLyricsLock,
     QueueSelectMode,
     QueueSelect(usize),
     QueueAll,

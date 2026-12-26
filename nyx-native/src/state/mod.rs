@@ -36,6 +36,7 @@ mod playback_queue;
 mod polling;
 mod sleep;
 
+pub use animation::LYRIC_LEAD_MS;
 pub use sleep::{SleepTimer, SLEEP_MINUTES};
 pub use moon::SONG_STRIPS;
 pub use motion::{HoverFade, NavPill, SongFace, SongText};
@@ -563,6 +564,7 @@ pub struct AppState {
     pub lyrics_scroll_initialized: bool,
     /// Songs picked in the queue while several are selected.
     pub queue_selection: Option<selection::Selection>,
+    pub desktop_lyrics_locked_at: Option<Instant>,
     pub settings_section: SettingsTab,
     /// Shortcut in `personal::KEYS` that waits for its new key.
     pub record_key: Option<usize>,
@@ -878,6 +880,7 @@ impl AppState {
             lyrics_scroll_max: 0.0,
             lyrics_scroll_initialized: false,
             queue_selection: None,
+            desktop_lyrics_locked_at: None,
             settings_section: SettingsTab::Appearance,
             record_key: None,
             apple_flags: (false, false),
