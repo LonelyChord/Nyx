@@ -809,7 +809,7 @@ impl AppState {
             && now.duration_since(self.last_poll_at) >= Duration::from_millis(60)
         {
             self.last_poll_at = now;
-            let fresh = am_agent::get_snapshot();
+            let (mut fresh, reuse_queue) = am_agent::poll_snapshot(&self.snap);
             let prev_id = self
                 .snap
                 .now_playing
@@ -825,13 +825,13 @@ impl AppState {
             let est_pos = self.smooth_position_sec();
             let track_changed = prev_id != next_id;
             let state_changed = fresh.connected != self.snap.connected
+                || fresh.last_error != self.snap.last_error
                 || fresh.playing != self.snap.playing
                 || fresh.shuffle_mode != self.snap.shuffle_mode
                 || fresh.repeat_mode != self.snap.repeat_mode
                 || fresh.audio_format != self.snap.audio_format
                 || track_changed
-                || fresh.queue_rev != self.snap.queue_rev
-                || fresh.queue.len() != self.snap.queue.len();
+                || !reuse_queue;
             let dragging_seek = matches!(self.drag_target, DragTarget::DockSeek | DragTarget::CinemaSeek);
             let dragging_vol = matches!(self.drag_target, DragTarget::DockVol | DragTarget::CinemaVol);
             let in_seek_hold = self.seek_hold_until.is_some_and(|until| now < until);
@@ -845,6 +845,9 @@ impl AppState {
                 let keep_pos = self.snap.position_sec;
                 let keep_synced = self.snap_synced_at;
                 let agent_pos = fresh.position_sec;
+                if reuse_queue {
+                    fresh.queue = std::mem::take(&mut self.snap.queue);
+                }
                 self.snap = fresh;
                 if self
                     .shuffle_repeat_hold_until

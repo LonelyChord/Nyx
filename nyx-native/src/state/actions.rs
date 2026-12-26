@@ -154,6 +154,7 @@ impl AppState {
         let base = self.snap.queue.first().map_or(0, |q| q.queue_index);
         let current = self.snap.queue.iter().position(|q| q.is_current);
         let local = match edit.clone() {
+            batch @ QueueEdit::Batch { .. } => batch,
             QueueEdit::Remove { index, id } => QueueEdit::Remove {
                 index: index.saturating_sub(base),
                 id,

@@ -73,9 +73,37 @@ pub fn is_numeric_catalog_id(s: &str) -> bool {
 /// queue moved on in the meantime.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QueueEdit {
+    /// Removes the upcoming songs at `offsets` (ascending, 0 is the next song), or moves them to
+    /// the front. `expected` holds the ids of the upcoming songs that the user saw.
+    Batch { expected: Vec<String>, offsets: Vec<usize>, front: bool },
     Remove { index: usize, id: String },
     /// `to` is the song's index after the move.
     Move { from: usize, to: usize, id: String },
+}
+
+fn apply_batch(
+    queue: &mut Vec<AgentTrack>,
+    first_upcoming: usize,
+    expected: &[String],
+    offsets: &[usize],
+    front: bool,
+) -> Result<(), String> {
+    let upcoming = queue.get(first_upcoming..).unwrap_or_default();
+    let unchanged = upcoming.len() >= expected.len()
+        && upcoming.iter().zip(expected).all(|(t, id)| t.effective_id() == id);
+    let valid = !offsets.is_empty()
+        && offsets.windows(2).all(|p| p[0] < p[1])
+        && offsets.iter().all(|&i| i < expected.len());
+    if !unchanged || !valid {
+        return Err("待播清單已變動，請重新選取".into());
+    }
+    let mut picked: Vec<AgentTrack> =
+        offsets.iter().rev().map(|&i| queue.remove(first_upcoming + i)).collect();
+    if front {
+        picked.reverse();
+        queue.splice(first_upcoming..first_upcoming, picked);
+    }
+    Ok(())
 }
 
 /// Applies `edit` to the songs from `first_upcoming` on; earlier ones never change.
@@ -84,7 +112,11 @@ pub fn apply_queue_edit(
     first_upcoming: usize,
     edit: &QueueEdit,
 ) -> Result<(), String> {
+    if let QueueEdit::Batch { expected, offsets, front } = edit {
+        return apply_batch(queue, first_upcoming, expected, offsets, *front);
+    }
     let (index, id) = match edit {
+        QueueEdit::Batch { .. } => unreachable!(),
         QueueEdit::Remove { index, id } => (*index, id),
         QueueEdit::Move { from, id, .. } => (*from, id),
     };
@@ -227,6 +259,22 @@ impl SharedState {
     }
 
     fn to_snapshot(&self) -> NativePlaybackSnapshot {
+        self.snapshot_with_queue(true)
+    }
+
+    /// Whether the part of the queue in `prev` is still the one that would be shown.
+    fn can_reuse_queue(&self, prev: &NativePlaybackSnapshot) -> bool {
+        let start = self.queue_pos.saturating_sub(10);
+        let count = self.queue.len().saturating_sub(start).min(100);
+        let current =
+            (self.now_playing.is_some() && self.queue_pos < self.queue.len()).then_some(self.queue_pos);
+        prev.queue_rev == self.queue_rev
+            && prev.queue.len() == count
+            && prev.queue.first().map(|q| q.queue_index) == (count > 0).then_some(start)
+            && prev.queue.iter().find(|q| q.is_current).map(|q| q.queue_index) == current
+    }
+
+    fn snapshot_with_queue(&self, include_queue: bool) -> NativePlaybackSnapshot {
         let now = Instant::now();
         let effective_playing = if let Some(until) = self.optimistic_pause_until {
             if now < until {
@@ -239,12 +287,13 @@ impl SharedState {
         };
         // A window around the current song: whole libraries can be queued.
         let first_shown = self.queue_pos.saturating_sub(10);
+        let shown = if include_queue { 100 } else { 0 };
         let queue_items: Vec<QueueTrackItem> = self
             .queue
             .iter()
             .enumerate()
             .skip(first_shown)
-            .take(100)
+            .take(shown)
             .map(|(idx, t)| QueueTrackItem {
                 track: t.clone(),
                 queue_index: idx,
@@ -364,6 +413,21 @@ fn notify_ui_state_changed(force: bool) {
     let cb = STATE_CALLBACK.lock().ok().and_then(|g| g.clone());
     if let Some(f) = cb {
         f();
+    }
+}
+
+/// Whether the player is connected and whether it reported an error, without copying the queue.
+pub fn connection_flags() -> (bool, bool) {
+    SHARED.read().map(|s| (s.connected, s.last_error.is_some())).unwrap_or_default()
+}
+
+/// The current state, and whether its empty queue stands for the unchanged one in `prev`.
+pub fn poll_snapshot(prev: &NativePlaybackSnapshot) -> (NativePlaybackSnapshot, bool) {
+    if let Ok(s) = SHARED.read() {
+        let reuse = s.can_reuse_queue(prev);
+        (s.snapshot_with_queue(!reuse), reuse)
+    } else {
+        (SharedState::new().to_snapshot(), false)
     }
 }
 
@@ -1615,7 +1679,30 @@ mod win_com {
         PlistValue::Dict(item)
     }
 
+    /// Notices when the Apple Music agent ends. It holds a handle, because Windows may give the
+    /// same process id to another program. Without access only failing COM calls show the end.
+    struct AgentWatch(windows::Win32::Foundation::HANDLE);
+    impl AgentWatch {
+        fn open(pid: u32) -> Option<Self> {
+            use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+            unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok().map(Self) }
+        }
+        fn exited(&self) -> bool {
+            use windows::Win32::Foundation::WAIT_OBJECT_0;
+            use windows::Win32::System::Threading::WaitForSingleObject;
+            unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+        }
+    }
+    impl Drop for AgentWatch {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+
     struct AgentSession {
+        watch: Option<AgentWatch>,
         lib: *mut IAMPLibrary,
         my_pid: u32,
         agent_pid: Option<u32>,
@@ -1751,6 +1838,7 @@ mod win_com {
                 lib,
                 my_pid,
                 agent_pid: resolved_pid,
+                watch: resolved_pid.and_then(AgentWatch::open),
                 client_id,
                 pb_tok,
                 pbcb_tok,
@@ -2489,7 +2577,28 @@ mod win_com {
                 let _ = init_process_com_security();
                 let mut session: Option<AgentSession> = None;
 
-                while let Ok(cmd) = rx.recv() {
+                loop {
+                    let pending = if session.as_ref().is_some_and(|s| s.watch.is_some()) {
+                        match rx.recv_timeout(Duration::from_secs(2)) {
+                            Ok(cmd) => Some(cmd),
+                            Err(mpsc::RecvTimeoutError::Timeout) => None,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(cmd) => Some(cmd),
+                            Err(_) => break,
+                        }
+                    };
+                    if session.as_ref().and_then(|s| s.watch.as_ref()).is_some_and(AgentWatch::exited) {
+                        session = None;
+                        if let Ok(mut sh) = SHARED.write() {
+                            sh.agent_pid = None;
+                            sh.last_error = Some("Apple Music 播放服務已結束".into());
+                        }
+                        notify_ui_state_changed(true);
+                    }
+                    let Some(cmd) = pending else { continue };
                     match cmd {
                         WorkerCommand::Connect { reply } => {
                             let res = ensure_worker_session(&mut session).map(|_| ());
@@ -2775,6 +2884,55 @@ mod tests {
 
     fn ids(queue: &[AgentTrack]) -> Vec<&str> {
         queue.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    #[test]
+    fn queue_poll_skips_unchanged_tracks_and_refreshes_edits() {
+        let mut s = SharedState::new();
+        s.queue = songs(&["a"; 150]);
+        s.now_playing = Some(s.queue[0].clone());
+        let prev = s.to_snapshot();
+        assert_eq!(prev.queue.len(), 100);
+        assert!(s.can_reuse_queue(&prev));
+        assert!(s.snapshot_with_queue(false).queue.is_empty());
+        s.queue_rev += 1;
+        assert!(!s.can_reuse_queue(&prev));
+    }
+
+    #[test]
+    fn queue_poll_tracks_duplicate_positions_and_window() {
+        let mut s = SharedState::new();
+        s.queue = songs(&["a"; 150]);
+        s.now_playing = Some(s.queue[0].clone());
+        let prev = s.to_snapshot();
+        s.queue_pos = 1;
+        assert!(!s.can_reuse_queue(&prev));
+        let next = s.to_snapshot();
+        assert!(next.queue[1].is_current);
+        s.now_playing = None;
+        assert!(!s.can_reuse_queue(&next));
+        let stopped = s.to_snapshot();
+        s.queue_pos = 24;
+        assert!(!s.can_reuse_queue(&stopped));
+        assert_eq!(s.to_snapshot().queue[0].queue_index, 14);
+    }
+
+    #[test]
+    fn a_batch_keeps_played_songs_and_the_order_of_the_selection() {
+        let batch = |expected: &[&str], offsets: &[usize], front| QueueEdit::Batch {
+            expected: expected.iter().map(|id| id.to_string()).collect(),
+            offsets: offsets.to_vec(),
+            front,
+        };
+        let mut q = songs(&["0", "1", "2", "3", "2", "4"]);
+        let edit = batch(&["2", "3", "2", "4"], &[1, 3], true);
+        apply_queue_edit(&mut q, 2, &edit).unwrap();
+        assert_eq!(ids(&q), ["0", "1", "3", "4", "2", "2"]);
+        // The queue no longer looks like what was selected.
+        assert!(apply_queue_edit(&mut q, 2, &edit).is_err());
+        assert_eq!(ids(&q), ["0", "1", "3", "4", "2", "2"]);
+        apply_queue_edit(&mut q, 2, &batch(&["3", "4", "2", "2"], &[0, 2], false)).unwrap();
+        assert_eq!(ids(&q), ["0", "1", "4", "2"]);
     }
 
     #[test]
