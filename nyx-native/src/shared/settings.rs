@@ -74,6 +74,9 @@ pub struct GpuiSettings {
     pub english_font: String,
     #[serde(default = "default_anim_speed")]
     pub anim_speed: f32,
+    /// One of `pacing::RATES`.
+    #[serde(default = "default_frame_rate")]
+    pub frame_rate: u16,
     #[serde(default = "default_volume")]
     pub volume: f64,
     #[serde(default = "default_audio_quality")]
@@ -150,6 +153,7 @@ mod tests {
         assert_eq!(s.style, "glass");
         assert_eq!((s.accent_preset, s.lyric_layout, s.shortcuts.len()), (0, [0; 3], 0));
         assert_eq!((s.desktop_lyrics, s.desktop_lyrics_pos), (false, None));
+        assert_eq!(s.frame_rate, crate::pacing::DEFAULT_RATE);
         assert_eq!((s.window, s.mini_pos, s.lyrics_offsets.len()), (None, None, 0));
 
         let mut s = s;
@@ -185,6 +189,10 @@ fn default_spotify_audio_quality() -> String {
 
 fn default_anim_speed() -> f32 {
     1.0
+}
+
+fn default_frame_rate() -> u16 {
+    crate::pacing::DEFAULT_RATE
 }
 
 fn default_font_family() -> String {
@@ -229,6 +237,7 @@ impl Default for GpuiSettings {
             font_family: default_font_family(),
             english_font: default_english_font(),
             anim_speed: default_anim_speed(),
+            frame_rate: default_frame_rate(),
             volume: default_volume(),
             audio_quality: default_audio_quality(),
             spotify_audio_quality: default_spotify_audio_quality(),

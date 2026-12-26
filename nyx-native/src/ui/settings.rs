@@ -1,3 +1,4 @@
+use crate::pacing;
 use super::*;
 
 pub(super) fn render_settings_view(
@@ -1636,6 +1637,45 @@ fn render_lyric_choices(
     }
 }
 
+fn render_frame_rate(
+    gpu: &mut GpuEngine,
+    state: &AppState,
+    pal: Palette,
+    card: RectF,
+    y: f32,
+    frame: &mut UiFrame,
+) {
+    let (left, center) = (DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_CENTER);
+    let x = card.x + 18.0;
+    gpu.draw_text(
+        "畫面更新率",
+        RectF::new(x, y, 220.0, 22.0),
+        14.0,
+        600,
+        pal.text_primary,
+        false,
+        left,
+        false,
+    );
+    let hint = "越高越流暢，也越耗電。不會超過螢幕的更新率";
+    gpu.draw_text(hint, RectF::new(x, y + 22.0, 320.0, 18.0), 12.0, 400, pal.text_muted, false, left, false);
+    let mut right = card.right() - 18.0;
+    for rate in pacing::RATES.into_iter().rev() {
+        let (label, w) = match rate {
+            pacing::UNLIMITED => ("無限制".to_string(), 64.0),
+            rate => (rate.to_string(), 54.0),
+        };
+        let r = RectF::new(right - w, y + 4.0, w, 32.0);
+        let on = state.settings.frame_rate == rate;
+        gpu.fill_squircle(r, 9.0, if on { pal.accent_soft } else { pal.input_bg });
+        gpu.stroke_squircle(r, 9.0, if on { pal.accent_ink } else { pal.border_subtle }, 1.2);
+        let ink = if on { pal.text_primary } else { pal.text_secondary };
+        gpu.draw_text(&label, r, 12.0, 600, ink, false, center, false);
+        frame.push_hit(r, UiAction::SetFrameRate(rate), true);
+        right = r.x - 5.0;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_preferences(
     gpu: &mut GpuEngine,
@@ -1692,7 +1732,7 @@ fn render_preferences(
     let card_h = 36.0
         + (toggles.len() as f32) * 56.0
         + match section {
-            SettingsTab::Appearance => 348.0,
+            SettingsTab::Appearance => 406.0,
             SettingsTab::Lyrics => 196.0,
             _ => 0.0,
         };
@@ -1936,9 +1976,10 @@ fn render_preferences(
             sx -= 5.0;
         }
         ry += 58.0;
-
     }
     if section == SettingsTab::Appearance {
+        render_frame_rate(gpu, state, pal, card_r, ry, frame);
+        ry += 58.0;
         render_colors(gpu, state, pal, card_r, ry, frame);
         ry += 58.;
     }

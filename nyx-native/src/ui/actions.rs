@@ -339,6 +339,10 @@ pub fn handle_action(
             state.settings.anim_speed = spd;
             state.save_settings();
         }
+        UiAction::SetFrameRate(rate) => {
+            state.settings.frame_rate = rate;
+            state.save_settings();
+        }
         UiAction::SetAudioQuality(q) => state.set_audio_quality(q),
         UiAction::SetSpotifyAudioQuality(q) => state.set_spotify_audio_quality(q),
         UiAction::ToggleSettingsApple => {

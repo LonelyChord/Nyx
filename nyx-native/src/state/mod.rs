@@ -575,7 +575,6 @@ pub struct AppState {
     /// Measured heights of each line and its translation, for `lyric_measure_key`.
     pub lyric_heights: Vec<(f32, f32)>,
     pub lyric_measure_key: (u32, u32, bool),
-    pub last_transport_frame: Instant,
     pub manual_lyrics_scroll_until: Option<Instant>,
     /// 0 while the lyrics follow the song, 1 while they are read.
     pub lyrics_reading: f32,
@@ -887,7 +886,6 @@ impl AppState {
             lyric_geometry: Vec::new(),
             lyric_heights: Vec::new(),
             lyric_measure_key: (0, 0, false),
-            last_transport_frame: now,
             manual_lyrics_scroll_until: None,
             lyrics_reading: 1.0,
             hovered_lyric_idx: None,

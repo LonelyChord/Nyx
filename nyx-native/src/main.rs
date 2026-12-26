@@ -13,6 +13,7 @@ mod gpu;
 mod icons;
 mod lyrics_ext;
 mod moon;
+mod pacing;
 mod personal;
 mod physics;
 mod smtc;
@@ -2041,6 +2042,7 @@ fn main() {
     let mut msg = MSG::default();
 
     let mut floating = floating::FloatingLyrics::default();
+    let mut clock = pacing::FrameClock::default();
 
     // 5. Native 240Hz DwmFlush VSync Event & Render Loop (0% idle CPU when paused)
     loop {
@@ -2097,14 +2099,16 @@ fn main() {
             .is_some_and(|until| Instant::now() < until);
         let hidden_or_min = occluded
             || unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
-        let animating = if hidden_or_min {
-            false
-        } else {
-            ctx.state.step_animations()
-        };
+        ctx.dirty |= poll_dirty;
+        if !hidden_or_min {
+            ctx.dirty |= ctx.state.step_animations();
+        }
 
-        if !hidden_or_min && (ctx.dirty || poll_dirty || animating) {
+        let wants_frame = !hidden_or_min && ctx.dirty;
+        let now = Instant::now();
+        if wants_frame && clock.due_in(now).is_zero() {
             ctx.dirty = false;
+            clock.drawn(now, pacing::interval(ctx.state.settings.frame_rate));
             // Pace to the swap chain (max 1 queued frame) before rendering,
             // for dirty frames too — not just animations.
             ctx.gpu.wait_frame_latency();
@@ -2126,7 +2130,7 @@ fn main() {
             // Truly idle or playing in background tray: block in OS kernel -> 0% GPU & ~0% CPU!
             let idle = Duration::from_millis(if hidden_or_min { 200 } else { 50 });
             let now = Instant::now();
-            let next_main = if hidden_or_min { Duration::MAX } else { ctx.state.next_frame_in(now) };
+            let next_main = if wants_frame { clock.due_in(now) } else { Duration::MAX };
             let wait = idle.min(next_main).min(floating.next_draw_in(&ctx.state, now));
             let wait_ms = wait.as_micros().div_ceil(1000) as u32;
             unsafe {

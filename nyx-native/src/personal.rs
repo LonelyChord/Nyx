@@ -85,6 +85,9 @@ pub fn normalize(s: &mut GpuiSettings) {
     if s.accent_preset as usize > PRESETS.len() {
         s.accent_preset = 0;
     }
+    if !crate::pacing::RATES.contains(&s.frame_rate) {
+        s.frame_rate = crate::pacing::DEFAULT_RATE;
+    }
     for value in &mut s.lyric_layout {
         if *value > 2 {
             *value = 0;

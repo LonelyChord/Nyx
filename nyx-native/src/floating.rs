@@ -3,6 +3,7 @@
 
 use crate::desktop;
 use crate::gpu::{GpuEngine, Surface};
+use crate::pacing::{self, FrameClock};
 use crate::state::AppState;
 use crate::ui::caption::{self, Caption, CaptionButton};
 use std::cell::Cell;
@@ -13,8 +14,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// Redraw interval while something moves.
-const FRAME: Duration = Duration::from_millis(16);
+/// Shortest time between two frames. Unlike the main window, this one does not wait for the display.
+const MIN_FRAME: Duration = Duration::from_micros(4_166);
 
 /// What the pointer did, noted by the window procedure for the next `sync`.
 #[derive(Default)]
@@ -50,6 +51,7 @@ impl Drop for Panel {
 pub struct FloatingLyrics {
     panel: Option<Panel>,
     last_draw: Option<Instant>,
+    clock: FrameClock,
     failed: bool,
 }
 
@@ -209,8 +211,7 @@ impl FloatingLyrics {
             || (panel.hover > 0.0 && panel.hover < 1.0)
             || panel.shown.as_ref().is_some_and(|c| c.is_sung_at(state));
         if moving {
-            let since = self.last_draw.map_or(FRAME, |at| now.duration_since(at));
-            return FRAME.saturating_sub(since);
+            return self.clock.due_in(now);
         }
         caption::next_line_in(state)
     }
@@ -288,8 +289,7 @@ impl FloatingLyrics {
         } else {
             let hover_done = panel.hover == if pointer_over(panel.hwnd) { 1.0 } else { 0.0 };
             let moving = panel.changed_at.is_some() || caption.is_sung_at(state) || !hover_done;
-            let due = self.last_draw.is_none_or(|at| now.duration_since(at) >= FRAME);
-            if !moving || !due {
+            if !moving || !self.clock.due_in(now).is_zero() {
                 return Some(());
             }
         }
@@ -305,6 +305,7 @@ impl FloatingLyrics {
             panel.changed_at = None;
         }
         self.last_draw = Some(now);
+        self.clock.drawn(now, pacing::interval(state.settings.frame_rate).max(MIN_FRAME));
         gpu.draw_on(&panel.surface, |gpu| caption::draw(gpu, state, &caption, entered, panel.hover));
         panel.shown = Some(caption);
         if first {

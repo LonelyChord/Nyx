@@ -184,6 +184,7 @@ pub enum UiAction {
     SetFontFamily(String),
     SetEnglishFont(String),
     SetAnimSpeed(f32),
+    SetFrameRate(u16),
     SetAudioQuality(String),
     SetSpotifyAudioQuality(String),
     ToggleSettingsApple,

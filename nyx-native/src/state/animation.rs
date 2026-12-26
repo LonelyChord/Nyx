@@ -3,9 +3,6 @@ use super::*;
 /// Lines come into focus this much before they are sung.
 pub const LYRIC_LEAD_MS: i64 = 140;
 
-/// Redraw interval while a song plays and nothing but the progress and the glow moves.
-const TRANSPORT_INTERVAL: Duration = Duration::from_millis(16);
-
 /// Blur of a line by its distance from the current one. Nothing is blurred while reading.
 fn lyric_blur(distance: usize, reading: bool) -> f32 {
     if reading {
@@ -216,26 +213,6 @@ impl AppState {
     }
 
     /// Moving lyrics are drawn at the full rate of the display.
-    fn lyrics_in_view(&self) -> bool {
-        let panel_open = if self.cinema_mode {
-            !self.cinema_right_collapsed
-        } else {
-            self.imm_anim > 0.0 || self.cinema_anim > 0.0
-        };
-        !self.mini_mode
-            && panel_open
-            && self.immersive_tab == ImmersiveTab::Lyrics
-            && self.lyrics_lines.iter().any(|l| l.start.is_some())
-    }
-
-    /// Time until the progress of the current song has to be drawn again.
-    pub fn next_frame_in(&self, now: Instant) -> Duration {
-        if !self.snap.playing {
-            return Duration::MAX;
-        }
-        TRANSPORT_INTERVAL.saturating_sub(now.duration_since(self.last_transport_frame))
-    }
-
     /// Whether the lyrics are read rather than followed, so that all lines have to be legible.
     fn is_reading_lyrics(&self) -> bool {
         !self.snap.playing
@@ -266,7 +243,7 @@ impl AppState {
     }
 
     /// Advances all 240Hz springs, Continuity FLIP tracks, dynamic colors, and scroll physics.
-    /// Returns `true` if another VSync frame should be rendered immediately (0% idle CPU when false!).
+    /// Returns `true` if another frame is needed; `pacing` says when (0% idle CPU when false!).
     pub fn step_animations(&mut self) -> bool {
         let now = Instant::now();
         let raw_dt = now.duration_since(self.last_frame_at).as_secs_f32();
@@ -358,10 +335,7 @@ impl AppState {
             if speed > 0.01 && self.settings.fluid_motion && (self.settings.ambient_glow || self.is_moon()) {
                 self.fluid_phase = (self.fluid_phase + dt * 0.31) % (std::f32::consts::TAU * 8.0);
             }
-            if self.lyrics_in_view() || self.next_frame_in(now).is_zero() {
-                self.last_transport_frame = now;
-                active = true;
-            }
+            active = true;
         }
 
         let dt_scroll = if speed <= 0.01 {
