@@ -1400,7 +1400,10 @@ impl AppState {
         };
         let restart = matches!(
             self.soloist_status,
-            SoloistStatus::Ready | SoloistStatus::Starting | SoloistStatus::WaitingPair
+            SoloistStatus::Reconnecting(_)
+                | SoloistStatus::Ready
+                | SoloistStatus::Starting
+                | SoloistStatus::WaitingPair
         );
         if restart {
             self.stop_soloist();

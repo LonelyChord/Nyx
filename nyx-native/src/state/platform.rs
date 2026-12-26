@@ -635,6 +635,9 @@ impl AppState {
     }
 
     pub fn poll_spotify_playback_now(&self) {
+        if matches!(spotify_soloist::get_status(), SoloistStatus::Reconnecting(_)) {
+            return;
+        }
         if !spotify_api::is_authorized() {
             return;
         }

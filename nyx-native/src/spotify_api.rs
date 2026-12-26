@@ -1511,11 +1511,17 @@ pub async fn get_playback_state() -> Result<SpotifyPlaybackState, String> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let (playing, position_sec, duration_sec) = connect_clock(
+        now_playing.is_some(),
+        is_playing,
+        pos_ms / 1000.0,
+        dur_ms as f64 / 1000.0,
+    );
     Ok(SpotifyPlaybackState {
         active: now_playing.is_some(),
-        playing: is_playing,
-        position_sec: pos_ms as f64 / 1000.0,
-        duration_sec: dur_ms as f64 / 1000.0,
+        playing,
+        position_sec,
+        duration_sec,
         volume: live.volume.max(0.05),
         shuffle,
         repeat_mode: if rep_tr {
@@ -1529,6 +1535,15 @@ pub async fn get_playback_state() -> Result<SpotifyPlaybackState, String> {
         device: Some(spotify_player::self_device()),
         queue: Vec::new(),
     })
+}
+
+/// Spotify Connect can keep the clock of the last device after its song is gone.
+fn connect_clock(has_song: bool, playing: bool, position: f64, duration: f64) -> (bool, f64, f64) {
+    if has_song {
+        (playing, position, duration)
+    } else {
+        (false, 0.0, 0.0)
+    }
 }
 
 pub async fn get_devices() -> Result<Vec<SpotifyDevice>, String> {
@@ -1933,6 +1948,12 @@ pub async fn add_to_library(col_type: &str, id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_without_a_song_shows_no_progress() {
+        assert_eq!(connect_clock(false, true, 20.0, 205.0), (false, 0.0, 0.0));
+        assert_eq!(connect_clock(true, false, 20.0, 205.0), (false, 20.0, 205.0));
+    }
 
     #[test]
     fn playlist_add_changes_protobuf_roundtrip() {

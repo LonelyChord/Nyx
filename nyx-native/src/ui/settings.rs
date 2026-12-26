@@ -534,6 +534,8 @@ pub(super) fn render_settings_view(
     );
     let sp_summary = if sp_authed {
         let eng_tag = match &state.soloist_status {
+            SoloistStatus::Reconnecting(n) => format!("重新連線中 · {n}/5"),
+            SoloistStatus::Error(_) => "Soloist 連線失敗".into(),
             SoloistStatus::Ready => format!("Nyx Soloist · {sp_q_short}"),
             SoloistStatus::WaitingPair => "待配對 Nyx Soloist".to_string(),
             SoloistStatus::Downloading | SoloistStatus::Starting => "Soloist 啟動中…".to_string(),
@@ -772,6 +774,12 @@ pub(super) fn render_settings_view(
                 frame.push_hit(go_r, UiAction::StartSoloist, true);
             } else {
                 let (s_dot, s_title, s_sub, s_running) = match &state.soloist_status {
+                    SoloistStatus::Reconnecting(n) => (
+                        color_rgba(0xf59e0b, pal.alpha),
+                        format!("重新連線中 · {n}/5"),
+                        "先嘗試接回原本的播放引擎".to_string(),
+                        true,
+                    ),
                     SoloistStatus::Ready => (
                         color_rgba(SPOTIFY_GREEN, pal.alpha),
                         format!("「Nyx Soloist」已連線（{sp_q_short}）"),

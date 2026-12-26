@@ -937,13 +937,17 @@ pub(super) fn render_spotify_device_menu(
             );
             frame.push_hit(stop_r, UiAction::StopSoloist, true);
         }
-        SoloistStatus::WaitingPair | SoloistStatus::Downloading | SoloistStatus::Starting => {
+        SoloistStatus::Reconnecting(_)
+        | SoloistStatus::WaitingPair
+        | SoloistStatus::Downloading
+        | SoloistStatus::Starting => {
             gpu.fill_squircle(
                 RectF::new(f_inner.x + 8.0, f_inner.y + 15.0, 7.0, 7.0),
                 3.5,
                 color_rgba(0xf59e0b, 1.0),
             );
             let txt = match state.soloist_status {
+                SoloistStatus::Reconnecting(_) => "正在重新連線至 Soloist…",
                 SoloistStatus::WaitingPair => "請在 Spotify App 選「Nyx Soloist」",
                 SoloistStatus::Downloading => "正在下載 Soloist…",
                 _ => "正在啟動 Soloist…",

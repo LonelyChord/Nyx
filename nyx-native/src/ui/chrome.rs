@@ -69,6 +69,10 @@ pub(super) fn render_topbar(
                 format!("Nyx Soloist · {sp_q_short}")
             } else if soloist_pair {
                 "待配對 Nyx Soloist".to_string()
+            } else if let SoloistStatus::Reconnecting(n) = state.soloist_status {
+                format!("Soloist 重連中 · {n}/5")
+            } else if matches!(state.soloist_status, SoloistStatus::Error(_)) {
+                "Soloist 連線失敗".to_string()
             } else if soloist_busy {
                 "啟動 Soloist…".to_string()
             } else {

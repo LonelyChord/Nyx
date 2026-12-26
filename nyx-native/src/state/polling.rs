@@ -448,9 +448,22 @@ impl AppState {
                     }
                 }
                 UiMsg::SoloistStatus(st) => {
+                    // A later status may already be on its way.
+                    if st != spotify_soloist::get_status() || st == self.soloist_status {
+                        continue;
+                    }
                     let prev = std::mem::replace(&mut self.soloist_status, st.clone());
                     let now = Instant::now();
                     match st {
+                        SoloistStatus::Reconnecting(1) => {
+                            self.toast = Some((
+                                "Soloist 連線中斷，正在重新連線…".into(),
+                                false,
+                                now,
+                                now + Duration::from_secs(3),
+                            ));
+                        }
+                        SoloistStatus::Reconnecting(_) => {}
                         SoloistStatus::Downloading => {
                             self.toast = Some((
                                 "正在下載 Spotify Soloist…".to_string(),
@@ -462,7 +475,7 @@ impl AppState {
                         SoloistStatus::WaitingPair => {
                             if !matches!(prev, SoloistStatus::WaitingPair | SoloistStatus::Ready) {
                                 self.toast = Some((
-                                    "Soloist 已啟動！請在手機／網頁 Spotify 點選裝置「Nyx Soloist」完成一次性配對"
+                                    "請在相同區域網路的 Spotify App 選擇「Nyx Soloist」完成配對"
                                         .to_string(),
                                     false,
                                     now,

@@ -69,13 +69,6 @@ fn assign_child_to_job(child: &Child) {
     }
 }
 
-struct AbortOnDrop(JoinHandle<()>);
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 fn dpapi_protect(plain: &[u8]) -> Option<String> {
     if plain.is_empty() {
         return None;
@@ -162,6 +155,7 @@ pub enum SoloistStatus {
     Stopped,
     Downloading,
     Starting,
+    Reconnecting(u32),
     WaitingPair,
     Ready,
     Error(String),
@@ -631,6 +625,15 @@ pub fn write_audio_quality_prefs(quality: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Asks Soloist for its sign-in and playback state. False when it is not connected.
+pub fn probe() -> bool {
+    if send_ws_json(json!({ "type": "get_auth_state" })).is_err() {
+        return false;
+    }
+    request_state_sync();
+    true
+}
+
 /// Ask Soloist over local loopback WebSocket for a fresh WASAPI playback position snapshot.
 pub fn request_state_sync() {
     if is_ready() {
@@ -654,6 +657,11 @@ fn local_bin_dir() -> PathBuf {
     let dir = base.join("Nyx").join("soloist");
     let _ = fs::create_dir_all(&dir);
     dir
+}
+
+/// Port that Soloist wrote for its local WebSocket, once it is up.
+fn published_port(dir: &Path) -> Option<u16> {
+    fs::read_to_string(dir.join("ws.port")).ok()?.trim().parse().ok().filter(|port| *port > 0)
 }
 
 pub fn binary_path() -> PathBuf {
@@ -728,6 +736,7 @@ pub fn is_running() -> bool {
         get_status(),
         SoloistStatus::Downloading
             | SoloistStatus::Starting
+            | SoloistStatus::Reconnecting(_)
             | SoloistStatus::WaitingPair
             | SoloistStatus::Ready
     )
@@ -761,6 +770,9 @@ fn set_status(
 ) -> bool {
     let ok = if let Ok(mut g) = STATE.lock() {
         if g.gen == gen {
+            if g.status == st {
+                return true;
+            }
             g.status = st.clone();
             true
         } else {
@@ -880,6 +892,7 @@ where
         g.gen
     };
 
+    on_change(SoloistStatus::Starting);
     let init_vol = (initial_volume_0_1.clamp(0.0, 1.0) * 100.0).round() as u32;
     let handle = rt.spawn(async move {
         run_soloist_lifecycle(gen, key, init_vol, on_change, on_playback).await;
@@ -1004,6 +1017,93 @@ async fn ensure_binary(force_redownload: bool) -> Result<PathBuf, String> {
     Ok(exe)
 }
 
+fn auth_reply(event: &Value) -> Option<bool> {
+    if event.get("type")?.as_str()? != "auth_state" {
+        return None;
+    }
+    event.get("logged_in")?.as_bool()
+}
+
+fn retry_delay(attempt: u32) -> Option<Duration> {
+    [1, 2, 4, 8, 15].get(attempt.checked_sub(1)? as usize).copied().map(Duration::from_secs)
+}
+
+fn socket_stale(confirmed: bool, age: Duration, silent: Duration) -> bool {
+    let limit = Duration::from_secs(18);
+    (!confirmed && age >= limit) || silent >= limit
+}
+
+/// The clock also runs while the computer sleeps, so a long gap between two checks
+/// says nothing about Soloist. It gets the full time to answer again.
+fn was_asleep(since_last_check: Duration) -> bool {
+    since_last_check >= Duration::from_secs(10)
+}
+
+/// Serves one connection until it fails, closes or stops answering. A device that is not paired
+/// yet does answer, so it may wait for as long as it takes.
+async fn watch_socket<S>(
+    mut socket: tokio_tungstenite::WebSocketStream<S>,
+    mut rx: mpsc::UnboundedReceiver<String>,
+    mut receive: impl FnMut(&Value),
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut started = Instant::now();
+    let mut last_reply = started;
+    let mut last_tick = started;
+    let mut confirmed = false;
+    let mut signed_in = false;
+    let mut beat = 0u32;
+    loop {
+        let outgoing = tokio::select! {
+            _ = tick.tick() => {
+                let now = Instant::now();
+                if was_asleep(now.duration_since(last_tick)) {
+                    started = now;
+                    last_reply = now;
+                }
+                last_tick = now;
+                if socket_stale(confirmed, started.elapsed(), last_reply.elapsed()) { break; }
+                beat = beat.wrapping_add(1);
+                if !signed_in {
+                    WsMessage::Text(json!({"type":"get_auth_state"}).to_string().into())
+                } else if beat % 3 == 1 {
+                    // Auth changes may only be published once. The WebSocket itself
+                    // can prove liveness without another account state transition.
+                    WsMessage::Ping(Default::default())
+                } else if beat % 3 == 2 || LIVE_PLAYBACK.lock().is_ok_and(|st| st.snap.playing) {
+                    WsMessage::Text(json!({"type":"get_state"}).to_string().into())
+                } else { continue; }
+            }
+            msg = rx.recv() => match msg { Some(msg) => WsMessage::Text(msg.into()), None => break },
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                            last_reply = Instant::now();
+                            if let Some(ok) = auth_reply(&v) {
+                                confirmed = true;
+                                signed_in = ok;
+                            }
+                            if signed_in || auth_reply(&v).is_some() { receive(&v); }
+                        }
+                    }
+                    Some(Ok(WsMessage::Pong(_) | WsMessage::Ping(_))) => last_reply = Instant::now(),
+                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+                continue;
+            }
+        };
+        let write = socket.send(outgoing);
+        if !matches!(tokio::time::timeout(Duration::from_secs(4), write).await, Ok(Ok(()))) {
+            break;
+        }
+    }
+}
+
 async fn run_soloist_lifecycle(
     gen: u64,
     api_key: String,
@@ -1014,7 +1114,6 @@ async fn run_soloist_lifecycle(
     let mut force_redownload = !binary_path().is_file();
     let mut redownloaded_once = false;
     let mut consecutive_failures: u32 = 0;
-    const MAX_CONSECUTIVE_RETRIES: u32 = 5;
 
     loop {
         if force_redownload {
@@ -1043,9 +1142,8 @@ async fn run_soloist_lifecycle(
         let ddir = data_dir();
         let cdir = cache_dir();
         let _ = write_audio_quality_prefs(&get_preferred_quality());
-        let port_file = ddir.join("ws.port");
         let addr_file = ddir.join("ws.addr");
-        let _ = fs::remove_file(&port_file);
+        let _ = fs::remove_file(ddir.join("ws.port"));
         let _ = fs::remove_file(&addr_file);
         // A leftover soloist.exe from a previous run would hold the device
         // registration and fight the new instance for pairing.
@@ -1143,13 +1241,9 @@ async fn run_soloist_lifecycle(
         let mut exited_code: Option<(i32, String)> = None;
         for _ in 0..55 {
             tokio::time::sleep(Duration::from_millis(150)).await;
-            if let Ok(raw) = fs::read_to_string(&port_file) {
-                if let Ok(p) = raw.trim().parse::<u16>() {
-                    if p > 0 {
-                        ws_port = Some(p);
-                        break;
-                    }
-                }
+            if let Some(port) = published_port(&ddir) {
+                ws_port = Some(port);
+                break;
             }
             if let Ok(mut g) = STATE.lock() {
                 if g.gen != gen {
@@ -1190,7 +1284,7 @@ async fn run_soloist_lifecycle(
             return;
         }
 
-        let Some(port) = ws_port else {
+        let Some(mut port) = ws_port else {
             if let Ok(mut g) = STATE.lock() {
                 if g.gen == gen {
                     kill_child_locked(&mut g);
@@ -1210,137 +1304,89 @@ async fn run_soloist_lifecycle(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && is_loopback_addr(s))
             .unwrap_or_else(|| "127.0.0.1".to_string());
-        let ws_url = format!("ws://{raw_addr}:{port}");
 
-        match tokio_tungstenite::connect_async(&ws_url).await {
-            Ok((ws_stream, _)) => {
+
+        // Two short reconnects to the same owned process before a cold restart.
+        let mut warm_attempts = 0;
+        loop {
+            let ws_url = format!("ws://{raw_addr}:{port}");
+            let handshake =
+                tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::connect_async(&ws_url)).await;
+            if let Ok(Ok((socket, _))) = handshake {
                 let connected_at = Instant::now();
-                let (mut ws_write, mut ws_read) = ws_stream.split();
-                let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-
-                let stored_tx = if let Ok(mut g) = STATE.lock() {
-                    if g.gen == gen {
-                        g.ws_tx = Some(tx.clone());
-                        true
-                    } else {
-                        false
+                let (tx, rx) = mpsc::unbounded_channel::<String>();
+                {
+                    let Ok(mut g) = STATE.lock() else { return };
+                    if g.gen != gen {
+                        return;
                     }
-                } else {
-                    false
-                };
-                if !stored_tx {
-                    return;
+                    g.ws_tx = Some(tx);
                 }
-
-                let _ = tx.send(json!({ "type": "get_auth_state" }).to_string());
-                let _ = tx.send(json!({ "type": "get_state" }).to_string());
-                let _ = tx.send(
-                    json!({ "type": "command", "command": "get_queue", "limit": 25 }).to_string(),
-                );
-                let _ = set_status(gen, SoloistStatus::WaitingPair, &on_change);
-
-                let _writer_guard = AbortOnDrop(tokio::spawn(async move {
-                    while let Some(msg) = rx.recv().await {
-                        if ws_write.send(WsMessage::Text(msg.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                }));
-
-                let hb_tx = tx.clone();
-                let _hb_guard = AbortOnDrop(tokio::spawn(async move {
-                    let mut iv = tokio::time::interval(Duration::from_secs(2));
-                    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    iv.tick().await;
-                    loop {
-                        iv.tick().await;
-                        let is_playing = LIVE_PLAYBACK
-                            .lock()
-                            .map(|g| g.snap.playing)
-                            .unwrap_or(false);
-                        if is_playing {
-                            if hb_tx
-                                .send(json!({ "type": "get_state" }).to_string())
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                }));
-
-                while let Some(frame) = ws_read.next().await {
-                    let Ok(msg) = frame else {
-                        break;
-                    };
-                    if let WsMessage::Text(txt) = msg {
-                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                            handle_ws_event(gen, &v, &on_change, &on_playback);
-                        }
-                    } else if matches!(msg, WsMessage::Close(_)) {
-                        break;
-                    }
-                }
-
-                drop(_hb_guard);
-                drop(_writer_guard);
-
-                let still_active = if let Ok(mut g) = STATE.lock() {
-                    if g.gen == gen {
-                        kill_child_locked(&mut g);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if !still_active {
-                    return;
-                }
-                clear_live_playback(&on_playback);
-
-                if connected_at.elapsed() >= Duration::from_secs(30) {
+                watch_socket(socket, rx, |v| handle_ws_event(gen, v, &on_change, &on_playback)).await;
+                if connected_at.elapsed() >= Duration::from_secs(60) {
                     consecutive_failures = 0;
+                    warm_attempts = 0;
                 }
-                consecutive_failures += 1;
-                if consecutive_failures > MAX_CONSECUTIVE_RETRIES {
-                    set_status(
-                        gen,
-                        SoloistStatus::Error("Soloist 連線多次中斷，已停止自動重連".to_string()),
-                        &on_change,
-                    );
-                    return;
-                }
-                let backoff_secs = (1u64 << (consecutive_failures - 1).min(4)).min(15);
-                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
             }
-            Err(e) => {
-                let still_active = if let Ok(mut g) = STATE.lock() {
-                    if g.gen == gen {
-                        kill_child_locked(&mut g);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if !still_active {
+            consecutive_failures += 1;
+            let delay = retry_delay(consecutive_failures);
+            let warm = {
+                let Ok(mut g) = STATE.lock() else { return };
+                if g.gen != gen {
                     return;
+                }
+                g.ws_tx = None;
+                g.logged_in = false;
+                let alive = g.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+                let warm = alive && warm_attempts < 2 && delay.is_some();
+                if !warm {
+                    kill_child_locked(&mut g);
+                }
+                warm
+            };
+            let Some(delay) = delay else {
+                set_status(
+                    gen,
+                    SoloistStatus::Error("Soloist 無回應，請在「連線」分頁重試".into()),
+                    &on_change,
+                );
+                clear_live_playback(&on_playback);
+                return;
+            };
+            if !set_status(gen, SoloistStatus::Reconnecting(consecutive_failures), &on_change) {
+                return;
+            }
+            if warm {
+                warm_attempts += 1;
+                let paused = LIVE_PLAYBACK.lock().ok().map(|mut st| {
+                    let pos = st.current_pos_sec();
+                    st.seek_hold_until = None;
+                    st.snap.playing = false;
+                    st.snap.active = false;
+                    st.set_anchor(pos * 1000.0, None, 0.0);
+                    st.snapshot()
+                });
+                if let Some(snap) = paused {
+                    on_playback(snap);
+                }
+            } else {
+                clear_live_playback(&on_playback);
+            }
+            tokio::time::sleep(delay).await;
+            if !warm {
+                break;
+            }
+            if let Some(fresh) = published_port(&ddir) {
+                port = fresh;
+            } else {
+                if let Ok(mut g) = STATE.lock() {
+                    if g.gen != gen {
+                        return;
+                    }
+                    kill_child_locked(&mut g);
                 }
                 clear_live_playback(&on_playback);
-                consecutive_failures += 1;
-                if consecutive_failures > MAX_CONSECUTIVE_RETRIES {
-                    set_status(
-                        gen,
-                        SoloistStatus::Error(format!("連線至 Soloist WebSocket 失敗：{e}")),
-                        &on_change,
-                    );
-                    return;
-                }
-                let backoff_secs = (1u64 << (consecutive_failures - 1).min(4)).min(15);
-                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                break;
             }
         }
     }
@@ -1528,61 +1574,32 @@ fn handle_ws_event(
     on_change: &Arc<dyn Fn(SoloistStatus) + Send + Sync>,
     on_playback: &Arc<dyn Fn(SpotifyPlaybackState) + Send + Sync>,
 ) {
+    if !STATE.lock().is_ok_and(|g| g.gen == gen) {
+        return;
+    }
     let ev_type = v.get("type").and_then(Value::as_str).unwrap_or("");
     match ev_type {
         "auth_state" => {
-            let logged_in = v.get("logged_in").and_then(Value::as_bool).unwrap_or(false);
-            if let Ok(mut g) = STATE.lock() {
-                if g.gen == gen {
-                    g.logged_in = logged_in;
+            let Some(logged_in) = auth_reply(v) else { return };
+            let previous = {
+                let Ok(mut g) = STATE.lock() else { return };
+                if g.gen != gen {
+                    return;
                 }
-            }
-            let next = if logged_in {
-                SoloistStatus::Ready
-            } else {
-                SoloistStatus::WaitingPair
+                std::mem::replace(&mut g.logged_in, logged_in)
             };
-            set_status(gen, next, on_change);
-            if logged_in {
+            let next = if logged_in { SoloistStatus::Ready } else { SoloistStatus::WaitingPair };
+            if !set_status(gen, next, on_change) {
+                return;
+            }
+            if logged_in && !previous {
                 let _ = send_ws_json(json!({ "type": "get_state" }));
                 let _ = send_ws_json(json!({ "type": "command", "command": "get_queue", "limit": 25 }));
+            } else if !logged_in && (previous || get_live_playback().now_playing.is_some()) {
+                clear_live_playback(on_playback);
             }
         }
         "playback_state" => {
-            let has_item = v.get("item").is_some_and(|i| i.is_object());
-            let status_str = v.get("status").and_then(Value::as_str).unwrap_or("idle");
-            // Do not declare Ready on playback_state alone: before pairing,
-            // Soloist can still emit state while auth_state.logged_in is
-            // false. Require confirmed login, or explicit device info in
-            // the payload identifying this device as active.
-            let auth_confirmed = STATE
-                .lock()
-                .map(|g| g.gen == gen && g.logged_in)
-                .unwrap_or(false);
-            let non_empty_str = |val: Option<&Value>| {
-                val.and_then(Value::as_str)
-                    .map(|t| !t.trim().is_empty())
-                    .unwrap_or(false)
-            };
-            let has_device_info = non_empty_str(v.get("device_id"))
-                || non_empty_str(v.get("active_device_id"))
-                || non_empty_str(v.pointer("/device/id"))
-                || non_empty_str(v.pointer("/device/name"))
-                || non_empty_str(v.pointer("/active_device/id"))
-                || v.get("is_active").and_then(Value::as_bool) == Some(true)
-                || v.pointer("/device/is_active").and_then(Value::as_bool) == Some(true);
-            if (has_item || !status_str.eq_ignore_ascii_case("idle"))
-                && (auth_confirmed || has_device_info)
-            {
-                if has_device_info && !auth_confirmed {
-                    if let Ok(mut g) = STATE.lock() {
-                        if g.gen == gen {
-                            g.logged_in = true;
-                        }
-                    }
-                }
-                set_status(gen, SoloistStatus::Ready, on_change);
-            }
             let (snap_opt, need_queue) = {
                 let Ok(mut st) = LIVE_PLAYBACK.lock() else {
                     return;
@@ -2316,6 +2333,72 @@ pub fn clear_user_session() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn paired_socket_does_not_need_repeated_login_events() {
+        let age = Duration::from_secs(300);
+        let recent = Duration::from_secs(5);
+        assert!(!socket_stale(true, age, recent));
+        assert!(socket_stale(false, age, recent));
+        assert!(socket_stale(true, age, Duration::from_secs(18)));
+    }
+
+    #[test]
+    fn sleep_is_told_apart_from_a_late_check() {
+        assert!(!was_asleep(Duration::from_secs(2)));
+        assert!(!was_asleep(Duration::from_secs(6)));
+        assert!(was_asleep(Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn bounded_retry_schedule() {
+        assert_eq!((1..=5).map(|i| retry_delay(i).unwrap().as_secs()).collect::<Vec<_>>(), [1, 2, 4, 8, 15]);
+        assert_eq!(retry_delay(6), None);
+        assert_eq!(retry_delay(0), None);
+    }
+
+    #[test]
+    fn device_presence_is_not_login() {
+        assert_eq!(
+            auth_reply(&json!({"type":"playback_state","device":{"name":"Nyx Soloist"},"is_active":true})),
+            None
+        );
+        assert_eq!(auth_reply(&json!({"type":"auth_state","logged_in":"true"})), None);
+        assert_eq!(auth_reply(&json!({"type":"auth_state","logged_in":false})), Some(false));
+    }
+
+    #[tokio::test]
+    async fn socket_only_forwards_playback_between_login_and_logout() {
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+        let (a, b) = tokio::io::duplex(8192);
+        let client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut observed = Vec::new();
+        let watch = watch_socket(client, rx, |v| observed.push(v["seq"].as_u64().unwrap()));
+        let peer = async {
+            let request = server.next().await.unwrap().unwrap().into_text().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&request).unwrap()["type"], "get_auth_state");
+            for event in [
+                json!({"seq":1,"type":"playback_state","device_id":"foreign"}),
+                json!({"seq":2,"type":"auth_state","logged_in":false}),
+                json!({"seq":3,"type":"playback_state","status":"playing"}),
+                json!({"seq":4,"type":"auth_state","logged_in":true}),
+                json!({"seq":5,"type":"playback_state","status":"playing"}),
+                json!({"seq":6,"type":"auth_state","logged_in":false}),
+                json!({"seq":7,"type":"playback_state","status":"playing"}),
+            ] {
+                server.send(WsMessage::Text(event.to_string().into())).await.unwrap();
+            }
+            server.close(None).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(watch, peer);
+        })
+        .await
+        .unwrap();
+        assert_eq!(observed, [2, 4, 5, 6]);
+    }
+
     fn song(id: &str) -> AgentTrack {
         AgentTrack {
             id: id.to_string(),
@@ -2424,6 +2507,20 @@ mod tests {
         a.set_anchor(0.0, Some(now_ms - 45_000.0), 1.0);
         let pos = a.current_pos_sec();
         assert!((pos - 45.0).abs() < 1.0, "expected ~45.0s, got {pos}");
+    }
+
+    #[test]
+    fn port_is_read_only_once_it_is_valid() {
+        let dir = std::env::temp_dir().join(format!("nyx-port-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let port = dir.join("ws.port");
+        let _ = fs::remove_file(&port);
+        assert_eq!(published_port(&dir), None);
+        for (text, expected) in [("", None), ("0", None), ("x", None), ("43718\n", Some(43718))] {
+            fs::write(&port, text).unwrap();
+            assert_eq!(published_port(&dir), expected);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
