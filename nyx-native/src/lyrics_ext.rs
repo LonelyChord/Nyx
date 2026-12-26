@@ -1,6 +1,6 @@
 // Multi-Source Syllable Lyrics + Traditional Chinese (zh-TW) Human Translation Engine with Local Disk Cache.
 // Waterfall:
-//   1. Local disk cache (%LOCALAPPDATA%\Nyx\lyrics_cache\v9_*.json) -> 0ms instant hit
+//   1. Local disk cache (%LOCALAPPDATA%\Nyx\lyrics_cache\v10_*.json) -> 0ms instant hit
 //   2. Apple Music official syllable-lyrics / lyrics (with extend=ttmlLocalizations&l=zh-Hant;
 //      Spotify tracks cross-match to Apple Music ID via iTunes Search)
 //   3. AMLL TTML DataBase (am-lyrics/<apple_id>.ttml, spotify-lyrics/<sp_id>.ttml, ncm-lyrics/<ncm_id>.ttml)
@@ -166,7 +166,7 @@ fn sanitize_cache_key(
     let dur_s = duration_ms / 1000;
     let cid = catalog_id.trim();
     if !cid.is_empty() && cid.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') {
-        return format!("v9_{ltag}_{ttag}_{tp}_{cid}_d{dur_s}");
+        return format!("v10_{ltag}_{ttag}_{tp}_{cid}_d{dur_s}");
     }
     // Length-prefixed fields so ("a|b", "c") and ("a", "b|c") cannot collide.
     let mut h: u64 = 0xcbf29ce484222325;
@@ -179,7 +179,7 @@ fn sanitize_cache_key(
     mix(title.as_bytes());
     mix(artist.as_bytes());
     mix(&dur_s.to_le_bytes());
-    format!("v9_{ltag}_{ttag}_{tp}_h{h:016x}_d{dur_s}")
+    format!("v10_{ltag}_{ttag}_{tp}_h{h:016x}_d{dur_s}")
 }
 
 /// 0.01ms 100% offline Simplified Chinese -> Traditional Chinese conversion via Windows LCMapStringEx.
@@ -295,8 +295,8 @@ fn prune_lyrics_cache_once() {
             }
             let name = ent.file_name();
             let s = name.to_string_lossy();
-            // Remove legacy v1..v8 cache files (v9 drops machine translations and upgrades cross-matching)
-            if s.ends_with(".json") && !s.starts_with("v9_") {
+            // Remove older cache files (v10 gives every lyric line its own part of a translation)
+            if s.ends_with(".json") && !s.starts_with("v10_") {
                 let _ = fs::remove_file(&p);
                 continue;
             }
@@ -306,7 +306,7 @@ fn prune_lyrics_cache_once() {
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
             current_files.push((mtime, p));
         }
-        // Cap v9 cache at 600 files (evict oldest 20%)
+        // Cap the cache at 600 files (evict oldest 20%)
         if current_files.len() > 600 {
             current_files.sort_by_key(|(t, _)| *t);
             let remove_n = current_files.len() - 480;
@@ -458,9 +458,173 @@ fn pair_orig_and_tr(orig_lines: &[LyricLine], tr_pairs: &[(i64, String)]) -> Vec
     out
 }
 
+/// Where `line` sits in `src` (both normalised) at or after `from`, tolerating small spelling
+/// differences between lyric sources such as kanji against kana.
+fn find_span(src: &[char], line: &[char], from: usize) -> Option<(usize, usize)> {
+    let n = line.len();
+    let rest = src.get(from..)?;
+    if n == 0 || rest.is_empty() {
+        return None;
+    }
+    if let Some(p) = rest.windows(n).position(|w| w == line) {
+        return Some((from + p, from + p + n));
+    }
+    if n < 4 || rest.len() * 10 < n * 7 {
+        return None;
+    }
+    let len = n.min(rest.len());
+    let mut best = (0usize, 0usize);
+    for p in 0..=rest.len() - len {
+        let mut row = vec![0usize; n + 1];
+        for &c in &rest[p..p + len] {
+            let mut diag = 0;
+            for (j, &lc) in line.iter().enumerate() {
+                let up = row[j + 1];
+                row[j + 1] = if c == lc { diag + 1 } else { up.max(row[j]) };
+                diag = up;
+            }
+        }
+        if row[n] > best.0 {
+            best = (row[n], p);
+        }
+    }
+    (best.0 * 100 >= n * 65).then_some((from + best.1, from + best.1 + len))
+}
+
+/// Lyric lines that one source line spans, with the place of each in the source text. Some
+/// sources write as one line what Apple splits into two or three.
+fn lines_within_entry(
+    target: &[LyricLine],
+    taken: &[bool],
+    first: usize,
+    entry: &TransEntry,
+    from_ms: i64,
+    until_ms: i64,
+) -> Vec<(usize, usize)> {
+    let src: Vec<char> = norm_match_str(&entry.orig).chars().collect();
+    let chars = |i: usize| norm_match_str(&target[i].text).chars().collect::<Vec<char>>();
+    let free = |i: usize| {
+        !taken[i]
+            && target[i].translation.is_empty()
+            && target[i].start.is_some_and(|s| s >= from_ms && s < until_ms)
+    };
+    let Some((mut start, mut end)) = find_span(&src, &chars(first), 0) else {
+        return Vec::new();
+    };
+    let mut lines = vec![(first, start)];
+    let mut i = first;
+    while i > 0 && free(i - 1) {
+        let Some(span) = find_span(&src[..start], &chars(i - 1), 0) else { break };
+        i -= 1;
+        start = span.0;
+        lines.insert(0, (i, start));
+    }
+    let mut i = first + 1;
+    while i < target.len() && free(i) {
+        let Some(span) = find_span(&src, &chars(i), end) else { break };
+        lines.push((i, span.0));
+        end = span.1;
+        i += 1;
+    }
+    lines
+}
+
+fn is_phrase_break(c: char) -> bool {
+    c.is_whitespace() || "，、。！？；,;!?／/…".contains(c)
+}
+
+/// Cuts a translation at its own phrase breaks so that each part belongs to one of the lyric
+/// lines starting at `starts` (positions in the normalised original). Returns `None` when no
+/// break is near enough to the place where the original is split.
+fn split_translation(orig: &str, tr: &str, starts: &[usize]) -> Option<Vec<String>> {
+    let count = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).count();
+    let mut orig_breaks = Vec::new();
+    let mut at = 0usize;
+    for part in orig.split(is_phrase_break) {
+        let n = norm_match_str(part).chars().count();
+        if n > 0 {
+            at += n;
+            orig_breaks.push(at);
+        }
+    }
+    let orig_total = at;
+    // Byte offset and share of the text before every break of the translation.
+    let total = count(tr);
+    let mut cuts: Vec<(usize, f32)> = Vec::new();
+    let mut prev: Option<char> = None;
+    let mut before_break: Option<char> = None;
+    for (i, c) in tr.char_indices() {
+        if !is_phrase_break(c) {
+            if let Some(left) = before_break.take() {
+                let within_latin = left.is_ascii_alphanumeric()
+                    && c.is_ascii_alphanumeric()
+                    && prev.is_some_and(char::is_whitespace);
+                let done = count(&tr[..i]);
+                if !within_latin && done > 0 && done < total && c.is_alphanumeric() | "「『“‘(（《".contains(c) {
+                    cuts.push((i, done as f32 / total as f32));
+                }
+            }
+        } else if let Some(p) = prev.filter(|p| !is_phrase_break(*p)) {
+            before_break = Some(p);
+        }
+        prev = Some(c);
+    }
+    if orig_total == 0 || starts.len() < 2 || cuts.len() + 1 < starts.len() {
+        return None;
+    }
+
+    let mut parts = Vec::with_capacity(starts.len());
+    let (mut next_cut, mut from) = (0usize, 0usize);
+    for (k, &start) in starts.iter().enumerate().skip(1) {
+        let share = start as f32 / orig_total as f32;
+        let phrase = orig_breaks.iter().position(|&b| b == start).map(|i| i + 1);
+        let still_needed = starts.len() - 1 - k;
+        let (best, cost) = (next_cut..cuts.len() - still_needed)
+            .map(|c| {
+                // The same number of phrases before or after the cut is a strong hint.
+                let hint = match phrase {
+                    Some(p) if p == c + 1 => 0.12,
+                    Some(p) if orig_breaks.len() - p == cuts.len() - c => 0.06,
+                    _ => 0.0,
+                };
+                (c, (cuts[c].1 - share).abs() - hint)
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        if cost > 0.2 {
+            return None;
+        }
+        parts.push(&tr[from..cuts[best].0]);
+        from = cuts[best].0;
+        next_cut = best + 1;
+    }
+    parts.push(&tr[from..]);
+    Some(parts.into_iter().map(|p| trim_joints(p).to_string()).collect())
+}
+
+/// Drops the separators left at the ends of a piece of a translation.
+fn trim_joints(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || "，、,/／".contains(c))
+}
+
+/// Chinese often turns the order of two Japanese phrases around. The characters both languages
+/// share show it: neither part has any in common with its own line, but does with the other.
+fn parts_are_swapped(lines: [&str; 2], parts: &[String]) -> bool {
+    let kanji = |s: &str| -> std::collections::HashSet<char> {
+        to_traditional_chinese_offline(s)
+            .chars()
+            .filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
+            .collect()
+    };
+    let [a, b] = lines.map(kanji);
+    let (x, y) = (kanji(&parts[0]), kanji(&parts[1]));
+    let shared = |l: &std::collections::HashSet<char>, r: &std::collections::HashSet<char>| {
+        l.intersection(r).count()
+    };
+    shared(&a, &x) + shared(&b, &y) == 0 && shared(&a, &y) + shared(&b, &x) > 0
+}
+
 /// Order-preserving, strict 1-to-1, original-text-verified timestamp alignment with global median
-/// offset compensation AND automatic split-line joining (when Apple Music combines lines that a
-/// third-party source split into multiple short lines).
+/// offset compensation. Lines that one side splits and the other combines are joined or cut to fit.
 fn merge_translations_verified(target: &mut [LyricLine], entries: &[TransEntry]) {
     if target.is_empty() || entries.is_empty() {
         return;
@@ -527,6 +691,25 @@ fn merge_translations_verified(target: &mut [LyricLine], entries: &[TransEntry])
         }
     }
     cands.sort_by_key(|&(diff, li, ti)| (diff, li, ti));
+    // Sources can disagree on when a line starts by a few seconds. Accept that only for the
+    // very same text, and only after the closer pairs are settled.
+    let mut far: Vec<(i64, usize, usize)> = Vec::new();
+    for (li, line) in target.iter().enumerate() {
+        let Some(t_ms) = line.start.filter(|_| line.translation.is_empty()) else { continue };
+        let t_norm = norm_match_str(&line.text);
+        for (ti, e) in clean.iter().enumerate() {
+            let diff = ((e.ms - median_offset) - t_ms).abs();
+            if (1401..=4000).contains(&diff)
+                && !t_norm.is_empty()
+                && e.tr.trim() != line.text.trim()
+                && norm_match_str(&e.orig) == t_norm
+            {
+                far.push((diff, li, ti));
+            }
+        }
+    }
+    far.sort_unstable();
+    cands.extend(far);
 
     // 3. Strict 1-to-1 + monotonic primary assignment
     let mut used_line = vec![false; target.len()];
@@ -575,6 +758,10 @@ fn merge_translations_verified(target: &mut [LyricLine], entries: &[TransEntry])
             .min()
             .unwrap_or(clean.len());
 
+        let t_chars: Vec<char> = t_norm.chars().collect();
+        let first_len = norm_match_str(&clean[primary_ti].orig).chars().count();
+        let mut covered = first_len;
+
         for ti in (primary_ti + 1)..next_claimed_ti {
             if used_tr[ti] {
                 continue;
@@ -584,14 +771,50 @@ fn merge_translations_verified(target: &mut [LyricLine], entries: &[TransEntry])
             if adj_ms < t_start - 200 || adj_ms >= next_start - 150 {
                 continue;
             }
-            let s_norm = norm_match_str(&e.orig);
-            if !s_norm.is_empty()
-                && t_norm.len() >= s_norm.len() * 2
-                && t_norm.contains(&s_norm)
-            {
+            let s_chars: Vec<char> = norm_match_str(&e.orig).chars().collect();
+            if let Some((_, end)) = find_span(&t_chars, &s_chars, covered) {
+                covered = end;
                 used_tr[ti] = true;
                 line_to_trs[li].push(ti);
             }
+        }
+    }
+
+    // 5. The reverse: one source line covers several of ours, which would leave the later ones
+    //    without a translation. Give every line its own part.
+    assigned.sort_unstable();
+    for &(li, ti) in &assigned {
+        if line_to_trs[li].len() != 1 {
+            continue;
+        }
+        let e = clean[ti];
+        let from_ms = e.ms - median_offset - 1400;
+        let until_ms = clean
+            .get(ti + 1)
+            .map_or(i64::MAX, |n| n.ms - median_offset + 1400)
+            .min(e.ms - median_offset + 20_000);
+        let covered = lines_within_entry(target, &used_line, li, e, from_ms, until_ms);
+        if covered.len() < 2 {
+            continue;
+        }
+        let starts: Vec<usize> = covered.iter().map(|c| c.1).collect();
+        line_to_trs[li].clear();
+        for &(line, _) in &covered {
+            used_line[line] = true;
+        }
+        match split_translation(&e.orig, &e.tr, &starts) {
+            Some(mut parts) => {
+                if let [(a, _), (b, _)] = covered[..] {
+                    if parts_are_swapped([&target[a].text, &target[b].text], &parts) {
+                        parts.swap(0, 1);
+                    }
+                }
+                for (&(line, _), part) in covered.iter().zip(parts) {
+                    target[line].translation = part;
+                }
+            }
+            // It cannot be cut cleanly: show it whole from the first line on.
+            None => target[covered[0].0].translation = e.tr.trim().to_string(),
         }
     }
 
@@ -600,7 +823,13 @@ fn merge_translations_verified(target: &mut [LyricLine], entries: &[TransEntry])
             continue;
         }
         let joined: Vec<&str> = tr_idxs.into_iter().map(|ti| clean[ti].tr.trim()).collect();
-        target[li].translation = joined.join("，");
+        target[li].translation = if let [only] = joined[..] {
+            only.to_string()
+        } else {
+            let parts: Vec<&str> =
+                joined.into_iter().map(trim_joints).filter(|s| !s.is_empty()).collect();
+            parts.join("，")
+        };
     }
 }
 
@@ -2014,6 +2243,64 @@ mod tests {
         assert_eq!(lines[1].translation, "如果我，如果我，如果我，如果我");
         // Must NOT attach "What if I" -> "如果我" to "Bury me, bury me" (leaves clean for gap-fill!)
         assert_eq!(lines[2].translation, "");
+    }
+
+    fn merged(lines: &[(i64, &str)], entries: &[(i64, &str, &str)]) -> Vec<String> {
+        let mut target: Vec<LyricLine> = lines.iter().map(|&(ms, t)| mk_line(ms, t)).collect();
+        let entries: Vec<TransEntry> = entries
+            .iter()
+            .map(|&(ms, orig, tr)| TransEntry { ms, orig: orig.into(), tr: tr.into() })
+            .collect();
+        merge_translations_verified(&mut target, &entries);
+        target.into_iter().map(|l| l.translation).collect()
+    }
+
+    #[test]
+    fn combined_translation_is_cut_between_its_lines() {
+        let got = merged(
+            &[(1000, "赤い電車に乗って"), (3000, "海を見に行こう"), (6000, "おはよう世界")],
+            &[
+                (1100, "赤い電車に乗って　海を見に行こう", "搭上红色的电车 去看海吧"),
+                (6100, "おはよう世界", "早安世界"),
+            ],
+        );
+        assert_eq!(got, ["搭上红色的电车", "去看海吧", "早安世界"]);
+        // Three lines, and phrases counted from the front.
+        let got = merged(
+            &[(1000, "犬も 猫も 鳥も"), (4000, "みんな眠ったこの町"), (7000, "静かな夜")],
+            &[(1000, "犬も　猫も　鳥も　みんな眠った　この町　静かな夜", "狗也好 猫也好 鸟也好 全都睡着的这个小镇 安静的夜")],
+        );
+        assert_eq!(got, ["狗也好 猫也好 鸟也好", "全都睡着的这个小镇", "安静的夜"]);
+    }
+
+    #[test]
+    fn combined_translation_without_a_fitting_break_stays_whole() {
+        let got = merged(
+            &[(1000, "赤い電車に乗って"), (3000, "海を見に行こう")],
+            &[(1000, "赤い電車に乗って海を見に行こう", "搭上红色的电车去看海吧")],
+        );
+        assert_eq!(got, ["搭上红色的电车去看海吧", ""]);
+    }
+
+    #[test]
+    fn turned_around_phrases_go_to_their_own_lines() {
+        let got = merged(
+            &[(1000, "古い時計の下で"), (3000, "君を待つ")],
+            &[(1000, "古い時計の下で　君を待つ", "等待着你，在古旧时钟之下")],
+        );
+        assert_eq!(got, ["在古旧时钟之下", "等待着你"]);
+    }
+
+    #[test]
+    fn same_text_matches_despite_a_late_time_stamp() {
+        let lines = [(10_000, "おはよう世界"), (20_000, "赤い電車"), (30_000, "静かな夜")];
+        let got = merged(
+            &lines,
+            &[(10_000, "おはよう世界", "早安"), (17_500, "赤い電車", "红色电车"), (30_000, "静かな夜", "静夜")],
+        );
+        assert_eq!(got, ["早安", "红色电车", "静夜"]);
+        // Too far apart: probably another verse.
+        assert_eq!(merged(&lines, &[(14_500, "赤い電車", "红色电车")])[1], "");
     }
 
     #[test]
